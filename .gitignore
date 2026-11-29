@@ -60,3 +60,6 @@ Thumbs.db
 .fastembed_cache/
 .testdeps/
 py_agent/src/coderadar/_core.pyd
+
+# Cutover rehearsal log (closure G6): append-only, local to the shadow window.
+rust/golden/shadow_log.jsonl

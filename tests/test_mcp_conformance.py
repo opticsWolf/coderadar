@@ -22,6 +22,7 @@ def test_mcp_conformance() -> None:
     completed = subprocess.run(
         [sys.executable, str(script), "--json"],
         capture_output=True,
+        check=False,
         text=True,
         timeout=180,
     )

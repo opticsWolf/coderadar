@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "rust" / "golden" / "parity_fixture"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from binaries import release_binary  # noqa: E402
+from binaries import release_binary
 
 
 def system_path() -> str:

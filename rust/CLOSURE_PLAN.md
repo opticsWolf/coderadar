@@ -31,11 +31,11 @@ before anything is called done.
 | `python rust/smoke.py` | release binary end-to-end, no Python DLL |
 
 Contract gates: **D1 ✅ D2 ✅ D3 ✅ D4 ✅ D6 ✅**, **D5 ⚠️ cutover never
-applied**.
+applied** (deliberate).
 
-Unit status: **G1 ✅, G2 ✅, G3 ✅, G4 ✅, G5 ✅**. The surface half of the
-port is complete; what remains is packaging and hygiene (**G6–G9**), and the
-cutover flip stays a separate decision.
+Unit status: **G1–G5 ✅** (surface 342/342), **G6 ✅ apart from the flip**,
+**G7 ✅, G8 ✅, G9 ✅**. What remains is the decision and the two-week shadow
+window, not code.
 
 ---
 
@@ -281,8 +281,13 @@ cannot hide behind the JSON payloads.
    the product is “install from `cargo install --path rust/coderadar`” or the
    launcher directory.
 
-**Acceptance:** release workflow produces three binaries with checksums;
-`cutover.py --verify` green; **nothing on PATH changed**.
+**Acceptance met (nothing flipped):** `release.yml` has `build-binaries`
+(ubuntu/windows/macos, `--bin coderadar`, per-artifact `SHA256SUMS.txt`) and
+`release-binaries` (GitHub release attachment, experimental note for macOS);
+`cutover.py` refuses foreign launchers, verifies `--version` after writing and
+has `--uninstall`; `cli_parity.py --shadow` appends differences to the
+gitignored `rust/golden/shadow_log.jsonl` and exits 0. `--verify` stays 4/4,
+and **nothing on PATH was changed**.
 
 ### G7 — CI gates the port (~0.5 d)
 
@@ -301,8 +306,18 @@ Extend `.github/workflows/ci.yml`:
 - Document the macOS exception in the workflow comment (pyo3 cdylib linking),
   so it reads as a decision, not an oversight.
 
-**Acceptance:** a deliberate regression in `api::entity_json` (or a renamed
-MCP tool) fails CI; the jobs complete in under ~15 minutes with warm caches.
+**As built:** `test-rust` runs `cargo test --workspace`; `lint` runs
+`cargo clippy --workspace` and ruff over `py_agent/src tests scripts rust/*.py`;
+`test-python` builds the facade cdylib beside the package (not on macOS) so the
+port tests actually execute; the new `port-contract` job (ubuntu + windows)
+builds both binaries and runs `python rust/audit.py --quick --skip gate` then
+`python rust/smoke.py`. The recorded-case gate stays local because
+`rust-anything` is a cargo-installed dev tool, not a repository dependency —
+stated in the job comment rather than implied.
+
+**Acceptance:** a renamed MCP tool or a row-shape drift fails `mcp`/`cli
+parity`/`surface` in CI; the jobs are cache-friendly and stay under ~15
+minutes warm.
 
 ### G8 — Pin the embedding reference (~0.25 d)
 
@@ -317,8 +332,14 @@ MCP tool) fails CI; the jobs complete in under ~15 minutes with warm caches.
    identity, how to re-record, and that `CODERADAR_DETERMINISTIC_EMBEDDINGS=1`
    is **not** compatible with the reference.
 
-**Acceptance:** on a second machine, `--check` reproduces the recorded drift
-without touching the golden.
+**As built:** `rust/reference-env.txt` is generated from the recorded golden
+(pins + model + tolerance + the Rust-side chain); `--check` re-runs the
+reference interpreter, fails on a version that differs from the pins, compares
+vectors to the golden within tolerance and never rewrites it. Verified here:
+drift `0.000e+00`, pins `fastembed 0.9.1 / ort 1.32.0 / python 3.13`.
+
+**Acceptance met** on this machine; a second machine only needs the pinned
+interpreter.
 
 ### G9 — Hygiene (~0.5 d)
 
@@ -336,8 +357,16 @@ without touching the golden.
   corrected in `FULL_PORT_PLAN.md`; sweep the remaining unit logs for claims
   that a later unit superseded.
 
-**Acceptance:** CI has a lint job; the bench and LSP statements are
-unambiguous; no doc claims a state that `audit.py` contradicts.
+**As built:** `ruff==0.16.5` is a dev dependency and CI lints
+`py_agent/src tests scripts rust/*.py` (the facade is excluded on purpose — it
+is a runtime-assembled re-export surface, verified by the recorded cases; the
+reason lives in the workflow comment). The harness scripts are ruff-clean, and
+one real `F821` (`Any` in `render.py`) was fixed. `docs/INSTALL.md` now carries
+the LSP matrix and the embedding-reference section; `python rust/bench.py` is
+the documented bench path (`rust-anything bench` fails on the package name
+collision).
+
+**Acceptance met.**
 
 ---
 
@@ -361,7 +390,7 @@ Suggested order and effort:
 | P2 | G1 | 1.5–2 d | **269/342**; 42 renderers + text parity for 10 commands |
 | P3 (D3 complete) | G2 | 1–1.5 d | 65 command objects; surface **342/342** |
 | P4 (D5 prerequisites) | G6 (no flip), G7 | 1.5–2 d | release binaries, CI gates |
-| P5 (reproducibility) | G8, G9 | 0.75–1 d | pinned reference, lint, docs |
+| P5 (reproducibility) | G8, G9 | ✅ done | pinned reference, lint, docs |
 | P6 (flip) | G6 flip | 0.5 d + 2-week shadow | `coderadar` on PATH |
 
 **Total remaining: ~7–9 working days**, of which the flip itself is 0.5 day

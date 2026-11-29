@@ -166,7 +166,6 @@ def test_lazy_retry_keeps_a_confirmed_root_over_an_unconfirmed_client_one(
     roots = module("mcp.roots")
     lazy = module("mcp.lazy")
 
-    nested = _project(tmp_path)
     confirmed = roots.ResolvedRoot(
         path=tmp_path.resolve(), source=roots.CWD, marker=tmp_path / ".coderadar"
     )

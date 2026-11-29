@@ -86,4 +86,7 @@ markers = [
 [dependency-groups]
 dev = [
     "pytest-xdist>=3.8.0",
+    # Pinned: an unpinned ruff drifted its default rule set under us once.
+    # CI runs the same pin (closure G9).
+    "ruff==0.16.5",
 ]

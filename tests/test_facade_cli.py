@@ -19,7 +19,7 @@ FACADE = ROOT / "rust" / "coderadar" / "python"
 FIXTURE = ROOT / "rust" / "golden" / "parity_fixture"
 
 sys.path.insert(0, str(ROOT / "rust"))
-from binaries import debug_binary  # noqa: E402
+from binaries import debug_binary
 
 
 def facade_env() -> dict[str, str]:

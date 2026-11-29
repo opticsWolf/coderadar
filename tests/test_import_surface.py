@@ -38,8 +38,7 @@ def surface() -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     for path in sorted(REFERENCE.rglob("*.py")):
         module = ".".join(path.relative_to(REFERENCE).with_suffix("").parts)
-        if module.endswith(".__init__"):
-            module = module[: -len(".__init__")]
+        module = module.removesuffix(".__init__")
         names = public_names(path)
         if names:
             found[module] = names

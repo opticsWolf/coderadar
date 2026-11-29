@@ -40,8 +40,10 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
+      # The whole workspace: the `coderadar` crate carries the ported CLI/MCP
+      # and its tests must pass before a change lands (closure G7).
       - name: Run Rust tests
-        run: cargo test --package core_indexer
+        run: cargo test --workspace
 
   test-python:
     name: Python tests (${{ matrix.os }})
@@ -77,10 +79,68 @@ jobs:
           uv run maturin develop --release --manifest-path core_indexer/Cargo.toml
           uv pip install -e ".[dev]"
 
+      # The port's facade tests need the `coderadar` cdylib beside the Python
+      # package (`from . import _native`). macOS is skipped: the same crate's
+      # pyo3 cdylib does not link there (see the matrix comment above), and the
+      # wheel that is shipped from macOS builds the extension separately.
+      - name: Build the Rust facade for the port tests
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build -p coderadar
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/debug/libcoderadar.so rust/coderadar/python/coderadar/_native.so
+          else
+            cp target/debug/coderadar.dll rust/coderadar/python/coderadar/_native.pyd
+          fi
+
       # The whole suite, not a subset — `testpaths = ["tests"]` in pyproject.toml
       # is the source of truth for what CI runs.
       - name: Run Python tests
         run: uv run pytest -q
+
+  port-contract:
+    name: Port contract (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    # The closure-plan gates that do not need a Python interpreter or the
+    # embedding model: fmt, clippy, the workspace tests, CLI parity (JSON and
+    # text), MCP conformance and the import surface, then the release binary's
+    # clean-machine smoke. The recorded-case behavior gate (`rust-anything
+    # gate`) stays local: `rust-anything` is a cargo-installed dev tool, not a
+    # dependency of this repository.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # The reference CLI the parity harness compares against is the Python
+      # package in `py_agent/`; it needs its runtime dependencies here. The
+      # engine extension is built by the harness itself (cargo + copy).
+      - name: Install the reference CLI's dependencies
+        run: python -m pip install click rich "grep-ast<0.9"
+
+      - name: Build the binaries under test
+        run: |
+          cargo build --bin coderadar
+          cargo build --release --bin coderadar
+
+      - name: Port audit
+        run: python rust/audit.py --quick --skip gate
+
+      - name: Release binary smoke
+        run: python rust/smoke.py
 
   lint:
     name: Lint (blocking)
@@ -108,13 +168,20 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --package core_indexer --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: ruff
         # Pinned: unpinned `uvx ruff` drifted defaults under us before
         # (0.16.x flags 950+ on a tree written pre-rule). Bump the pin
         # deliberately and clean to zero against the new version.
-        run: uvx ruff@0.16.5 check py_agent/src tests
+        #
+        # `rust/coderadar/python` (the facade) is not in this list on purpose:
+        # it is a re-export surface (`__all__` assembled at runtime, natives
+        # re-exported by name) with deliberate blind catches in best-effort
+        # discovery. It is verified by the 4447 recorded cases and the facade
+        # tests instead; the harness scripts in `rust/*.py` and `scripts/` are
+        # linted because they are ordinary Python.
+        run: uvx ruff@0.16.5 check py_agent/src tests scripts rust/*.py
 
   dogfood:
     name: Dogfood battery (round 2)

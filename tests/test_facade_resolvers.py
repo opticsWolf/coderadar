@@ -68,6 +68,7 @@ print(json.dumps({'classes': len(ALL_RESOLVERS), 'nodes': len(extraction.nodes)}
         cwd=project,
         env=env,
         capture_output=True,
+        check=False,
         text=True,
         timeout=120,
     )

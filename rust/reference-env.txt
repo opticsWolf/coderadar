@@ -1,0 +1,14 @@
+# Reference embedding runtime for rust/golden/embedding_parity.json.
+# Regenerate with: python rust/embedding_parity.py --python <ref-python>
+# Verify with:     python rust/embedding_parity.py --check --python <ref-python>
+model=BAAI/bge-small-en-v1.5
+model_source=qdrant/bge-small-en-v1.5-onnx-q (model_optimized.onnx + tokenizer)
+dimension=384
+tolerance=0.0005
+fastembed==0.9.1
+onnxruntime==1.32.0
+python==3.13
+
+# The Rust side links: fastembed 7.8 -> ort 2.0.0-rc.15 -> prebuilt ONNX
+# Runtime ms@1.31.0. Same model file and tokenizer; measured drift is
+# 4.328e-4 max component / 1.254e-4 max cosine with an identical top-3.

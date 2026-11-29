@@ -100,6 +100,101 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  build-binaries:
+    name: Build binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: verify-version
+    # The product binary is the pure-Rust application and links the engine as
+    # an rlib: no Python runtime, no wheel. macOS builds are marked
+    # experimental because the pyo3 cdylib in the same crate cannot link there;
+    # `--bin coderadar` is the only target we ask for.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: coderadar-linux-x86_64
+            experimental: "false"
+          - os: windows-latest
+            artifact: coderadar-windows-x86_64
+            experimental: "false"
+          - os: macos-latest
+            artifact: coderadar-macos-aarch64
+            experimental: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the product binary
+        run: cargo build --release --bin coderadar
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          suffix=""
+          if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
+          cp "target/release/coderadar${suffix}" "dist/${{ matrix.artifact }}${suffix}"
+          cd dist
+          python - <<'PYTHON'
+          import hashlib
+          import pathlib
+
+          lines = []
+          for path in sorted(pathlib.Path(".").iterdir()):
+              if path.name == "SHA256SUMS.txt":
+                  continue
+              lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+          pathlib.Path("SHA256SUMS.txt").write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+          print(chr(10).join(lines))
+          PYTHON
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  release-binaries:
+    name: Attach binaries to the release
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'coderadar-*'
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la dist/ && cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: CodeRadar ${{ github.ref_name }}
+          body: |
+            Standalone `coderadar` binaries. These run without Python.
+
+            Verify with `SHA256SUMS.txt`, then `coderadar --version`
+            (expected: `coderadar 0.16.0 (spec v3.6)`).
+
+            macOS builds are **experimental**: the same crate's PyO3 cdylib does
+            not link on macOS, so only the binary target is built here and it is
+            not covered by the Rust test leg. Linux/Windows binaries are the
+            supported artifacts; the Python wheels remain the supported macOS
+            delivery.
+          files: dist/**
+          fail_on_unmatched_files: true
+          draft: false
+
   publish:
     name: Publish to PyPI
     needs: [build-wheels, sdist]

@@ -18,6 +18,22 @@ coderadar status --format json
 (`query`, `node`, `traverse`, `smells`, `mutation`, `as-of`, …) reads that
 store, and `coderadar mcp serve` serves it over stdio.
 
+## Prebuilt binaries
+
+Tagged releases attach standalone binaries (`coderadar-linux-x86_64`,
+`coderadar-windows-x86_64.exe`, `coderadar-macos-aarch64`), each with a
+`SHA256SUMS.txt`:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+coderadar --version        # coderadar 0.16.0 (spec v3.6)
+```
+
+macOS artifacts are **experimental** and binary-only: the same crate's PyO3
+cdylib cannot link on macOS, so only the `coderadar` binary target is built
+there and it is not covered by the Rust test leg. The Python wheel remains the
+supported macOS delivery.
+
 ## Build matrix
 
 | Target | Build | Runtime requirements |
@@ -54,6 +70,44 @@ embeddings. The default model is `BAAI/bge-small-en-v1.5`
 - Embedding drift vs. the reference runtime is a recorded contract:
   ≤5e-4 max component drift with identical ranking. See
   `rust/golden/embedding_parity.json`.
+
+### Embedding drift reference
+
+`rust/reference-env.txt` pins the runtime the golden was recorded with
+(`fastembed==0.9.1`, `onnxruntime==1.32.0`, Python 3.13, the
+`qdrant/bge-small-en-v1.5-onnx-q` model file + tokenizer). Re-recording and
+verification are explicit:
+
+```bash
+# record new vectors (rewrites the golden and the pin file)
+python rust/embedding_parity.py --python <ref-python>
+
+# verify only: recompute the reference, compare to the golden and the pins
+python rust/embedding_parity.py --check --python <ref-python>
+
+# the Rust side of the contract (loads the ONNX model)
+cargo test -p core_indexer embedding_parity -- --ignored
+```
+
+The measured drift with the port's ORT build is 4.328e-4 worst-case component
+(mean 2.46e-5), 1.254e-4 max pairwise cosine, with an identical top-3 ranking.
+A different model or preprocessing cannot pass the tolerance.
+
+## Language server support
+
+`[resolution.lsp]` is verified against a live server on each platform. The
+tested matrix (`rust/lsp.rs`, `core_indexer/src/lsp.rs`):
+
+| Server | Version verified | Command |
+|---|---|---|
+| Pyright language server | 1.1.414 | `pyright-langserver --stdio` |
+| rust-analyzer | 1.100.0 | `rust-analyzer` |
+
+On Windows the command is run through `cmd.exe /D /S /C` because Rust's
+`Command` cannot execute npm's `.cmd` shims directly. A hung server is killed
+with its process tree (`taskkill /T /F`), bounded by
+`[resolution.lsp].timeout_ms`. Other servers work when they speak standard
+LSP over stdio, but are not part of the verified matrix.
 
 ## Configuration
 
@@ -98,8 +152,25 @@ python rust/cutover.py --build --verify     # 55 shared commands, 0 local-only
 python rust/cutover.py --install ~/.local/bin
 ```
 
+The launcher carries a marker comment, answers `--version` exactly like the
+binary, and will not overwrite a `coderadar` it did not write (pass `--force`
+to replace one). Remove it with:
+
+```bash
+python rust/cutover.py --uninstall ~/.local/bin
+```
+
+Before flipping anything on `PATH`, run the shadow comparison — it records
+every CLI difference instead of failing, appends them to
+`rust/golden/shadow_log.jsonl` (gitignored), and exits 0:
+
+```bash
+python rust/cli_parity.py --shadow
+```
+
 ## Uninstalling
 
 Delete the binary (and, if you used `cargo install`, `cargo uninstall
-coderadar`). Project data lives only in each repository's `.coderadar/`
+coderadar`). If you installed the launcher, run
+`python rust/cutover.py --uninstall DIR` first. Project data lives only in each repository's `.coderadar/`
 directory; the model cache lives in the directories listed above.

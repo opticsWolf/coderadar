@@ -91,10 +91,21 @@ def re_find(pattern: str, text: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true", help="skip the model test and release smoke")
+    parser.add_argument(
+        "--skip",
+        default="",
+        metavar="NAMES",
+        help="comma-separated checks to skip (e.g. gate,smoke; CI has no rust-anything)",
+    )
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
 
     rows = checks(options.quick)
+    skipped = {name.strip() for name in options.skip.split(",") if name.strip()}
+    unknown = skipped - {row.name for row in rows}
+    if unknown:
+        parser.error(f"unknown check(s) to skip: {sorted(unknown)}")
+    rows = [row for row in rows if row.name not in skipped]
     for row in rows:
         started = time.monotonic()
         proc = subprocess.run(

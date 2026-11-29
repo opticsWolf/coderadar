@@ -50,8 +50,8 @@ def rust_bridge() -> Any:
 def _python_reference() -> Any | None:
     """The legacy ``coderadar.framework`` module, when it is not the bridge."""
     try:
-        import coderadar.framework as framework
-    except Exception:
+        from coderadar import framework
+    except Exception:  # noqa: BLE001 - any import failure means "no legacy module"
         return None
     if Path(framework.__file__).resolve().parent == _BRIDGE:
         return None

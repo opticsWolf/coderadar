@@ -9,6 +9,7 @@ the reference's, so positional and keyword callers keep working.
 from __future__ import annotations
 
 import json as _json
+from typing import Any
 
 from . import _coerce
 from ._native import render_named as _render_named

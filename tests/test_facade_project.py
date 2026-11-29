@@ -168,7 +168,7 @@ def test_ingest_history_walks_the_trunk(tmp_path):
 
 def git_repo(path: Path) -> Path:
     path.mkdir(parents=True)
-    run = lambda *args: subprocess.run(  # noqa: E731 - three fixed calls
+    run = lambda *args: subprocess.run(
         ["git", *args], cwd=path, check=True, capture_output=True
     )
     run("init", "-q", "-b", "main")

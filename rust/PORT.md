@@ -1605,6 +1605,36 @@ cases (`tests/test_facade_coldstart.py`).
   second boundary, as the reference tests do.
 - **Surface: 342/342 (100%), 0 absent modules.** D3 is green.
 
+## Release artifacts, CI gates and hygiene (Unit 65, closure G6–G9)
+
+- **Binaries ship.** `release.yml` now has `build-binaries` (ubuntu/windows/
+  macos, `cargo build --release --bin coderadar`, per-artifact
+  `SHA256SUMS.txt`) and `release-binaries`, which attaches them to the GitHub
+  release. macOS is labelled experimental and binary-only; the wheels stay the
+  supported macOS delivery.
+- **Cutover is safe to rehearse.** `rust/cutover.py --install DIR` refuses a
+  `coderadar` it did not write (`--force` overrides), verifies the launcher's
+  `--version` against the binary, and gained `--uninstall`. The flip is still
+  unmade.
+- **Shadow mode.** `rust/cli_parity.py --shadow` runs both CLIs, appends every
+  difference to the gitignored `rust/golden/shadow_log.jsonl` and exits 0 —
+  the two-week window reads that file, nothing is installed.
+- **CI gates the port.** `cargo test --workspace`, `cargo clippy --workspace`,
+  a `port-contract` job (ubuntu + windows: `audit.py --quick --skip gate`,
+  then `smoke.py`), the facade cdylib built beside the package for
+  `test-python` (Linux/Windows), and ruff pinned to `0.16.5` in the dev group
+  and CI. The recorded-case gate stays local: `rust-anything` is a
+  cargo-installed dev tool, not a repository dependency, and the job says so.
+- **Reproducible embedding reference.** `rust/reference-env.txt` pins
+  `fastembed==0.9.1`, `onnxruntime==1.32.0`, Python 3.13 and the ONNX model;
+  `embedding_parity.py --check` re-runs the reference, fails on a version that
+  differs from the pins, compares vectors within tolerance and never rewrites
+  the golden (measured drift here: 0.000e+00).
+- **Hygiene.** The harness scripts are ruff-clean (one real `F821` fixed:
+  `Any` in `render.py`), `docs/INSTALL.md` carries the LSP matrix
+  (Pyright 1.1.414 / rust-analyzer 1.100.0, Windows `taskkill /T /F`) and the
+  drift section, and `python rust/bench.py` is the documented bench path.
+
 ---
 
 **Open work:** `rust/CLOSURE_PLAN.md` is the authoritative list of

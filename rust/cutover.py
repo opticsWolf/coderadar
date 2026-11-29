@@ -10,6 +10,7 @@ Usage::
 
     python rust/cutover.py --build --verify
     python rust/cutover.py --install ~/.local/bin
+    python rust/cutover.py --uninstall ~/.local/bin
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -145,24 +145,80 @@ def verify() -> int:
     return 1 if failures else 0
 
 
-def install(target: Path) -> int:
+SHIM_MARKER = "written by rust/cutover.py"
+
+
+def shim_path(target: Path) -> Path:
+    return target / ("coderadar.cmd" if os.name == "nt" else "coderadar")
+
+
+def _is_ours(shim: Path) -> bool:
+    try:
+        return SHIM_MARKER in shim.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def verify_installed(shim: Path) -> int:
+    """The launcher must answer `--version` exactly like the binary."""
+    expected = run([str(RUST_BIN), "--version"])
+    actual = run([str(shim), "--version"])
+    if actual.returncode != 0:
+        print(f"FAIL  {shim} --version (rc={actual.returncode})", file=sys.stderr)
+        print(f"  {actual.stderr.strip()[:300]}", file=sys.stderr)
+        return 1
+    if actual.stdout.strip() != expected.stdout.strip():
+        print("FAIL  the launcher reports a different version", file=sys.stderr)
+        print(f"  expected {expected.stdout.strip()!r}", file=sys.stderr)
+        print(f"  actual   {actual.stdout.strip()!r}", file=sys.stderr)
+        return 1
+    print(f"verified {shim} --version -> {actual.stdout.strip()}")
+    print("put that directory on PATH; no Python files were changed")
+    return 0
+
+
+def install(target: Path, force: bool = False) -> int:
     if not RUST_BIN.is_file():
         print(f"missing {RUST_BIN} — run with --build first", file=sys.stderr)
         return 2
     target.mkdir(parents=True, exist_ok=True)
+    shim = shim_path(target)
+    if shim.exists() and not _is_ours(shim) and not force:
+        print(
+            f"{shim} exists and was not written by this helper; pass --force to replace it",
+            file=sys.stderr,
+        )
+        return 2
     if os.name == "nt":
-        shim = target / "coderadar.cmd"
         shim.write_text(
-            f'@echo off\r\n"{RUST_BIN}" %*\r\n', encoding="utf-8", newline=""
+            f'@echo off\r\nrem {SHIM_MARKER}\r\n"{RUST_BIN}" %*\r\n',
+            encoding="utf-8",
+            newline="",
         )
     else:
-        shim = target / "coderadar"
         shim.write_text(
-            f'#!/bin/sh\nexec "{RUST_BIN}" "$@"\n', encoding="utf-8", newline=""
+            f'#!/bin/sh\n# {SHIM_MARKER}\nexec "{RUST_BIN}" "$@"\n',
+            encoding="utf-8",
+            newline="",
         )
         shim.chmod(0o755)
     print(f"installed {shim}")
-    print("put that directory on PATH; no Python files were changed")
+    return verify_installed(shim)
+
+
+def uninstall(target: Path) -> int:
+    shim = shim_path(target)
+    if not shim.exists():
+        print(f"nothing to remove: {shim} does not exist", file=sys.stderr)
+        return 2
+    if not _is_ours(shim):
+        print(
+            f"refusing to remove {shim}: it was not written by this helper",
+            file=sys.stderr,
+        )
+        return 2
+    shim.unlink()
+    print(f"removed {shim}")
     return 0
 
 
@@ -176,16 +232,29 @@ def main() -> int:
         metavar="DIR",
         help="write a coderadar launcher in DIR (does not edit the Python project)",
     )
+    parser.add_argument(
+        "--uninstall",
+        type=Path,
+        metavar="DIR",
+        help="remove the launcher this helper wrote in DIR",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a coderadar launcher this helper did not write",
+    )
     args = parser.parse_args()
-    if not (args.build or args.verify or args.install):
-        parser.error("pass --build, --verify and/or --install DIR")
+    if not (args.build or args.verify or args.install or args.uninstall):
+        parser.error("pass --build, --verify, --install DIR and/or --uninstall DIR")
     if args.build and build() != 0:
         return 1
     code = 0
     if args.verify:
         code = verify()
     if args.install:
-        code = install(args.install) or code
+        code = install(args.install, force=args.force) or code
+    if args.uninstall:
+        code = uninstall(args.uninstall) or code
     return code
 
 

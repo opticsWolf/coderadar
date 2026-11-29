@@ -17,6 +17,12 @@ once and gives each side its own copy: same graph, same ids, comparable rows.
 
 Usage:
     python rust/cli_parity.py [--json] [--rust BIN] [--python BIN]
+    python rust/cli_parity.py --shadow     # record differences, exit 0
+
+``--shadow`` is the cutover rehearsal: run both CLIs, append every difference
+to ``rust/golden/shadow_log.jsonl`` and exit 0. Nothing is installed and no
+file is edited; the log is what the two-week shadow window reads before the
+flip is approved.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,8 +45,15 @@ ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "rust" / "golden" / "cli_parity.json"
 FIXTURE = ROOT / "rust" / "golden" / "parity_fixture"
 PY_LAUNCHER = ROOT / "rust" / "parity_support" / "py_cli.py"
-CORE_DLL = ROOT / "target" / "debug" / "core_indexer.dll"
-CORE_PYD = ROOT / "py_agent" / "src" / "coderadar" / "_core.pyd"
+if sys.platform == "win32":
+    CORE_DLL = ROOT / "target" / "debug" / "core_indexer.dll"
+    CORE_PYD = ROOT / "py_agent" / "src" / "coderadar" / "_core.pyd"
+elif sys.platform == "darwin":
+    CORE_DLL = ROOT / "target" / "debug" / "libcore_indexer.dylib"
+    CORE_PYD = ROOT / "py_agent" / "src" / "coderadar" / "_core.so"
+else:
+    CORE_DLL = ROOT / "target" / "debug" / "libcore_indexer.so"
+    CORE_PYD = ROOT / "py_agent" / "src" / "coderadar" / "_core.so"
 
 COMMAND_RE = re.compile(r"^  ([a-z][a-z0-9-]+)\s{2,}", re.MULTILINE)
 OPTION_RE = re.compile(r"^\s{2,}(-{1,2}[A-Za-z][\w-]*)(?:[ ,\[]|$)")
@@ -118,6 +132,7 @@ def run(
         errors="replace",
         timeout=timeout,
         env=env,
+        check=False,
     )
 
 
@@ -135,7 +150,11 @@ def refresh_reference_engine() -> list[str]:
     """Build the engine and place ``_core.pyd`` beside the Python sources."""
     problems: list[str] = []
     build = subprocess.run(
-        ["cargo", "build", "-p", "core_indexer"], cwd=ROOT, capture_output=True, text=True
+        ["cargo", "build", "-p", "core_indexer"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if build.returncode != 0:
         return [f"core_indexer build failed: {build.stderr.strip()[:200]}"]
@@ -274,6 +293,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust", default=str(rust_binary()))
     parser.add_argument("--python", default=None, help="reference CLI (default: local launcher)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="record differences to rust/golden/shadow_log.jsonl and exit 0",
+    )
     options_ = parser.parse_args(argv)
 
     rust: str | list[str] = options_.rust
@@ -403,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     GOLDEN.parent.mkdir(parents=True, exist_ok=True)
     GOLDEN.write_text(json.dumps(report, indent=1), encoding="utf-8")
+    if options_.shadow:
+        return record_shadow(report, options_.json)
     if options_.json:
         print(json.dumps(report, indent=1))
     else:
@@ -419,6 +445,38 @@ def main(argv: list[str] | None = None) -> int:
         for command, detail in text_details.items():
             print(f"  (text) {command}: {detail}")
     return 0 if report["ok"] else 1
+
+
+SHADOW_LOG = GOLDEN.parent / "shadow_log.jsonl"
+
+
+def record_shadow(report: dict, as_json: bool) -> int:
+    """Append every difference to the shadow log; never fail the run."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    entries = [
+        {"ts": stamp, "kind": "problem", "command": None, "detail": problem}
+        for problem in report["problems"]
+    ]
+    entries += [
+        {"ts": stamp, "kind": "payload", "command": command, "detail": detail}
+        for command, detail in report["payload_details"].items()
+    ]
+    entries += [
+        {"ts": stamp, "kind": "text", "command": command, "detail": detail}
+        for command, detail in report["text_details"].items()
+    ]
+    SHADOW_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with SHADOW_LOG.open("a", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry) + "\n")
+    if as_json:
+        print(json.dumps({"shadow": len(entries), "log": str(SHADOW_LOG)}, indent=1))
+    else:
+        print(
+            f"shadow: {len(entries)} difference(s) recorded to {SHADOW_LOG} "
+            f"(exit 0; nothing installed)"
+        )
+    return 0
 
 
 if __name__ == "__main__":
