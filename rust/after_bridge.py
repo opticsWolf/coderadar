@@ -347,7 +347,7 @@ fn watch_changes_op(
                 "lifecycle_parent_alive", "lifecycle_parent_pid",
                 "lazy_should_ask", "lazy_trade_up", "stats",
                 "coldstart_store_db_path", "coldstart_store_is_fresh",
-                "coldstart_stale_source_files",
+                "coldstart_stale_source_files", "blob_stats", "edge_persist_error",
             )
             for name in native_names:
                 text += f"{name} = _native.{name}\n"

@@ -1,13 +1,11 @@
 {
- "coverage": 0.6725,
+ "coverage": 0.6784,
  "declared_names": 342,
  "import_errors": {},
  "missing_modules": [],
  "missing_names": {
   "__init__": [
-   "Snapshot",
-   "blob_stats",
-   "edge_persist_error"
+   "Snapshot"
   ],
   "cli": [
    "affected",
@@ -125,5 +123,5 @@
    "verify_history"
   ]
  },
- "resolved_names": 230
+ "resolved_names": 232
 }

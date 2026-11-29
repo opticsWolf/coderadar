@@ -326,6 +326,8 @@ roots_resolve_selector = _native.roots_resolve_selector
 roots_adopt_project_root = _native.roots_adopt_project_root
 roots_describe = _native.roots_describe
 stats = _native.stats_op
+blob_stats = _native.blob_stats
+edge_persist_error = _native.edge_persist_error
 startup_configure = _native.startup_configure
 startup_start = _native.startup_start
 startup_restart = _native.startup_restart
@@ -358,6 +360,7 @@ __all__ = sorted(set(__all__) | {
     "lifecycle_parent_pid", "roots_adopt_project_root", "roots_describe",
     "roots_resolve_from_client_roots", "roots_resolve_project_root",
     "roots_resolve_selector", "roots_uri_to_path",
+    "blob_stats", "edge_persist_error",
     "stats", "startup_configure", "startup_elapsed", "startup_progress_message",
     "startup_restart", "startup_root", "startup_start", "startup_status",
     "startup_wait",

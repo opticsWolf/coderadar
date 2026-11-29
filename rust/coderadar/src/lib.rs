@@ -1603,6 +1603,33 @@ fn stats_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
     value_result(py, Ok(core_indexer::api::stats_full(&snap)))
 }
 
+/// Cumulative blob activity for the loaded generation (§1.9, DR-30).
+///
+/// Reset by `analyze`/`load_snapshot`, incremented by every write-through
+/// put. All-zero means no blob activity yet or the kill switch is on.
+#[pyfunction]
+#[pyo3(name = "blob_stats")]
+fn blob_stats_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let stats = core_indexer::storage::blob_stats_snapshot();
+    value_result(
+        py,
+        Ok(serde_json::json!({
+            "stored": stats.stored,
+            "skipped_oversize": stats.skipped_oversize,
+            "skipped_excluded": stats.skipped_excluded,
+            "bytes": stats.bytes,
+        })),
+    )
+}
+
+/// This generation's edge-persist failure, or `None` when edges persisted
+/// cleanly (H-12). Same lifetime as `blob_stats`.
+#[pyfunction]
+#[pyo3(name = "edge_persist_error")]
+fn edge_persist_error_op() -> Option<String> {
+    core_indexer::storage::edge_persist_error_snapshot()
+}
+
 #[pyfunction]
 #[pyo3(name = "reindex_op", signature = (root=None))]
 fn reindex_op(py: Python<'_>, root: Option<String>) -> PyResult<Py<PyAny>> {
@@ -2743,6 +2770,8 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(analyze_op, m)?)?;
     m.add_function(wrap_pyfunction!(stats_op, m)?)?;
+    m.add_function(wrap_pyfunction!(blob_stats_op, m)?)?;
+    m.add_function(wrap_pyfunction!(edge_persist_error_op, m)?)?;
     m.add_function(wrap_pyfunction!(reindex_op, m)?)?;
     m.add_function(wrap_pyfunction!(remove_file_op, m)?)?;
     m.add_function(wrap_pyfunction!(plan_replace_body_op, m)?)?;

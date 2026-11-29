@@ -26,14 +26,14 @@ before anything is called done.
 | `rust-anything gate rust/coderadar` | **4447/4447**, size 9481 Rust / 3188 Python (3.0x) |
 | `python rust/cli_parity.py` | 72/59 commands, 15/15 identical payloads |
 | `python rust/mcp_conformance.py` | 49 tools, 3 resources |
-| `python rust/import_surface.py --check` | **230/342 (67.2%)**, 0 absent modules |
+| `python rust/import_surface.py --check` | **232/342 (67.8%)**, 0 absent modules |
 | embedding contract (`--ignored`) | 4.328e-4 max drift, identical top-3 |
 | `python rust/smoke.py` | release binary end-to-end, no Python DLL |
 
-Contract gates: **D1 ✅ D2 ✅ D4 ✅ D6 ✅**, **D3 ⚠️ 112 names**, **D5 ⚠️
+Contract gates: **D1 ✅ D2 ✅ D4 ✅ D6 ✅**, **D3 ⚠️ 110 names**, **D5 ⚠️
 cutover never applied**.
 
-Unit status: **G4 ✅ done**; G3-counters next.
+Unit status: **G4 ✅, G3-counters ✅**; G5 next.
 
 ---
 
@@ -163,6 +163,10 @@ the binary’s `--help` stays canonical (`cli_usage.json`).
 
 ### G3 — Session state: `blob_stats`, `edge_persist_error`, `Snapshot` (~1.5–2 d)
 
+**Counters landed:** both natives read `core_indexer::storage` snapshots;
+`tests/test_facade_session_stats.py` proves analyze resets and increments
+them. `Snapshot` remains.
+
 1. **Counters (trivial — they already exist):** `core_indexer::storage`
    already exposes `blob_stats_snapshot()`, `reset_blob_stats()`,
    `record_edge_persist_error()`, `edge_persist_error()`, and the
@@ -187,7 +191,7 @@ the binary’s `--help` stays canonical (`cli_usage.json`).
      parity fixture, `predates_recorded_history` is true before the first
      write, `find` folds to `None` for an entity added later, `query` raises,
      `read_bytes` returns exact bytes at T.
-3. **Acceptance:** surface **337/342**; no Python-only temporal logic remains
+3. **Acceptance:** surface **338/342**; no Python-only temporal logic remains
    beyond argument marshalling.
 
 **Risk:** the bitemporal fold is the most delicate logic left; budget 1 day

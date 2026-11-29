@@ -1478,9 +1478,8 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **230/342 (67.2%)**, still 0 absent modules. Remaining: `cli` 65,
-`render` 42, `__init__` 3 (`Snapshot`, `blob_stats`, `edge_persist_error`),
-`ops` 2.
+Surface: **232/342 (67.8%)**, still 0 absent modules. Remaining: `cli` 65,
+`render` 42, `__init__` 1 (`Snapshot`), `ops` 2.
 
 ## Cold-start staleness primitives (Unit 59, closure G4)
 
@@ -1507,6 +1506,17 @@ Surface: **230/342 (67.2%)**, still 0 absent modules. Remaining: `cli` 65,
 
 Tests: 5 engine cases (`cargo test -p core_indexer coldstart`) and 10 facade
 cases (`tests/test_facade_coldstart.py`).
+
+## Session counters (Unit 60, closure G3)
+
+- `blob_stats()` and `edge_persist_error()` bind the counters that already
+  lived in `core_indexer::storage` (`blob_stats_snapshot`,
+  `edge_persist_error_snapshot`). No new engine state: the analyze/load
+  boundaries already reset them and every write-through put increments them.
+- The reference wrappers catch `ImportError` and return zeros/`None`; the
+  facade binds the natives directly because the engine is always linked.
+- `tests/test_facade_session_stats.py`: shape, reset-before-analyze,
+  `stored >= 1` and `bytes > 0` after analyze, clean edge persistence.
 
 ---
 
