@@ -29,3 +29,11 @@ def main(argv=None):
 
 
 __all__ = ["binary", "main"]
+
+
+# Unit G2: the reference's Click surface. Generated from the reference CLI by
+# `scripts/extract_cli_surface.py`; each command delegates to the binary.
+from .cli_commands import *  # noqa: E402,F401,F403
+from .cli_commands import __all__ as _COMMANDS  # noqa: E402
+
+__all__ = sorted(set(_COMMANDS) | {"binary", "cli", "main"})

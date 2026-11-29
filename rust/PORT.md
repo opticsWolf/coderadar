@@ -1478,8 +1478,8 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **276/342 (80.7%)**, still 0 absent modules. Remaining: `cli` 65,
-`__init__` 1 (`Snapshot`).
+Surface: **341/342 (99.7%)**, still 0 absent modules. Remaining: `__init__` 1
+(`Snapshot`).
 
 ## Cold-start staleness primitives (Unit 59, closure G4)
 
@@ -1562,6 +1562,24 @@ cases (`tests/test_facade_coldstart.py`).
   now live in `core_indexer` (`render_support` holds `friendly_entity_id` and
   `display_file`, with `port.rs` delegating). Same text for CLI, MCP and Python;
   gate size dropped from 3.4x back to **2.4x** (7636/3188) without line-golfing.
+
+## The reference CLI surface as Click objects (Unit 63, closure G2)
+
+- `coderadar.cli` now exposes the reference's 65 Click commands
+  (`cli_commands.py`), with `cli` as the group that carries `-C/--project` and
+  the version option. `main(argv)` still delegates a raw argument vector.
+- `scripts/extract_cli_surface.py` generates the shim from
+  `py_agent/src/coderadar/cli.py`: it copies every decorator and signature
+  **verbatim** and replaces only the body, so parameters, defaults, choice
+  types and help cannot drift. `--check` fails when the shim is stale.
+- `_run` turns Click parameters back into the binary's argv using the Click
+  `Parameter` objects (long flag, multiple expansion, variadic arguments in
+  order), and omits values equal to their default; `_delegate` hands it to the
+  binary with inherited stdio so streaming commands (`watch`, `mcp serve`)
+  still behave.
+- `tests/test_facade_cli.py`: all 65 `--help` exit 0, the mapping is asserted
+  for six representative commands, and `main` is proven to create a store and
+  return the binary's exit code.
 
 ---
 
