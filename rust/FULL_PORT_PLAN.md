@@ -1,5 +1,8 @@
 # Full-port plan — closing every remaining gap
 
+> The remaining work is tracked in `rust/CLOSURE_PLAN.md` (G1–G9);
+> when the two disagree, the closure plan wins.
+
 Status: **in progress**. P0, P1 and R0 landed; P2/P3 partially landed
 (measured below). Canonical decisions: [`PORT.md`](PORT.md).
 Forward plan for the original gap set: [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
@@ -24,9 +27,9 @@ are partially done.
 | **D1 Protocol** | `coderadar mcp serve` is MCP-spec valid and schema-compatible with the Python server for all 35 shared tools. | ✅ 49 schema-valid tools; conformance harness green |
 | **D2 CLI contract** | Every Python command accepts the same options, defaults, exit codes and output formats. | ✅ inventory, `--help`, exit codes, `--format` and 15/15 payloads green |
 | **D3 Python surface** | `import coderadar.<module>` resolves the same public names, all delegating to Rust. | ⚠️ 227/342 (66.4%) public names; **0 modules absent** |
-| **D4 Numeric fidelity** | Embedding vectors match Python exactly, or a recorded tolerance is enforced by a test. | ⚠️ dynamic-runtime build path shipped; measurement pending |
+| **D4 Numeric fidelity** | Embedding vectors match Python exactly, or a recorded tolerance is enforced by a test. | ✅ 4.328e-4 max drift, identical ranking, tolerance test committed |
 | **D5 Cutover** | Rust binary is installed as `coderadar`; Python survives only as a shim; packaging reproducible. | ⚠️ `cutover.py` exists, never applied |
-| **D6 Closeout** | A committed audit script reports zero gaps; full verification matrix green. | ⚠️ `cli_parity.py` + `mcp_conformance.py` + import test committed |
+| **D6 Closeout** | A committed audit script reports zero gaps; full verification matrix green. | ✅ `rust/audit.py` runs 9 checks green |
 
 **Non-goals** (documented, so they don't reopen): private Python helpers with
 no caller edge (`_render_row`, `_print_effective_excludes`, …) are not ported
@@ -422,9 +425,10 @@ error text when the model is unavailable.
 - **Done:** the checksum/LTO item is unnecessary in the current shape (one
   binary, statically linked ORT); record a SHA-256 in release notes when a
   release pipeline exists.
-- Not done: CI on `ubuntu-latest`/`macos-latest`/`windows-latest` — the repo
-  has no CI configuration, and cross-platform builds cannot be produced from
-  this machine.
+- **Gap:** CI exists (`.github/workflows/ci.yml`) but only runs
+  `cargo test --package core_indexer` plus fmt/clippy; it does not build the
+  `coderadar` crate, run `rust/audit.py`, or run `smoke.py`. `release.yml`
+  publishes Python wheels only — no standalone binary artifact.
 
 **Effort:** R1 0.5, R2 1, R3 1. **Phase total: 2.5 days.**
 
@@ -754,17 +758,22 @@ load-bearing guarantee is the ranking identity, not the float ceiling.
   build keeps fastembed's pinned prebuilt runtime.
 - Build: `cargo build --features core_indexer/dynamic-ort`, then set
   `ORT_DYLIB_PATH` to the reference `onnxruntime.dll`.
-- Not done: the reference environment here carries onnxruntime 1.28/fastembed
-  0.8, not the 1.32/0.7.4 pair the audit compared against, so the drift
-  measurement and the tolerance test (E2) need a pinned reference env.
+- Superseded by E2: the tolerance test is committed and green (max drift
+  4.328e-4, identical ranking). The reference runtime used was the `coderadar-rs`
+  uv tool venv (fastembed 0.9.1 / onnxruntime 1.32.0), re-record with
+  `python rust/embedding_parity.py --python <that interpreter>`. Pinning the
+  reference as a reproducible environment is still undone (it is a local uv
+  tool install, not a dev dependency).
 
 ### P4/P5 — cutover, packaging, audit
 
 - Committed harnesses: `rust/cli_parity.py`, `rust/mcp_conformance.py`,
   `tests/test_import_surface.py`, `tests/test_mcp_conformance.py`.
-- Not done: binary renamed to `coderadar` (the artifact is still
-  `coderadar-rs` so the harnesses and `cutover.py` keep working), clean-machine
-  packaging, shadow cutover approval, and a single `rust/audit.py` entry point.
+- Done since: binary renamed to `coderadar`, `docs/INSTALL.md`, `rust/smoke.py`,
+  a single `rust/audit.py` entry point.
+- **Still open:** shadow cutover (needs approval), a standalone binary release
+  artifact (CI publishes wheels only), and pinning the embedding reference
+  environment as a reproducible dependency.
 
 ---
 

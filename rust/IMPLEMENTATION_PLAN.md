@@ -327,3 +327,5 @@ Add review, re-recording and model/CI integration overhead: **6–8 working days
 - Python façade tests pass with the generated native extension.
 - `PORT.md` records every unit proof; this plan is updated or closed.
 - Shadow `enable` remains unapplied until explicit approval.
+
+> Superseded for open work by `rust/CLOSURE_PLAN.md` (G1–G9).

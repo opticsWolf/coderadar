@@ -1481,3 +1481,9 @@ machine it lives in the `coderadar-rs` uv tool venv
 Surface: **227/342 (66.4%)**, still 0 absent modules. Remaining: `cli` 65,
 `render` 42, `__init__` 3 (`Snapshot`, `blob_stats`, `edge_persist_error`),
 `coldstart` 3, `ops` 2.
+
+---
+
+**Open work:** `rust/CLOSURE_PLAN.md` is the authoritative list of
+remaining gaps (G1–G9) with acceptance criteria and effort. It supersedes the
+"remaining" sections of this file and of `FULL_PORT_PLAN.md`.
