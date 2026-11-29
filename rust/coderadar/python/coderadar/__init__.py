@@ -403,3 +403,263 @@ lsp_override_edges = _native.lsp_override_edges
 __all__ = sorted(set(__all__) | {
     "activate_config", "lsp_definition", "lsp_override_edges", "lsp_status",
 })
+
+# ── Temporal Snapshot (closure G3) ──────────────────────────────────────────
+#
+# Ported from `py_agent/src/coderadar/__init__.py::Snapshot`. The fold, the arm
+# resolution and the at-T projection all live in the engine; this class caches
+# the arm per snapshot and names the refusals exactly as the reference does.
+
+class Snapshot:
+    """A point-in-time view of the graph via Macrame's bitemporal ledger.
+
+    Honest by construction: the timestamp is normalized to Macrame canonical
+    UTC at :meth:`CodeGraph.as_of` time; :meth:`find` folds the ledger at
+    recorded-time T (``None`` = "not in the graph at T"); :meth:`traverse`
+    walks the at-T edges with at-T node bodies; every method without a temporal
+    path (`query`, `callers`, upstream `traverse`) raises
+    `TemporalUnsupported` instead of answering from the present.
+    """
+
+    def __init__(
+        self,
+        graph,
+        timestamp: str,
+        branch: str = "main",
+        strict: bool = False,
+        at: str | None = None,
+        valid: bool = False,
+    ):
+        self._graph = graph
+        self._timestamp = timestamp
+        self._branch = branch
+        self._strict = strict
+        self._at = at
+        self._valid = valid
+        self._predates: bool | None = None
+        self._arm: dict | None = None
+
+    def _resolve(self) -> dict:
+        """Resolve the read to its fold instant, once (cached per snapshot)."""
+        if self._arm is None:
+            try:
+                self._arm = _native.lookup_entities_at(
+                    [], self._timestamp, self._branch,
+                    strict=self._strict, at=self._at, valid=self._valid)
+            except ValueError as e:
+                raise InvalidRequest(str(e)) from None
+            except RuntimeError as e:
+                raise EngineError(str(e)) from None
+            self._predates = bool(self._arm.get("predates_recorded_history", False))
+        return self._arm
+
+    @property
+    def branch(self) -> str:
+        """The lineage this snapshot reads."""
+        return self._branch
+
+    @property
+    def timestamp(self) -> str:
+        return self._timestamp
+
+    @property
+    def basis(self) -> str:
+        """How the answer was computed: ``recorded`` or ``git-history``."""
+        return self._resolve()["basis"]
+
+    @property
+    def horizon(self):
+        """The lineage's horizon H(L); `None` on an index-now store."""
+        return self._resolve().get("horizon")
+
+    @property
+    def commit(self):
+        """The commit this snapshot addresses, `None` on the recorded arm."""
+        return self._resolve().get("sha")
+
+    @property
+    def dirty_at_commit(self) -> list:
+        """Files observed dirty at :attr:`commit` (empty until they are)."""
+        return list(self._resolve().get("dirty_at_commit") or [])
+
+    @property
+    def address(self) -> bool:
+        """True when the branch name is a commit address, not a lineage."""
+        return bool(self._resolve().get("address"))
+
+    @property
+    def parent_drift(self) -> int:
+        """Parent commits visible past this lineage's fork point."""
+        return int(self._resolve().get("parent_drift") or 0)
+
+    @property
+    def predates_recorded_history(self) -> bool:
+        """True when T sits before the first recorded write."""
+        if self._predates is None:
+            self._resolve()
+        return bool(self._predates)
+
+    def find(self, entity_id: str):
+        """One entity as it was at T, or `None` when absent at T."""
+        try:
+            result = _native.lookup_entity_at(
+                entity_id, self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except ValueError as e:
+            raise InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+        self._predates = bool(result.get("predates_recorded_history", False))
+        self._arm = result
+        return result.get("entity")
+
+    def query(self, query_str: str):
+        """Refuses: query execution has no temporal path (raises)."""
+        raise TemporalUnsupported(
+            "Snapshot.query has no temporal path: the query engine reads the "
+            "present-tense index. Use CodeGraph.query for present-tense search, "
+            "or Snapshot.find / Snapshot.traverse(direction='out') for as-of-T reads."
+        )
+
+    def callers(self, entity_id: str) -> list:
+        """Refuses: upstream walks have no temporal path (raises)."""
+        raise TemporalUnsupported(
+            "Snapshot.callers has no temporal path: Macrame's temporal leg follows "
+            "outgoing edges only. Use CodeGraph.callers for present-tense callers, "
+            "or Snapshot.callees / Snapshot.traverse(direction='out') for as-of-T reads."
+        )
+
+    def callees(self, entity_id: str) -> list:
+        """Direct callees as of T: full entity dicts, never present-tense bodies."""
+        nodes = self.traverse(entity_id, direction="out",
+                              edge_kinds=["calls"], max_depth=1)
+        ids = [n["id"] for n in nodes
+               if isinstance(n, dict) and n.get("id") and n["id"] != entity_id
+               and n.get("depth", 1) == 1]
+        if not ids:
+            return []
+        try:
+            batch = _native.lookup_entities_at(
+                ids, self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except ValueError as e:
+            raise InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+        self._predates = bool(batch.get("predates_recorded_history", False))
+        found = batch.get("entities", {})
+        return [found[i] for i in ids if found.get(i)]
+
+    def traverse(self, entity_id: str, direction: str = "both",
+                 edge_kinds: list | None = None,
+                 max_depth: int = 3) -> list:
+        """Downstream walk as of T (`direction='out'` only)."""
+        if direction.strip().lower() in ("in", "upstream", "both"):
+            raise TemporalUnsupported(
+                f"Snapshot.traverse(direction={direction!r}) has no temporal path: "
+                "Macrame's temporal leg follows outgoing edges only. Pass "
+                "direction='out', or use CodeGraph.traverse for present-tense walks."
+            )
+        try:
+            return _native.traverse_at(
+                entity_id, max_depth, edge_kinds or [], direction,
+                self._timestamp, self._branch)
+        except ValueError as e:
+            raise InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+
+    def read_bytes(self, entity_id: str, start: int | None = None,
+                   end: int | None = None):
+        """Exact source bytes for one entity as of T; `None` when absent."""
+        entity, raw, _ref = self._read_raw(entity_id)
+        if entity is None or raw is None:
+            return None
+        if start is None and end is None:
+            return raw
+        lo = 0 if start is None else start
+        hi = len(raw) if end is None else end
+        if not (0 <= lo <= hi <= len(raw)):
+            raise InvalidRequest(
+                f"range [{lo}, {hi}] is outside {entity['id']}'s "
+                f"{len(raw)}-byte span at {self._timestamp}"
+            )
+        return raw[lo:hi]
+
+    def read_source(self, entity_id: str):
+        """Line-numbered source for one entity as of T (§3.0 display path)."""
+        entity, raw, ref = self._read_raw(entity_id)
+        if entity is None or raw is None:
+            return None
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if ref.get("full_file"):
+            ref_start, ref_end = 1, len(lines)
+        else:
+            ref_start = int(ref.get("start_line", 1))
+            ref_end = int(ref.get("end_line", ref_start))
+        si = max(0, ref_start - 1)
+        ei = min(len(lines), ref_end)
+        numbered = []
+        for index in range(si, ei):
+            numbered.append(str(index + 1) + "\t" + lines[index] + "\n")
+        return "".join(numbered)
+
+    def _read_raw(self, entity_id: str):
+        """`(entity-at-T, exact bytes, source ref)` shared by the readers."""
+        entity = self.find(entity_id)
+        if entity is None:
+            return None, None, None
+        try:
+            ref = _native.entity_source_ref_at(
+                entity["id"], self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except ValueError as e:
+            raise InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+        if ref is None:  # vanished between the two folds; answer as absent
+            return None, None, None
+        digest = ref.get("digest")
+        if not digest:
+            raise ContentUnavailable(
+                f"no source blob recorded for {ref.get('file_path')} "
+                f"at {self._timestamp} (predates blob storage, or the file "
+                f"was excluded, oversize, or blobs disabled — "
+                f"coderadar.blob_stats() shows this session's puts/skips)"
+            )
+        if not ref.get("has_span") and not ref.get("full_file"):
+            handler = ref.get("handler_id")
+            hint = f"; read its handler {handler} instead" if handler else ""
+            raise ContentUnavailable(
+                f"{ref.get('id')} is a synthetic route with no source span{hint}"
+            )
+        try:
+            blob = _native.blob_get(digest)
+        except ValueError as e:
+            raise ContentUnavailable(
+                f"recorded digest {digest!r} for {ref.get('file_path')} "
+                f"at {self._timestamp} is malformed: {e}"
+            ) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+        if blob is None:
+            raise ContentUnavailable(
+                f"source blob {digest} for {ref.get('file_path')} "
+                f"at {self._timestamp} is recorded but unresolvable "
+                f"(bytes gone — restore the hot+cold backup pair)"
+            )
+        raw = bytes(blob)
+        if ref.get("full_file"):
+            return entity, raw, ref
+        lo, hi = int(ref["span_start"]), int(ref["span_end"])
+        if not (0 <= lo <= hi <= len(raw)):
+            raise ContentUnavailable(
+                f"recorded span [{lo}, {hi}] for {ref.get('id')} exceeds "
+                f"blob bytes ({len(raw)} at digest {digest}): ledger and "
+                f"blob disagree"
+            )
+        return entity, raw[lo:hi], ref
+
+
+__all__ = sorted(set(__all__) | {"Snapshot"})

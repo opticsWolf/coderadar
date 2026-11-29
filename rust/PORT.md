@@ -1478,8 +1478,8 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **341/342 (99.7%)**, still 0 absent modules. Remaining: `__init__` 1
-(`Snapshot`).
+Surface: **342/342 (100%)**, 0 absent modules — the surface half of the port
+is complete. Remaining work is packaging and hygiene (closure G6–G9).
 
 ## Cold-start staleness primitives (Unit 59, closure G4)
 
@@ -1580,6 +1580,30 @@ cases (`tests/test_facade_coldstart.py`).
 - `tests/test_facade_cli.py`: all 65 `--help` exit 0, the mapping is asserted
   for six representative commands, and `main` is proven to create a store and
   return the binary's exit code.
+
+## `Snapshot`: the last missing name (Unit 64, closure G3)
+
+- `coderadar.Snapshot` is back, with the reference's signature and properties
+  (`branch`, `timestamp`, `basis`, `horizon`, `commit`, `dirty_at_commit`,
+  `address`, `parent_drift`, `predates_recorded_history`) plus `find`,
+  `callees`, `traverse`, `read_bytes`, `read_source`, and the two documented
+  refusals (`query`, `callers`). `CodeGraph.as_of` returns it again.
+- **Engine-first, not a re-port:** five facade natives
+  (`normalize_timestamp`, `lookup_entity_at`, `lookup_entities_at`,
+  `entity_source_ref_at`, `traverse_at`) are passthroughs to
+  `core_indexer::api`; the as-of-T walk calls the engine's one implementation
+  through `core_indexer::traverse_at_nodes` instead of a second BFS. The class
+  exists in Python only because it caches the resolved arm per snapshot.
+- `tests/test_facade_snapshot.py` runs one probe under **both** packages and
+  compares the reports — arm metadata, find/absent, at-T bytes and slices, bad
+  ranges, callees, a depth-3 walk, the three `TemporalUnsupported` refusals, a
+  garbage direction (`InvalidRequest`), source before/after an update, and the
+  pre-history answer — then pins the facade's values.
+- Timestamp truncation bit us once: a T with `.000000` computed in the same
+  second as the write folds *before* it, so every read answers "not yet
+  recorded" (the reference behaves identically). The test sleeps past the
+  second boundary, as the reference tests do.
+- **Surface: 342/342 (100%), 0 absent modules.** D3 is green.
 
 ---
 

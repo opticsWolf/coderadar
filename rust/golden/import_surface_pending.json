@@ -1,12 +1,8 @@
 {
- "coverage": 0.9971,
+ "coverage": 1.0,
  "declared_names": 342,
  "import_errors": {},
  "missing_modules": [],
- "missing_names": {
-  "__init__": [
-   "Snapshot"
-  ]
- },
- "resolved_names": 341
+ "missing_names": {},
+ "resolved_names": 342
 }

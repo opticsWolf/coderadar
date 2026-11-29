@@ -166,15 +166,21 @@ class CodeGraph:
     def as_of(
         self,
         timestamp: str,
-        query: str = "",
-        symbols: list[str] | None = None,
         branch: str = "main",
         strict: bool = False,
         at: str | None = None,
         valid: bool = False,
     ) -> Any:
-        return _native.as_of(
-            timestamp, query, symbols, branch, strict=strict, at=at, valid=valid
+        """Return a point-in-time snapshot (see `Snapshot`).
+
+        `at=` addresses a commit directly, so the positional is not normalized
+        against it (a sha is not a timestamp).
+        """
+        from . import Snapshot
+
+        normalized = "" if at is not None else _native.normalize_timestamp(timestamp or "")
+        return Snapshot(
+            self, normalized, branch, strict=bool(strict), at=at, valid=bool(valid)
         )
 
     def verify_history(

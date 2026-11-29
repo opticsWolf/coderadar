@@ -3863,6 +3863,32 @@ fn validate_edge_kinds(kinds: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The temporal walk behind `Snapshot.traverse`, reusable from the facade
+/// crate so there is one implementation of the as-of-T traversal.
+///
+/// # Errors
+/// Returns the binding's refusals: an unknown direction or edge kind, or a
+/// missing graph/store.
+pub fn traverse_at_nodes(
+    py: Python<'_>,
+    start_id: &str,
+    max_depth: usize,
+    edge_kinds: &[String],
+    direction: &str,
+    as_of: &str,
+    branch: &str,
+) -> PyResult<Vec<PyObject>> {
+    traverse(
+        py,
+        start_id,
+        max_depth,
+        edge_kinds.to_vec(),
+        direction,
+        Some(as_of.to_string()),
+        branch,
+    )
+}
+
 /// Lower-case, dedupe, alias `inherits` → `extends`, and read empty as all.
 fn normalize_edge_kinds(edge_kinds: &[String]) -> Vec<String> {
     let mut v: Vec<String> = edge_kinds

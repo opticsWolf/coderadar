@@ -26,15 +26,16 @@ before anything is called done.
 | `rust-anything gate rust/coderadar` | **4447/4447**, size 9481 Rust / 3188 Python (3.0x) |
 | `python rust/cli_parity.py` | 72/59 commands, 15/15 payloads, 7/7 text renderings |
 | `python rust/mcp_conformance.py` | 49 tools, 3 resources |
-| `python rust/import_surface.py --check` | **341/342 (99.7%)**, 0 absent modules |
+| `python rust/import_surface.py --check` | **342/342 (100%)**, 0 absent modules |
 | embedding contract (`--ignored`) | 4.328e-4 max drift, identical top-3 |
 | `python rust/smoke.py` | release binary end-to-end, no Python DLL |
 
-Contract gates: **D1 ✅ D2 ✅ D4 ✅ D6 ✅**, **D3 ⚠️ 1 name (`Snapshot`)**, **D5 ⚠️
-cutover never applied**.
+Contract gates: **D1 ✅ D2 ✅ D3 ✅ D4 ✅ D6 ✅**, **D5 ⚠️ cutover never
+applied**.
 
-Unit status: **G4 ✅, G3-counters ✅, G5 ✅, G1 ✅, G2 ✅**; only G3
-`Snapshot` is left before D3 is green.
+Unit status: **G1 ✅, G2 ✅, G3 ✅, G4 ✅, G5 ✅**. The surface half of the
+port is complete; what remains is packaging and hygiene (**G6–G9**), and the
+cutover flip stays a separate decision.
 
 ---
 
@@ -157,8 +158,8 @@ same effect as the reference.
      the same JSON as `coderadar <cmd> --format json`.
    - Re-run `rust/cli_parity.py`; the 55 shared commands must stay 15/15.
 
-**Acceptance met:** surface **341/342**; `CliRunner().invoke(cli.cli, ["status"])`
-works; no new Python business logic (allowlist test only marshals).
+**Acceptance met:** surface **342/342** at the end of G3; `CliRunner().invoke(cli.cli,
+["status"])` works; no new Python business logic (allowlist test only marshals).
 
 **As built:** instead of serializing to `cli_commands.json` and rebuilding the
 parameters, `scripts/extract_cli_surface.py` copies each command's decorator

@@ -392,6 +392,164 @@ fn blob_get(py: Python<'_>, digest: String) -> PyResult<Py<PyAny>> {
         .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
 }
 
+fn normalize_timestamp_inner(timestamp: String) -> Result<String, String> {
+    core_indexer::api::normalize_timestamp(&timestamp)
+}
+
+/// `normalize_timestamp` — Macrame canonical UTC, or `InvalidRequest`.
+#[pyfunction]
+#[pyo3(name = "normalize_timestamp", signature = (timestamp))]
+fn normalize_timestamp(timestamp: String) -> PyResult<String> {
+    normalize_timestamp_inner(timestamp).map_err(error)
+}
+
+fn lookup_entities_at_inner(
+    entity_ids: Vec<String>,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> Result<serde_json::Value, String> {
+    let store = crate::state::store()?;
+    core_indexer::api::lookup_at(
+        &store,
+        &entity_ids,
+        &timestamp,
+        &branch,
+        strict,
+        at.as_deref(),
+        valid,
+    )
+}
+
+/// Batched as-of-T entity fold: `{entities: {id: dict | None}, predates_recorded_history,
+/// basis, horizon, sha, dirty_at_commit, address, parent_drift, fold_ts, lineage}`.
+#[pyfunction]
+#[pyo3(name = "lookup_entities_at", signature = (entity_ids, timestamp, branch=String::from("main"), strict=false, at=None, valid=false))]
+fn lookup_entities_at(
+    py: Python<'_>,
+    entity_ids: Vec<String>,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> PyResult<Py<PyAny>> {
+    lookup_entities_at_inner(entity_ids, timestamp, branch, strict, at, valid)
+        .map_err(error)
+        .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
+}
+
+fn lookup_entity_at_inner(
+    entity_id: String,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> Result<serde_json::Value, String> {
+    let batch = lookup_entities_at_inner(
+        vec![entity_id.clone()],
+        timestamp,
+        branch,
+        strict,
+        at,
+        valid,
+    )?;
+    let mut out = batch.as_object().cloned().unwrap_or_default();
+    let entity = out
+        .get("entities")
+        .and_then(|entities| entities.get(&entity_id))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    out.remove("entities");
+    out.insert("entity".to_string(), entity);
+    Ok(serde_json::Value::Object(out))
+}
+
+/// One entity as of T plus the arm's metadata; `entity` is `None` when absent.
+#[pyfunction]
+#[pyo3(name = "lookup_entity_at", signature = (entity_id, timestamp, branch=String::from("main"), strict=false, at=None, valid=false))]
+fn lookup_entity_at(
+    py: Python<'_>,
+    entity_id: String,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> PyResult<Py<PyAny>> {
+    lookup_entity_at_inner(entity_id, timestamp, branch, strict, at, valid)
+        .map_err(error)
+        .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
+}
+
+fn entity_source_ref_at_inner(
+    entity_id: String,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> Result<serde_json::Value, String> {
+    let store = crate::state::store()?;
+    let batch = core_indexer::api::source_refs_at(
+        &store,
+        std::slice::from_ref(&entity_id),
+        &timestamp,
+        &branch,
+        strict,
+        at.as_deref(),
+        valid,
+    )?;
+    Ok(batch
+        .get("refs")
+        .and_then(|refs| refs.get(&entity_id))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+/// Where one entity's bytes live at T (ten keys), or `None` when absent.
+#[pyfunction]
+#[pyo3(name = "entity_source_ref_at", signature = (entity_id, timestamp, branch=String::from("main"), strict=false, at=None, valid=false))]
+fn entity_source_ref_at(
+    py: Python<'_>,
+    entity_id: String,
+    timestamp: String,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+) -> PyResult<Py<PyAny>> {
+    entity_source_ref_at_inner(entity_id, timestamp, branch, strict, at, valid)
+        .map_err(error)
+        .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
+}
+
+/// Downstream walk as of T: the engine's one temporal traversal, not a copy.
+#[pyfunction]
+#[pyo3(name = "traverse_at", signature = (start_id, max_depth, edge_kinds, direction, timestamp, branch=String::from("main")))]
+fn traverse_at(
+    py: Python<'_>,
+    start_id: String,
+    max_depth: i64,
+    edge_kinds: Vec<String>,
+    direction: String,
+    timestamp: String,
+    branch: String,
+) -> PyResult<Vec<Py<PyAny>>> {
+    core_indexer::traverse_at_nodes(
+        py,
+        &start_id,
+        max_depth.max(0) as usize,
+        &edge_kinds,
+        &direction,
+        &timestamp,
+        &branch,
+    )
+}
+
 fn archive_inner(cutoff: Option<String>) -> Result<serde_json::Value, String> {
     let out = port::archive(cutoff)?;
     Ok(out)
@@ -2753,6 +2911,11 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_names, m)?)?;
     m.add_function(wrap_pyfunction!(explore, m)?)?;
     m.add_function(wrap_pyfunction!(traverse, m)?)?;
+    m.add_function(wrap_pyfunction!(traverse_at, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_timestamp, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup_entity_at, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup_entities_at, m)?)?;
+    m.add_function(wrap_pyfunction!(entity_source_ref_at, m)?)?;
     m.add_function(wrap_pyfunction!(query, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_file_path, m)?)?;
     m.add_function(wrap_pyfunction!(blob_get, m)?)?;
