@@ -1,5 +1,5 @@
 {
- "coverage": 0.6784,
+ "coverage": 0.6842,
  "declared_names": 342,
  "import_errors": {},
  "missing_modules": [],
@@ -74,10 +74,6 @@
    "visualize",
    "watch"
   ],
-  "ops": [
-   "ingest_history",
-   "open_project"
-  ],
   "render": [
    "affected",
    "annotation_stored",
@@ -123,5 +119,5 @@
    "verify_history"
   ]
  },
- "resolved_names": 232
+ "resolved_names": 234
 }

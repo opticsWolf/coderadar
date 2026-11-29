@@ -1478,8 +1478,8 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **232/342 (67.8%)**, still 0 absent modules. Remaining: `cli` 65,
-`render` 42, `__init__` 1 (`Snapshot`), `ops` 2.
+Surface: **234/342 (68.4%)**, still 0 absent modules. Remaining: `cli` 65,
+`render` 42, `__init__` 1 (`Snapshot`).
 
 ## Cold-start staleness primitives (Unit 59, closure G4)
 
@@ -1517,6 +1517,27 @@ cases (`tests/test_facade_coldstart.py`).
   facade binds the natives directly because the engine is always linked.
 - `tests/test_facade_session_stats.py`: shape, reset-before-analyze,
   `stored >= 1` and `bytes > 0` after analyze, clean edge persistence.
+
+## Project opener and git ingest (Unit 61, closure G5)
+
+- `api::open_project` joins the pieces the MCP session already used: the
+  selector walk, `activate_root` (broken TOML reported, never fatal), cwd
+  adoption, `coldstart_build_graph` and the loaded generation's stats. The
+  "already serving" branch returns `source: "already"` and rebuilds nothing.
+- The opener reports the **marker by name** (`.coderadar` / `.coderadar.toml`):
+  `ResolvedRoot` records the root itself, so `file_name()` would have said
+  `proj` — the reference reports the marker that confirmed it.
+- `ensure` returns `served_stats()`, not the build report: the analyze path
+  reports its own counters (`files_indexed`), while the opener's contract is
+  the generation summary callers read next (`file_count`, `modules`, ...).
+- `ops_ingest_history` takes the store path explicitly. The reference refuses
+  a missing store on purpose: this op creates a commit-time store when the
+  path is missing, and creating one by accident is the mistake the signature
+  avoids. The shim resolves `graph._db_path` and keeps the four refusals; the
+  engine (`api::ingest_history`) owns the walk, windows and generations.
+- Name note: the package-level `ingest_history` stays the renderer (the
+  gate's recorded cases call it); `coderadar.ops.ingest_history` is the
+  reference's git op, which is where every reference caller looks.
 
 ---
 

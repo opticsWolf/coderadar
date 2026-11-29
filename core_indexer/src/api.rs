@@ -3472,6 +3472,111 @@ pub fn coldstart_build_graph(root: &str, create_store: bool) -> Result<Value, St
     }))
 }
 
+/// Resolve, enter and ensure a project — the shared project opener.
+///
+/// Walks to the `.coderadar` marker (or `.coderadar.toml`) above `path`,
+/// makes that root the process cwd, activates its TOML and, when `ensure`
+/// is set, cold-starts or indexes it. Returns
+/// `{root, marker, confirmed, source, config_ignored, config_error, stats}`
+/// where `source` is the ladder rung that chose the root (`"already"` when
+/// this root is already served — nothing is rebuilt) and `stats` is the
+/// post-ensure generation summary (`{}` when `ensure` is false).
+///
+/// # Errors
+/// Returns `InvalidRequest` for an unusable path or an unmarked root
+/// without `confirm`, and `EngineError` when the index will not build.
+/// A broken TOML never fails the open: it is reported in `config_error`
+/// and the defaults stand (the MCP warn-and-continue rule).
+pub fn open_project(path: &str, confirm: bool, ensure: bool) -> Result<Value, String> {
+    let selected = crate::mcp_runtime::resolve_selector(path).ok_or_else(|| {
+        format!(
+            "InvalidRequest: `{path}` names no readable directory, so no project can be              selected from it. Pass a directory (or any file inside one) and retry."
+        )
+    })?;
+    if !selected.confirmed() && !confirm {
+        return Err(format!(
+            "InvalidRequest: No `.coderadar/` or `.coderadar.toml` was found at or above              `{}`, so nothing confirms that directory as a project root. Run `coderadar init`              there if it should be one, or re-call with confirm=true to serve it anyway.",
+            selected.path.display()
+        ));
+    }
+    let root = selected.path.to_string_lossy().into_owned();
+    let marker = marker_name(&selected.path);
+    if already_serving(&selected.path) {
+        return Ok(json!({
+            "root": root,
+            "marker": marker,
+            "confirmed": selected.confirmed(),
+            "source": "already",
+            "config_ignored": [],
+            "config_error": Value::Null,
+            "stats": served_stats(),
+        }));
+    }
+    let (ignored, config_error) = match crate::config_activation::activate_root(&selected.path) {
+        Ok(report) => (
+            report.get("ignored").cloned().unwrap_or_else(|| json!([])),
+            report.get("config_error").cloned().unwrap_or(Value::Null),
+        ),
+        Err(error) => (json!([]), json!(error)),
+    };
+    std::env::set_current_dir(&selected.path)
+        .map_err(|error| format!("EngineError: cannot enter `{root}`: {error}"))?;
+    let mut stats = json!({});
+    if ensure {
+        coldstart_build_graph(&root, false).map_err(|error| {
+            format!("EngineError: project opens but the index will not build: {error}")
+        })?;
+        // The analyze path reports its own counters; the opener promises the
+        // loaded generation's summary, which is what callers read next.
+        stats = served_stats();
+    }
+    Ok(json!({
+        "root": root,
+        "marker": marker,
+        "confirmed": selected.confirmed(),
+        "source": selected.source,
+        "config_ignored": ignored,
+        "config_error": config_error,
+        "stats": stats,
+    }))
+}
+
+/// The marker file/dir that confirmed `root`, by name — `.coderadar` or
+/// `.coderadar.toml`. `ResolvedRoot` records the root itself; the reference
+/// reports the marker that confirmed it, so name it here.
+fn marker_name(root: &std::path::Path) -> Option<String> {
+    for name in [".coderadar", ".coderadar.toml"] {
+        if root.join(name).exists() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Whether `path` is already the process cwd (the pre-ops rule compared the
+/// served root, not the index: staying put rebuilds nothing).
+fn already_serving(path: &std::path::Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let cwd = crate::fs::strip_verbatim_prefix(cwd);
+    let target = crate::fs::strip_verbatim_prefix(path.to_path_buf());
+    if cfg!(windows) {
+        cwd.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+    } else {
+        cwd == target
+    }
+}
+
+/// The loaded generation's summary, or `{}` when nothing is loaded.
+fn served_stats() -> Value {
+    crate::GLOBAL_GRAPH
+        .read()
+        .as_ref()
+        .map(|graph| stats(&graph.snapshot()))
+        .unwrap_or_else(|| json!({}))
+}
+
 #[cfg(test)]
 mod embedding_model_tests {
     use super::*;

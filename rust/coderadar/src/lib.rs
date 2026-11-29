@@ -1603,6 +1603,53 @@ fn stats_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
     value_result(py, Ok(core_indexer::api::stats_full(&snap)))
 }
 
+/// Resolve, enter and ensure a project (the shared project opener).
+#[pyfunction]
+#[pyo3(name = "open_project", signature = (path, confirm=false, ensure=true))]
+fn open_project_op(py: Python<'_>, path: &str, confirm: bool, ensure: bool) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::open_project(path, confirm, ensure))
+}
+
+/// Commit-driven history ingest into the trunk or a branch lineage.
+///
+/// Takes the store path explicitly: the op creates a commit-time store when
+/// the path is missing, and creating one by accident is the mistake this
+/// signature refuses to make.
+#[pyfunction]
+#[pyo3(name = "ops_ingest_history", signature = (
+    store_path, repo, branch="main", from_sha=None, dry_run=false,
+    lineage=None, parent_ref="main", to_sha=None
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the Python ingest_history parameters"
+)]
+fn ops_ingest_history_op(
+    py: Python<'_>,
+    store_path: &str,
+    repo: &str,
+    branch: &str,
+    from_sha: Option<String>,
+    dry_run: bool,
+    lineage: Option<String>,
+    parent_ref: &str,
+    to_sha: Option<String>,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::ingest_history(
+            store_path,
+            repo,
+            branch,
+            from_sha.as_deref(),
+            to_sha.as_deref(),
+            dry_run,
+            lineage.as_deref(),
+            parent_ref,
+        ),
+    )
+}
+
 /// Cumulative blob activity for the loaded generation (§1.9, DR-30).
 ///
 /// Reset by `analyze`/`load_snapshot`, incremented by every write-through
@@ -2770,6 +2817,8 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(analyze_op, m)?)?;
     m.add_function(wrap_pyfunction!(stats_op, m)?)?;
+    m.add_function(wrap_pyfunction!(open_project_op, m)?)?;
+    m.add_function(wrap_pyfunction!(ops_ingest_history_op, m)?)?;
     m.add_function(wrap_pyfunction!(blob_stats_op, m)?)?;
     m.add_function(wrap_pyfunction!(edge_persist_error_op, m)?)?;
     m.add_function(wrap_pyfunction!(reindex_op, m)?)?;
