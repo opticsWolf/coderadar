@@ -5,6 +5,7 @@ pub mod agent;
 pub mod annotations;
 pub mod api;
 pub mod clones;
+pub mod coldstart;
 pub mod config_activation;
 pub mod extract;
 mod ffi_config;

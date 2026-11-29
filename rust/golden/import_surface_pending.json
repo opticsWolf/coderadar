@@ -1,5 +1,5 @@
 {
- "coverage": 0.6637,
+ "coverage": 0.6725,
  "declared_names": 342,
  "import_errors": {},
  "missing_modules": [],
@@ -76,11 +76,6 @@
    "visualize",
    "watch"
   ],
-  "coldstart": [
-   "stale_source_files",
-   "store_db_path",
-   "store_is_fresh"
-  ],
   "ops": [
    "ingest_history",
    "open_project"
@@ -130,5 +125,5 @@
    "verify_history"
   ]
  },
- "resolved_names": 227
+ "resolved_names": 230
 }

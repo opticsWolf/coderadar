@@ -330,7 +330,7 @@ fn watch_changes_op(
                 '    "NoIndex", "NotFound", "OpError", "TemporalUnsupported",\n'
                 '})\n'
             )
-            for name in (
+            native_names = (
                 "doc_description", "doc_names", "doc_text", "skill_description",
                 "skill_names", "skill_text", "coldstart_build_graph", "is_excluded",
                 "project_files", "find_marker", "record_project", "last_project_for",
@@ -346,8 +346,13 @@ fn watch_changes_op(
                 "startup_elapsed", "startup_progress_message",
                 "lifecycle_parent_alive", "lifecycle_parent_pid",
                 "lazy_should_ask", "lazy_trade_up", "stats",
-            ):
+                "coldstart_store_db_path", "coldstart_store_is_fresh",
+                "coldstart_stale_source_files",
+            )
+            for name in native_names:
                 text += f"{name} = _native.{name}\n"
+            exports = ",\n".join(f'    "{name}"' for name in native_names)
+            text += f"__all__ = sorted(set(__all__) | {{\n{exports},\n}})\n"
             facade.write_text(text, encoding="utf-8")
         if "def _coerce(" not in text:
             text += (

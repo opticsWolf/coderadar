@@ -1478,9 +1478,35 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **227/342 (66.4%)**, still 0 absent modules. Remaining: `cli` 65,
+Surface: **230/342 (67.2%)**, still 0 absent modules. Remaining: `cli` 65,
 `render` 42, `__init__` 3 (`Snapshot`, `blob_stats`, `edge_persist_error`),
-`coldstart` 3, `ops` 2.
+`ops` 2.
+
+## Cold-start staleness primitives (Unit 59, closure G4)
+
+- `core_indexer/src/coldstart.rs` owns `store_db_path`, `store_is_fresh` and
+  `stale_source_files`. The path honours `[database] path` (absolute as-is,
+  relative root-relative, broken config -> default) and reads the config
+  without activating it, so asking where the store lives cannot become a
+  project switch.
+- The freshness walk reuses `api::project_files`, i.e. the same exclusion
+  matcher and extension set `analyze` uses. A build directory or a non-code
+  file can therefore never make a store look stale, and the check carries no
+  second copy of the rules.
+- New natives: `coldstart_store_db_path`, `coldstart_store_is_fresh`,
+  `coldstart_stale_source_files` (grace defaults to 2.0 s). The shim
+  `coderadar/coldstart.py` returns `Path` objects and re-exports
+  `INDEXABLE_EXTS` / `STALENESS_SKIP_DIRS` for import compatibility.
+- Fixed in passing: `build_graph` now defaults `create_store=False` like the
+  reference. Passing the native default (`true`) would have planted a marker
+  from a background index — exactly the self-confirming root guess the
+  reference avoids.
+- `rust/after_bridge.py` now extends `__all__` from the native-name tuple it
+  installs. The startup/lazy/lifecycle names had attributes but no `__all__`
+  entries, so a re-bridge would have silently dropped them from star imports.
+
+Tests: 5 engine cases (`cargo test -p core_indexer coldstart`) and 10 facade
+cases (`tests/test_facade_coldstart.py`).
 
 ---
 

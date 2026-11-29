@@ -2533,6 +2533,37 @@ fn coldstart_build_graph_op(py: Python<'_>, root: &str, create_store: bool) -> P
 }
 
 #[pyfunction]
+#[pyo3(name = "coldstart_store_db_path")]
+fn coldstart_store_db_path_op(root: &str) -> String {
+    core_indexer::coldstart::store_db_path(std::path::Path::new(root))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[pyfunction]
+#[pyo3(name = "coldstart_store_is_fresh", signature = (root, db_path, grace_s=None))]
+fn coldstart_store_is_fresh_op(root: &str, db_path: &str, grace_s: Option<f64>) -> bool {
+    core_indexer::coldstart::store_is_fresh(
+        std::path::Path::new(root),
+        std::path::Path::new(db_path),
+        grace_s.unwrap_or(core_indexer::coldstart::DEFAULT_GRACE_SECONDS),
+    )
+}
+
+#[pyfunction]
+#[pyo3(name = "coldstart_stale_source_files", signature = (root, db_path, grace_s=None))]
+fn coldstart_stale_source_files_op(root: &str, db_path: &str, grace_s: Option<f64>) -> Vec<String> {
+    core_indexer::coldstart::stale_source_files(
+        std::path::Path::new(root),
+        std::path::Path::new(db_path),
+        grace_s.unwrap_or(core_indexer::coldstart::DEFAULT_GRACE_SECONDS),
+    )
+    .into_iter()
+    .map(|path| path.to_string_lossy().into_owned())
+    .collect()
+}
+
+#[pyfunction]
 #[pyo3(name = "is_excluded", signature = (root, path, is_dir=false, extra=None))]
 fn is_excluded_op(root: &str, path: &str, is_dir: bool, extra: Option<Vec<String>>) -> bool {
     core_indexer::api::is_excluded(root, path, is_dir, &extra.unwrap_or_default())
@@ -2791,6 +2822,9 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(skill_description_op, m)?)?;
     m.add_function(wrap_pyfunction!(skill_text_op, m)?)?;
     m.add_function(wrap_pyfunction!(coldstart_build_graph_op, m)?)?;
+    m.add_function(wrap_pyfunction!(coldstart_store_db_path_op, m)?)?;
+    m.add_function(wrap_pyfunction!(coldstart_store_is_fresh_op, m)?)?;
+    m.add_function(wrap_pyfunction!(coldstart_stale_source_files_op, m)?)?;
     m.add_function(wrap_pyfunction!(is_excluded_op, m)?)?;
     m.add_function(wrap_pyfunction!(project_files_op, m)?)?;
     m.add_function(wrap_pyfunction!(find_marker_op, m)?)?;

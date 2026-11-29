@@ -26,7 +26,7 @@ are partially done.
 |---|---|---|
 | **D1 Protocol** | `coderadar mcp serve` is MCP-spec valid and schema-compatible with the Python server for all 35 shared tools. | ✅ 49 schema-valid tools; conformance harness green |
 | **D2 CLI contract** | Every Python command accepts the same options, defaults, exit codes and output formats. | ✅ inventory, `--help`, exit codes, `--format` and 15/15 payloads green |
-| **D3 Python surface** | `import coderadar.<module>` resolves the same public names, all delegating to Rust. | ⚠️ 227/342 (66.4%) public names; **0 modules absent** |
+| **D3 Python surface** | `import coderadar.<module>` resolves the same public names, all delegating to Rust. | ⚠️ 230/342 (67.2%) public names; **0 modules absent** |
 | **D4 Numeric fidelity** | Embedding vectors match Python exactly, or a recorded tolerance is enforced by a test. | ✅ 4.328e-4 max drift, identical ranking, tolerance test committed |
 | **D5 Cutover** | Rust binary is installed as `coderadar`; Python survives only as a shim; packaging reproducible. | ⚠️ `cutover.py` exists, never applied |
 | **D6 Closeout** | A committed audit script reports zero gaps; full verification matrix green. | ✅ `rust/audit.py` runs 9 checks green |
@@ -679,8 +679,8 @@ Landed in the S7/S5 closure:
 - `mcp.server`: `serve` and `set_launch_cwd` added, so the module matches the
   reference surface.
 
-Every module under `py_agent/src/coderadar` imports from the bridge. **227/342
-public names (66.4%)** now resolve; the remaining 115 are recorded in
+Every module under `py_agent/src/coderadar` imports from the bridge. **230/342
+public names (67.2%)** now resolve; the remaining 112 are recorded in
 `rust/golden/import_surface_pending.json`:
 
 | Module | Missing | What they are | Plan |
@@ -712,8 +712,8 @@ The surface is measured by `python rust/import_surface.py` (rewrites the
 baseline) and `--check` fails on regression.
 
 Evidence: `python -m pytest tests/test_import_surface.py` (passes; asserted
-against the recorded baseline) and 227/342 public names resolved
-(31.3% -> 66.4%), with every module present.
+against the recorded baseline) and 230/342 public names resolved
+(31.3% -> 67.2%), with every module present.
 
 ### P2b — MCP handles and the last absent module (done)
 

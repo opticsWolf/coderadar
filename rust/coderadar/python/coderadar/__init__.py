@@ -298,6 +298,9 @@ skill_description = _native.skill_description
 skill_names = _native.skill_names
 skill_text = _native.skill_text
 coldstart_build_graph = _native.coldstart_build_graph
+coldstart_store_db_path = _native.coldstart_store_db_path
+coldstart_store_is_fresh = _native.coldstart_store_is_fresh
+coldstart_stale_source_files = _native.coldstart_stale_source_files
 is_excluded = _native.is_excluded
 project_files = _native.project_files
 find_marker = _native.find_marker
@@ -344,7 +347,9 @@ __all__ = sorted(set(__all__) | {
     "ContentUnavailable", "EngineError", "InvalidRequest", "MissingDependency",
     "MutationFailed", "NoEmbeddings", "NoExtension", "NoIndex", "NotFound",
     "OpError", "TemporalUnsupported",
-    "coldstart_build_graph", "config_json", "content_hash", "doc_description",
+    "coldstart_build_graph", "coldstart_stale_source_files",
+    "coldstart_store_db_path", "coldstart_store_is_fresh",
+    "config_json", "content_hash", "doc_description",
     "doc_names", "doc_text", "embed_body", "embed_cache_key", "embedding_batch",
     "embedding_settings", "embed_preprocess_version", "find_marker",
     "graphrag_build_context", "graphrag_execute", "is_excluded",
