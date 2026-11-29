@@ -1478,8 +1478,8 @@ machine it lives in the `coderadar-rs` uv tool venv
   (`stats()["indexed_root"]`), falling back to the process root only when no
   graph is loaded — the reference's own fallback order.
 
-Surface: **234/342 (68.4%)**, still 0 absent modules. Remaining: `cli` 65,
-`render` 42, `__init__` 1 (`Snapshot`).
+Surface: **276/342 (80.7%)**, still 0 absent modules. Remaining: `cli` 65,
+`__init__` 1 (`Snapshot`).
 
 ## Cold-start staleness primitives (Unit 59, closure G4)
 
@@ -1538,6 +1538,30 @@ cases (`tests/test_facade_coldstart.py`).
 - Name note: the package-level `ingest_history` stays the renderer (the
   gate's recorded cases call it); `coderadar.ops.ingest_history` is the
   reference's git op, which is where every reference caller looks.
+
+## The render surface, and text renderers move into the engine (Unit 62, closure G1)
+
+- `coderadar.render` now exposes all 50 reference renderers (42 missing + 8 the
+  old shim re-exported). One native dispatcher, `render_named(name, args_json)`,
+  backs 42 generated wrappers; the 8 engine helpers stay direct bindings.
+- **Sixteen renderers were actually missing**, not six: the ten data-only ops
+  (`module_children`, `resolve`, `dead_code`, `get_smells`, `find_clones`,
+  `find_scaffolding`, `history_of`, `as_of`, `verify_history`, `update_file`)
+  plus the six the CLI had normalized (`callers`, `callees`, `node`, `affected`,
+  `explore`, `traverse`). "32 exist" was true by name, false by text.
+- `tests/test_facade_render.py` compares 65 fixture calls against
+  `py_agent/src/coderadar/render.py` **exactly**, including em dashes, the
+  box-drawing arrows and the `%g` signal formatting; a call that raises on a
+  fixture must raise the same exception type.
+- The CLI now prints the ported text for those ten commands, and
+  `rust/cli_parity.py` gained a text half (7 commands). It normalizes only what
+  is genuinely per-process (finding order, `signals` key order — both come from
+  hash maps on both sides) and catches the case the JSON half could not: a
+  renderer that prints rows.
+- **Moved to the engine:** `render_remaining`, `render_data` and `render_api`
+  now live in `core_indexer` (`render_support` holds `friendly_entity_id` and
+  `display_file`, with `port.rs` delegating). Same text for CLI, MCP and Python;
+  gate size dropped from 3.4x back to **2.4x** (7636/3188) without line-golfing.
 
 ---
 

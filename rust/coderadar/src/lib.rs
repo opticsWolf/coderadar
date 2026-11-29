@@ -29,7 +29,9 @@ pub mod port;
 pub mod pyconv;
 pub mod pynum;
 pub mod render;
-mod render_remaining;
+// The pure text renderers live in the engine: the CLI, MCP and the Python
+// facade all read the same strings, so they are not a binding artifact.
+pub(crate) use core_indexer::{render_api, render_data, render_remaining};
 pub mod state;
 pub mod usage;
 pub mod visualize;
@@ -1650,6 +1652,17 @@ fn ops_ingest_history_op(
     )
 }
 
+/// Dispatch the public `render` surface: `name` plus the reference call's
+/// arguments as a JSON object.
+#[pyfunction]
+#[pyo3(name = "render_named")]
+fn render_named_op(name: &str, args: &str) -> PyResult<String> {
+    let args: serde_json::Value = serde_json::from_str(args).map_err(|error| {
+        pyo3::exceptions::PyValueError::new_err(format!("render_named: bad args JSON: {error}"))
+    })?;
+    crate::render_api::dispatch(name, &args).map_err(error)
+}
+
 /// Cumulative blob activity for the loaded generation (§1.9, DR-30).
 ///
 /// Reset by `analyze`/`load_snapshot`, incremented by every write-through
@@ -2819,6 +2832,7 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stats_op, m)?)?;
     m.add_function(wrap_pyfunction!(open_project_op, m)?)?;
     m.add_function(wrap_pyfunction!(ops_ingest_history_op, m)?)?;
+    m.add_function(wrap_pyfunction!(render_named_op, m)?)?;
     m.add_function(wrap_pyfunction!(blob_stats_op, m)?)?;
     m.add_function(wrap_pyfunction!(edge_persist_error_op, m)?)?;
     m.add_function(wrap_pyfunction!(reindex_op, m)?)?;

@@ -1,19 +1,6 @@
-#![expect(
-    dead_code,
-    reason = "ported renderer kept complete even where a CLI path does not call it"
-)]
-#![expect(
-    clippy::collapsible_if,
-    reason = "explicit branches mirror the Python renderer"
-)]
-#![expect(
-    clippy::trim_split_whitespace,
-    reason = "token splitting matches Python re.split"
-)]
-#![expect(clippy::useless_format, reason = "kept for template symmetry")]
 //! Exact pure renderers recorded from `py_agent/src/coderadar/render.py`.
-//! These are the gated counterparts of the normalized CLI renderers in
-//! `render.rs`; they never touch the graph.
+//! These are the gated counterparts of the normalized CLI renderers in the
+//! facade's `render`; they never touch the graph.
 
 use serde_json::{Map, Value};
 
@@ -28,7 +15,7 @@ pub fn py_type(value: &Value) -> &'static str {
     }
 }
 
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => false,
         Value::Number(n) => n.as_f64() != Some(0.0),
@@ -39,7 +26,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn py_repr(value: &Value) -> String {
+pub(crate) fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
         Value::Bool(true) => "True".to_string(),
@@ -60,7 +47,7 @@ fn py_repr(value: &Value) -> String {
     }
 }
 
-fn py_str(value: &Value) -> String {
+pub(crate) fn py_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         other => py_repr(other),
@@ -82,7 +69,7 @@ fn unwrap_object(value: &Value) -> &Value {
     value
 }
 
-fn object(value: &Value) -> Result<&Map<String, Value>, String> {
+pub(crate) fn object(value: &Value) -> Result<&Map<String, Value>, String> {
     unwrap_object(value).as_object().ok_or_else(|| {
         format!(
             "TypeError: '{}' object is not subscriptable",
@@ -93,16 +80,6 @@ fn object(value: &Value) -> Result<&Map<String, Value>, String> {
 
 fn field<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, String> {
     map.get(key).ok_or_else(|| format!("KeyError: '{key}'"))
-}
-
-fn get_field<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
-    match value {
-        Value::Object(map) => field(map, key),
-        other => Err(format!(
-            "TypeError: '{}' object is not subscriptable",
-            py_type(other)
-        )),
-    }
 }
 
 fn optional_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -123,7 +100,7 @@ fn value_string_field(map: &Map<String, Value>, key: &str) -> Result<String, Str
     value_string(field(map, key)?)
 }
 
-fn value_i64(value: &Value) -> i64 {
+pub(crate) fn value_i64(value: &Value) -> i64 {
     match value {
         Value::Number(n) => n.as_i64().unwrap_or(0),
         Value::Bool(b) => i64::from(*b),
@@ -131,21 +108,11 @@ fn value_i64(value: &Value) -> i64 {
     }
 }
 
-fn array<'a>(value: &'a Value, key: &str) -> Result<Vec<&'a Value>, String> {
-    match get_field(value, key)? {
-        Value::Array(items) => Ok(items.iter().collect()),
-        other => Err(format!(
-            "TypeError: '{}' object is not iterable",
-            py_type(other)
-        )),
-    }
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-fn pad_right(text: &str, width: usize) -> String {
+pub(crate) fn pad_right(text: &str, width: usize) -> String {
     let len = text.chars().count();
     if len >= width {
         text.to_string()
@@ -154,7 +121,7 @@ fn pad_right(text: &str, width: usize) -> String {
     }
 }
 
-fn pad_left(text: &str, width: usize) -> String {
+pub(crate) fn pad_left(text: &str, width: usize) -> String {
     let len = text.chars().count();
     if len >= width {
         text.to_string()
@@ -199,11 +166,7 @@ pub fn search_miss(
     explore: String,
 ) -> Result<String, String> {
     let kind = kind.unwrap_or_default();
-    let tokens: Vec<&str> = query
-        .trim()
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
     let suffix = if kind.is_empty() {
         String::new()
     } else {
@@ -596,7 +559,7 @@ pub fn no_embeddings(compute: String, reindex: String) -> Result<String, String>
     ))
 }
 
-fn why_lines(notes: &[Value], indent: &str) -> Result<Vec<String>, String> {
+pub(crate) fn why_lines(notes: &[Value], indent: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for note in notes {
         let map = note.as_object().ok_or_else(|| {
@@ -1002,7 +965,7 @@ pub fn annotation_versions(result: Value) -> Result<String, String> {
     let map = object(&result)?;
     let versions = field(map, "versions")?
         .as_array()
-        .ok_or_else(|| format!("TypeError: list indices must be integers or slices, not str"))?;
+        .ok_or_else(|| "TypeError: list indices must be integers or slices, not str".to_string())?;
     let subject = map
         .get("target")
         .or_else(|| map.get("id"))

@@ -94,27 +94,6 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(items) => {
-            let body: Vec<String> = items.iter().map(py_str).collect();
-            format!("[{}]", body.join(", "))
-        }
-        Value::Object(map) => {
-            let body: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("'{}': {}", k, py_str(v)))
-                .collect();
-            format!("{{{}}}", body.join(", "))
-        }
-    }
-}
-
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -137,8 +116,7 @@ fn volume(path: &Path) -> Option<String> {
 
 /// Port of `friendly_entity_id` (`py_agent/src/coderadar/ops.py:201`).
 pub fn friendly_entity_id(entity_id: String) -> Result<String, String> {
-    let friendly = entity_id.replace('\\', "/");
-    Ok(friendly.strip_prefix("./").unwrap_or(&friendly).to_string())
+    Ok(core_indexer::render_support::friendly_entity_id(&entity_id))
 }
 
 /// Port of `canonical_entity_id` (`py_agent/src/coderadar/ops.py:215`).
@@ -180,28 +158,7 @@ pub fn canonical_entity_id(entity_id: String) -> Result<String, String> {
 
 /// Port of `display_file` (`py_agent/src/coderadar/ops.py:258`).
 pub fn display_file(d: Value) -> Result<String, String> {
-    let Value::Object(map) = &d else {
-        return Err(format!(
-            "AttributeError: '{}' object has no attribute 'get'",
-            py_type(&d)
-        ));
-    };
-    for key in ["file_path", "file", "path"] {
-        if let Some(v) = map.get(key) {
-            if truthy(v) {
-                return Ok(py_str(v));
-            }
-        }
-    }
-    let id = map
-        .get("id")
-        .or_else(|| map.get("entity_id"))
-        .map(py_str)
-        .unwrap_or_default();
-    if let Some((file, _)) = id.split_once("::") {
-        return Ok(file.to_string());
-    }
-    Ok("?".to_string())
+    core_indexer::render_support::display_file(&d)
 }
 
 fn find_entity_inner(entity_id: &str) -> Result<Option<Value>, String> {

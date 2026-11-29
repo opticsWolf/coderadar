@@ -808,11 +808,13 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 external_flag("--rule-id"),
                 external_flag("--strictness").unwrap_or_else(|| "normal".to_string()),
             )?;
-            print_value(
-                &Value::Array(rows),
+            let entity_id = external_flag("--entity-id");
+            let rule_id = external_flag("--rule-id");
+            emit_result(
+                &Value::Array(rows.clone()),
                 &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |value| render::rows(rows_as_array(value)),
-            );
+                |_| crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref()),
+            )?;
         }
         "find-clones" => {
             ensure_loaded(project)?;
@@ -827,11 +829,17 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     .and_then(|value| value.parse::<i64>().ok())
                     .unwrap_or(100),
             )?;
-            print_value(
-                &Value::Array(rows),
+            let min_lines = external_flag("--min-lines")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(10);
+            let min_similarity = external_flag("--min-similarity")
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(0.8);
+            emit_result(
+                &Value::Array(rows.clone()),
                 &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |value| render::rows(rows_as_array(value)),
-            );
+                |_| crate::render_data::find_clones(&rows, min_lines, min_similarity),
+            )?;
         }
         "find-scaffolding" => {
             ensure_loaded(project)?;
@@ -841,11 +849,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     .and_then(|value| value.parse::<i64>().ok())
                     .unwrap_or(100),
             )?;
-            print_value(
-                &Value::Array(rows),
+            let include_secrets = tail.iter().any(|value| value == "--include-secrets");
+            emit_result(
+                &Value::Array(rows.clone()),
                 &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |value| render::rows(rows_as_array(value)),
-            );
+                |_| crate::render_data::find_scaffolding(&rows, include_secrets),
+            )?;
         }
         "exclude" => {
             let root = find_root(project);
@@ -948,7 +957,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let file = tail.first().ok_or_else(|| "missing file".to_string())?;
             let result = port::history_of(file.clone(), None)?;
             let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&result, &format, render::json_text)?;
+            emit_result(&result, &format, crate::render_data::history_of)?;
         }
         "revise-annotation" => {
             ensure_loaded(project)?;
@@ -1005,7 +1014,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .ok_or_else(|| "missing module id".to_string())?;
             let value = port::module_children(id.clone())?;
             let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            emit_result(&value, &format, crate::render_data::module_children)?;
         }
         "resolve" => {
             ensure_loaded(project)?;
@@ -1018,7 +1027,9 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .unwrap_or(5);
             let value = port::resolve(name.clone(), limit)?;
             let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            emit_result(&value, &format, |value| {
+                crate::render_data::resolve(value, "`coderadar_search`")
+            })?;
         }
         "diagnose" => {
             ensure_loaded(project)?;
@@ -1284,6 +1295,21 @@ fn emit(value: &Value, format: &str, text: impl FnOnce(&Value) -> String) -> Res
     Ok(())
 }
 
+/// `emit` for a renderer that can fail (the ported text renderers return
+/// `Result` where the reference raises).
+fn emit_result(
+    value: &Value,
+    format: &str,
+    text: impl FnOnce(&Value) -> Result<String, String>,
+) -> Result<(), String> {
+    if format == "json" {
+        println!("{}", pretty(value)?);
+    } else {
+        println!("{}", text(value)?);
+    }
+    Ok(())
+}
+
 fn print_value(value: &Value, format: &str, text: impl FnOnce(&Value) -> String) {
     if format == "json" {
         println!(
@@ -1460,9 +1486,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let rows = port::dead_code(min_confidence, include_test_reachable, max_findings)?;
-            print_value(&Value::Array(rows), &format, |v| {
-                render::rows(rows_as_array(v))
-            });
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::dead_code(&rows, min_confidence)
+            })?;
         }
         Command::Smells {
             entity_id,
@@ -1533,8 +1559,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             valid,
         } => {
             ensure_loaded(&project)?;
+            let timestamp_text = timestamp.unwrap_or_default();
             let result = port::as_of(
-                timestamp.unwrap_or_default(),
+                timestamp_text.clone(),
                 query.unwrap_or_default(),
                 if symbols.is_empty() {
                     None
@@ -1547,7 +1574,16 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 valid,
                 None,
             )?;
-            emit(&result, &cli.format, render::json_text)?;
+            let example =
+                format!("coderadar as-of --timestamp \"{timestamp_text}\" --symbols User");
+            emit_result(&result, &cli.format, |value| {
+                crate::render_data::as_of(
+                    value,
+                    Some(&example),
+                    "`coderadar query`",
+                    "`coderadar search`",
+                )
+            })?;
         }
         Command::VerifyHistory {
             from_ts,
@@ -1569,12 +1605,14 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 max_generations,
                 None,
             )?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, |value| {
+                crate::render_data::verify_history(value, offenders)
+            })?;
         }
         Command::HistoryOf { file } => {
             ensure_loaded(&project)?;
             let result = port::history_of(file, None)?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, crate::render_data::history_of)?;
         }
         Command::ChangesBetween {
             t1,
@@ -1754,7 +1792,10 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         Command::UpdateFile { file, content } => {
             ensure_loaded(&project)?;
             let result = port::update_file(file.to_string_lossy().to_string(), content, None)?;
-            emit(&result, &cli.format, render::json_text)?;
+            let from_content = false;
+            emit_result(&result, &cli.format, |value| {
+                crate::render_data::update_file(&file.to_string_lossy(), value, from_content)
+            })?;
         }
         Command::Annotate { about, body } => {
             ensure_loaded(&project)?;

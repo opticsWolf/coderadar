@@ -5,7 +5,10 @@ Compares the Python reference CLI with the Rust binary on:
 
 * command inventory and ``--help`` handling (the repository itself),
 * ``--format json`` acceptance for every command that advertises it,
-* JSON payload equality on a deterministic fixture project.
+* JSON payload equality on a deterministic fixture project,
+* text-rendering equality for the commands whose renderers were ported (the
+  JSON half cannot see a renderer that prints rows instead of the reference
+  text - closure plan G1).
 
 The payload half used to probe the live repository, where the store is
 rewritten between the two runs (cold-start replay), so row sets differed for
@@ -67,6 +70,20 @@ PROBES: dict[str, list[str]] = {
     "diagnose": [],
     "module-children": ["app.py::module"],
     "resolve": ["/health"],
+}
+
+#: Commands whose text output is compared too. `update-file` writes and
+#: `verify-history` needs a commit-time store, so they are covered by their
+#: renderer tests instead.
+TEXT_COMMANDS = {
+    "as-of",
+    "dead-code",
+    "find-clones",
+    "find-scaffolding",
+    "get-smells",
+    "history-of",
+    "module-children",
+    "resolve",
 }
 
 VOLATILE_KEYS = {
@@ -157,6 +174,38 @@ def row_key(row: dict) -> tuple:
     numeric = -float(rank) if isinstance(rank, (int, float)) else 0.0
     name = row.get("id", row.get("entity_id", row.get("file", "")))
     return (numeric, str(name), row.get("line", 0), row.get("rule_id", ""))
+
+
+def normalize_text(text: str, roots: tuple[str, ...], sort_lines: bool = False) -> str:
+    """Compare rendered text, not formatting accidents.
+
+    `sort_lines` is for findings lists: equally ranked rows come back in
+    per-process order in BOTH implementations (documented in rust/PORT.md),
+    so the text half compares the same lines without that order.
+    """
+    newline = chr(10)
+    for root in roots:
+        text = text.replace(root, "<root>")
+        text = text.replace(root.replace(chr(92), "/"), "<root>")
+    text = text.replace(chr(13) + newline, newline)
+    lines = [line.rstrip() for line in text.split(newline)]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if sort_lines:
+        lines = [_sort_signals(line) for line in lines]
+        lines.sort()
+    return newline.join(lines)
+
+
+def _sort_signals(line: str) -> str:
+    """`signals:` pairs come from a dict; their order is not a contract."""
+    marker = "  - signals: "
+    if not line.startswith(marker):
+        return line
+    pairs = sorted(line[len(marker) :].split(", "))
+    return marker + ", ".join(pairs)
 
 
 def normalize(value: object, roots: tuple[str, ...] = ()) -> object:
@@ -258,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
     payload_details: dict[str, str] = {}
     skipped: list[str] = []
     compared = 0
+    text_compared = 0
+    text_gaps: list[str] = []
+    text_details: dict[str, str] = {}
 
     fixture, fixture_problems = prepare_fixture(rust)
     problems.extend(fixture_problems)
@@ -313,11 +365,26 @@ def main(argv: list[str] | None = None) -> int:
             if difference:
                 payload_gaps.append(command)
                 payload_details[command] = difference[:300]
+            if command in TEXT_COMMANDS:
+                rust_text = run(rust, ["-C", str(rust_root), command, *probe])
+                python_text = run(python, ["-C", str(py_root), command, *probe], env=env)
+                if rust_text.returncode == 0 and python_text.returncode == 0:
+                    text_compared += 1
+                    sort_lines = command in {"dead-code", "get-smells"}
+                    text_difference = first_difference(
+                        normalize_text(rust_text.stdout, roots, sort_lines),
+                        normalize_text(python_text.stdout, roots, sort_lines),
+                    )
+                    if text_difference:
+                        text_gaps.append(command)
+                        text_details[command] = text_difference[:300]
             shutil.rmtree(side, ignore_errors=True)
         shutil.rmtree(fixture.parent, ignore_errors=True)
 
     if format_gaps:
         problems.append(f"--format gaps: {format_gaps}")
+    if text_gaps:
+        problems.append(f"text rendering differs: {text_gaps}")
     # Row-shape differences are tracked separately (FULL_PORT_PLAN R0): they
     # are payload contracts, not option contracts.
 
@@ -329,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
         "payload_differences": payload_gaps,
         "payload_details": payload_details,
         "skipped": skipped,
+        "text_compared": text_compared,
+        "text_differences": text_gaps,
+        "text_details": text_details,
         "problems": problems,
     }
     GOLDEN.parent.mkdir(parents=True, exist_ok=True)
@@ -339,12 +409,15 @@ def main(argv: list[str] | None = None) -> int:
         state = "ok" if report["ok"] else "FAILED"
         print(
             f"CLI parity {state}: {report['rust_commands']}/{report['python_commands']} commands, "
-            f"{report['json_compared']} JSON payloads compared"
+            f"{report['json_compared']} JSON payloads, "
+            f"{report.get('text_compared', 0)} text renderings compared"
         )
         for problem in report["problems"]:
             print(f"  - {problem}")
         for command, detail in payload_details.items():
             print(f"  * {command}: {detail}")
+        for command, detail in text_details.items():
+            print(f"  (text) {command}: {detail}")
     return 0 if report["ok"] else 1
 
 

@@ -24,17 +24,17 @@ before anything is called done.
 | `cargo clippy --workspace --all-targets -D warnings` | clean |
 | `cargo test --workspace` | 660 passed |
 | `rust-anything gate rust/coderadar` | **4447/4447**, size 9481 Rust / 3188 Python (3.0x) |
-| `python rust/cli_parity.py` | 72/59 commands, 15/15 identical payloads |
+| `python rust/cli_parity.py` | 72/59 commands, 15/15 payloads, 7/7 text renderings |
 | `python rust/mcp_conformance.py` | 49 tools, 3 resources |
-| `python rust/import_surface.py --check` | **234/342 (68.4%)**, 0 absent modules |
+| `python rust/import_surface.py --check` | **276/342 (80.7%)**, 0 absent modules |
 | embedding contract (`--ignored`) | 4.328e-4 max drift, identical top-3 |
 | `python rust/smoke.py` | release binary end-to-end, no Python DLL |
 
-Contract gates: **D1 ✅ D2 ✅ D4 ✅ D6 ✅**, **D3 ⚠️ 108 names**, **D5 ⚠️
+Contract gates: **D1 ✅ D2 ✅ D4 ✅ D6 ✅**, **D3 ⚠️ 66 names**, **D5 ⚠️
 cutover never applied**.
 
-Unit status: **G4 ✅, G3-counters ✅, G5 ✅**; G1 next (G3 `Snapshot`
-and G2 `cli` after it).
+Unit status: **G4 ✅, G3-counters ✅, G5 ✅, G1 ✅**; G2 (`cli`) next,
+then G3 `Snapshot`.
 
 ---
 
@@ -89,7 +89,7 @@ because callers invoke them through `CliRunner` and the console entry point.
 Ordering is by dependency, not by size. Each unit ends with the full
 verification matrix; no unit may leave the gate below 4447/4447.
 
-### G1 — Render surface (42 names, ~1.5–2 d)
+### G1 — Render surface (50 names, ~1.5–2 d) — ✅ done
 
 **Goal:** `coderadar.render.<name>` works for all 42, and CLI text for the ten
 data-only commands matches the reference renderers.
@@ -242,10 +242,12 @@ native `coldstart_*` exports; `tests/test_facade_coldstart.py` (10 cases);
    `stats`; ingest a two-commit fixture repo and compare the report shape to
    the reference.
 
-**Acceptance met:** surface 234/342. `api::open_project` (`tests/test_facade_project.py`,
-10 cases) reports the marker by name and the loaded generation's stats;
-`ops_ingest_history` takes the store explicitly (`tests/test_facade_project.py` covers
-dry-run, trunk walk, resume and the four refusals).
+**Acceptance met:** surface 276/342 (234 + 42; the 8 helpers the old shim
+already re-exported came along). 16 renderers had to be written (the ten
+data-only ones plus the six the CLI had normalized); `tests/test_facade_render.py`
+compares 50 fixture calls against the reference **exactly**, and
+`cli_parity.py` now compares text for 7 commands so a renderer regression
+cannot hide behind the JSON payloads.
 
 ### G6 — Cutover and release artifacts (~1–1.5 d, **needs approval for the flip**)
 
