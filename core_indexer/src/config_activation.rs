@@ -53,12 +53,12 @@ fn typed<T: DeserializeOwned>(
     }
 }
 
-/// Apply a config object and publish it process-wide.
+/// Map a config object onto a `GraphConfig` without publishing it.
 ///
 /// # Errors
 /// Returns a dotted-path error when a section is not a table or a leaf has
-/// the wrong type. A broken config never partially mutates `ACTIVE_CONFIG`.
-pub fn apply_config(value: &Value) -> Result<ActivationReport, String> {
+/// the wrong type.
+pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
     let root = match value {
         Value::Object(map) => map,
         _ => return Err("config must be a table".to_string()),
@@ -385,6 +385,110 @@ pub fn apply_config(value: &Value) -> Result<ActivationReport, String> {
         );
     }
 
+    if let Some(okf) = section(root, "okfgraph")? {
+        // A supplied [okfgraph] section activates the bridge unless the
+        // project explicitly opts out with `enabled = false`.
+        if okf.get("enabled").is_none() {
+            config.okfgraph.enabled = true;
+            applied.push(("okfgraph.enabled".to_string(), json!(true)));
+            consumed.insert("okfgraph.enabled".to_string());
+        } else {
+            take!(
+                okf,
+                "enabled",
+                "okfgraph.enabled",
+                config.okfgraph.enabled,
+                bool
+            );
+        }
+        take!(
+            okf,
+            "repo_id",
+            "okfgraph.repo_id",
+            config.okfgraph.repo_id,
+            String
+        );
+        take!(
+            okf,
+            "db_path",
+            "okfgraph.db_path",
+            config.okfgraph.db_path,
+            String
+        );
+        take!(
+            okf,
+            "url",
+            "okfgraph.url",
+            config.okfgraph.url,
+            Option<String>
+        );
+        take!(
+            okf,
+            "token_file",
+            "okfgraph.token_file",
+            config.okfgraph.token_file,
+            Option<String>
+        );
+        take!(
+            okf,
+            "allow_macrame_fallback",
+            "okfgraph.allow_macrame_fallback",
+            config.okfgraph.allow_macrame_fallback,
+            bool
+        );
+        take!(
+            okf,
+            "dual_read",
+            "okfgraph.dual_read",
+            config.okfgraph.dual_read,
+            bool
+        );
+        if let Some(emb) = section(okf, "embedding")? {
+            take!(
+                emb,
+                "model",
+                "okfgraph.embedding.model",
+                config.okfgraph.embedding.model,
+                String
+            );
+            take!(
+                emb,
+                "dimension",
+                "okfgraph.embedding.dimension",
+                config.okfgraph.embedding.dimension,
+                usize
+            );
+            take!(
+                emb,
+                "precision",
+                "okfgraph.embedding.precision",
+                config.okfgraph.embedding.precision,
+                String
+            );
+            take!(
+                emb,
+                "device",
+                "okfgraph.embedding.device",
+                config.okfgraph.embedding.device,
+                String
+            );
+            take!(
+                emb,
+                "preprocess_version",
+                "okfgraph.embedding.preprocess_version",
+                config.okfgraph.embedding.preprocess_version,
+                u32
+            );
+            take!(
+                emb,
+                "store",
+                "okfgraph.embedding.store",
+                config.okfgraph.embedding.store,
+                String
+            );
+        }
+    }
+
     if let Some(q) = section(root, "query")? {
         take!(
             q,
@@ -431,12 +535,22 @@ pub fn apply_config(value: &Value) -> Result<ActivationReport, String> {
         .collect();
     ignored.sort();
 
-    *ACTIVE_CONFIG.write() = Arc::new(config.clone());
     Ok(ActivationReport {
         applied,
         ignored,
         config,
     })
+}
+
+/// Apply a config object and publish it process-wide.
+///
+/// # Errors
+/// Returns a dotted-path error when a section is not a table or a leaf has
+/// the wrong type. A broken config never partially mutates `ACTIVE_CONFIG`.
+pub fn apply_config(value: &Value) -> Result<ActivationReport, String> {
+    let report = parse_config(value)?;
+    *ACTIVE_CONFIG.write() = Arc::new(report.config.clone());
+    Ok(report)
 }
 
 fn leaf_paths(map: &Map<String, Value>, prefix: &str, out: &mut Vec<String>) {
@@ -525,6 +639,24 @@ const WATCH_SCHEMA: &[(&str, Schema)] = &[
     ("debounce_ms", Schema::Leaf),
     ("max_file_size_bytes", Schema::Leaf),
 ];
+const OKFGRAPH_EMBEDDING_SCHEMA: &[(&str, Schema)] = &[
+    ("model", Schema::Leaf),
+    ("dimension", Schema::Leaf),
+    ("precision", Schema::Leaf),
+    ("device", Schema::Leaf),
+    ("preprocess_version", Schema::Leaf),
+    ("store", Schema::Leaf),
+];
+const OKFGRAPH_SCHEMA: &[(&str, Schema)] = &[
+    ("enabled", Schema::Leaf),
+    ("repo_id", Schema::Leaf),
+    ("db_path", Schema::Leaf),
+    ("url", Schema::Leaf),
+    ("token_file", Schema::Leaf),
+    ("allow_macrame_fallback", Schema::Leaf),
+    ("dual_read", Schema::Leaf),
+    ("embedding", Schema::Table(OKFGRAPH_EMBEDDING_SCHEMA)),
+];
 const ROOT_SCHEMA: &[(&str, Schema)] = &[
     (
         "project",
@@ -537,6 +669,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("retention", Schema::Table(RETENTION_SCHEMA)),
     ("query", Schema::Table(QUERY_SCHEMA)),
     ("watch", Schema::Table(WATCH_SCHEMA)),
+    ("okfgraph", Schema::Table(OKFGRAPH_SCHEMA)),
     (
         "analysis",
         Schema::Table(&[("use_cfg_metrics", Schema::Leaf)]),
@@ -715,6 +848,23 @@ fn config_json(config: &graph::GraphConfig) -> Value {
         "analysis": {
             "use_cfg_metrics": config.analysis.use_cfg_metrics,
         },
+        "okfgraph": {
+            "enabled": config.okfgraph.enabled,
+            "repo_id": &config.okfgraph.repo_id,
+            "db_path": &config.okfgraph.db_path,
+            "url": &config.okfgraph.url,
+            "token_file": &config.okfgraph.token_file,
+            "allow_macrame_fallback": config.okfgraph.allow_macrame_fallback,
+            "dual_read": config.okfgraph.dual_read,
+            "embedding": {
+                "model": &config.okfgraph.embedding.model,
+                "dimension": config.okfgraph.embedding.dimension,
+                "precision": &config.okfgraph.embedding.precision,
+                "device": &config.okfgraph.embedding.device,
+                "preprocess_version": config.okfgraph.embedding.preprocess_version,
+                "store": &config.okfgraph.embedding.store,
+            },
+        },
     })
 }
 
@@ -842,5 +992,101 @@ mod tests {
         assert_eq!(value["config_present"], true);
         assert!(value["config_error"].as_str().is_some());
         assert_eq!(active_config().embedding.model, "BAAI/bge-small-en-v1.5");
+    }
+
+    #[test]
+    fn okfgraph_section_defaults_repo_db_and_code_radar_pins() {
+        let cfg = graph::OkfgraphConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.db_path, "okfgraph.db");
+        assert!(cfg.url.is_none());
+        assert!(cfg.token_file.is_none());
+        assert!(!cfg.allow_macrame_fallback);
+        assert!(!cfg.dual_read);
+        assert_eq!(cfg.embedding.model, "google/embeddinggemma-2");
+        assert_eq!(cfg.embedding.dimension, 512);
+        assert_eq!(cfg.embedding.precision, "int8");
+        assert_eq!(cfg.embedding.device, "cpu");
+        assert_eq!(cfg.embedding.preprocess_version, 2);
+        assert_eq!(cfg.embedding.store, "okfgraph");
+    }
+
+    #[test]
+    fn okfgraph_section_activates_unless_explicitly_disabled() {
+        let report = parse_config(&json!({
+            "okfgraph": {
+                "repo_id": "repo-1",
+                "db_path": "state/okfgraph.db",
+                "url": "http://127.0.0.1:8765",
+                "token_file": "state/okf.token",
+                "allow_macrame_fallback": true
+            }
+        }))
+        .expect("valid okfgraph config");
+        assert!(report.config.okfgraph.enabled);
+        assert_eq!(report.config.okfgraph.repo_id, "repo-1");
+        assert_eq!(report.config.okfgraph.db_path, "state/okfgraph.db");
+        assert_eq!(
+            report.config.okfgraph.url.as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+        assert_eq!(
+            report.config.okfgraph.token_file.as_deref(),
+            Some("state/okf.token")
+        );
+        assert!(report.config.okfgraph.allow_macrame_fallback);
+        assert!(report
+            .applied
+            .iter()
+            .any(|(path, _)| path == "okfgraph.enabled"));
+
+        let off = parse_config(&json!({
+            "okfgraph": {"enabled": false, "repo_id": "repo-1"}
+        }))
+        .expect("disabled okfgraph config");
+        assert!(!off.config.okfgraph.enabled);
+    }
+
+    #[test]
+    fn okfgraph_embedding_pins_are_configurable_per_project() {
+        let report = parse_config(&json!({
+            "okfgraph": {
+                "enabled": true,
+                "embedding": {
+                    "model": "custom/model",
+                    "dimension": 768,
+                    "precision": "fp16",
+                    "device": "cuda",
+                    "preprocess_version": 3,
+                    "store": "local"
+                }
+            }
+        }))
+        .expect("valid pins");
+        assert_eq!(report.config.okfgraph.embedding.model, "custom/model");
+        assert_eq!(report.config.okfgraph.embedding.dimension, 768);
+        assert_eq!(report.config.okfgraph.embedding.precision, "fp16");
+        assert_eq!(report.config.okfgraph.embedding.device, "cuda");
+        assert_eq!(report.config.okfgraph.embedding.preprocess_version, 3);
+        assert_eq!(report.config.okfgraph.embedding.store, "local");
+    }
+
+    #[test]
+    fn okfgraph_schema_filters_unknown_keys() {
+        let filtered = filter_by_schema(
+            &serde_json::from_value(json!({
+                "okfgraph": {
+                    "db_path": "custom.db",
+                    "bogus": true,
+                    "embedding": {"model": "m", "nope": 1}
+                }
+            }))
+            .expect("object"),
+            ROOT_SCHEMA,
+        );
+        assert_eq!(filtered["okfgraph"]["db_path"], "custom.db");
+        assert!(filtered["okfgraph"].get("bogus").is_none());
+        assert_eq!(filtered["okfgraph"]["embedding"]["model"], "m");
+        assert!(filtered["okfgraph"]["embedding"].get("nope").is_none());
     }
 }

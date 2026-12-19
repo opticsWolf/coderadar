@@ -120,7 +120,7 @@ LSP over stdio, but are not part of the verified matrix.
 `.coderadar.toml` in the project root (or any parent) is the single config
 file. All sections are honoured by the binary: `[project]`, `[database]`,
 `[languages.*]`, `[resolution]`, `[resolution.lsp]`, `[embedding]`,
-`[smells]`, `[excludes]`, `[retention]`, `[watch]`.
+`[smells]`, `[excludes]`, `[retention]`, `[watch]`, and `[okfgraph]`.
 
 Environment knobs that matter during install:
 
@@ -132,7 +132,80 @@ Environment knobs that matter during install:
 | `CODERADAR_PARENT_WATCHDOG` | `1` | `0` disables the MCP parent watchdog |
 | `CODERADAR_ROOTS_TIMEOUT_MS` | `1000` | budget for the MCP `roots/list` probe |
 | `CODERADAR_HANDSHAKE_TIMEOUT` | `60` | seconds before an idle MCP client is dropped |
+| `CODERADAR_SESSION_ID` | UUIDv7 per process | `session_id` attached to OKFgraph provenance events |
+| `CODERADAR_RATIONALE` | tool name | fallback `rationale` when a mutation does not supply one |
+| `OKFGRAPH_TOKEN` | discovery token | bearer token used by OKFgraph's blocking HTTP client |
 | `ORT_DYLIB_PATH` | unset | only for `--features core_indexer/dynamic-ort` builds |
+
+### OKFgraph bridge (`[okfgraph]`)
+
+The bridge is **off by default**; without `[okfgraph] enabled = true` CodeRadar
+keeps its legacy annotation store and mutation path. When enabled, CodeRadar
+talks to an OKFgraph 0.19.0 single-writer owner over `okf-ops/1` HTTP only: it
+never opens or links `okfgraph.db`, and the dependency is built with
+`default-features = false, features = ["client-blocking"]` (no `store`,
+`lbug`, or `embed` features).
+
+`coderadar init` writes a disabled template like this:
+
+```toml
+[okfgraph]
+# Start the owner with `okf --db-path okfgraph.db serve`, then set enabled = true.
+enabled = false
+repo_id = "/absolute/project/root"   # canonical root with forward slashes
+db_path = "okfgraph.db"              # relative to project root unless absolute
+# url = "http://127.0.0.1:8765"      # optional explicit owner URL
+# token_file = "okfgraph.db.serve.token"
+# allow_macrame_fallback = false      # explicit migration-only legacy fallback
+# dual_read = false                   # compare reads against the old store, fail closed
+```
+
+`[okfgraph.embedding]` holds CodeRadar's explicit pins for its own OKFgraph
+database (`google/embeddinggemma-2`, dimension `512`, `precision = "int8"`,
+`device = "cpu"`, `preprocess_version = 2`, `store = "okfgraph"`). These are
+CodeRadar configuration, not assumptions about OKFgraph's generic defaults;
+mismatched spaces are refused rather than silently falling back.
+
+Start the single-writer owner beside the project, then enable the bridge:
+
+```bash
+okf --db-path okfgraph.db serve
+# set `enabled = true` in [okfgraph], then:
+coderadar status --format json
+```
+
+When no live owner is reachable, reads/writes that require OKFgraph return an
+explicit `OKF_UNAVAILABLE` error naming the remedy (`okf --db-path <db> serve`).
+Live code-index operations continue without blocking on OKFgraph: `search` and
+`explore` attach batched annotation enrichment when available and otherwise
+keep their rows with an `annotation_warning`. `allow_macrame_fallback = true`
+is the explicit migration flag that lets annotation reads/writes fall back to
+the old Macrame store while the owner is unavailable; it is not enabled by
+default.
+
+Mutations record provenance synchronously in one batched
+`provenance_record_edit` call after each attempt. The result reports
+`provenance`; if recording fails and fallback is disabled the command returns
+an explicit error (the mutation has already applied), while
+`allow_macrame_fallback = true` attaches `provenance_warning` instead. Each
+event uses UUIDv7 ids, `CODERADAR_SESSION_ID` (or a generated per-process id),
+BLAKE3 `coderadar.file.v1` hashes, a unified diff, `git:<HEAD>` (or `event:` /
+`git:unborn` when no commit exists) `based_on`, and prepends an `external_edit`
+event in the same batch when a stale file hash is detected.
+
+Migrate existing annotations once, then verify the result:
+
+```bash
+coderadar migrate annotations --store .coderadar/store/coderadar.db --okfgraph okfgraph.db
+# optional: --url URL --token-file PATH --repo-id ID --on-conflict skip|replace --format text|json
+```
+
+Migration exports the old store as `coderadar.annotations.v1`, imports it into
+the OKFgraph owner, reads back and verifies row counts, bodies, intervals and
+identities, and retains the old store renamed to
+`coderadar.db.pre-okf-<UTC>` (never deleted). Use `dual_read = true` during
+the cutover to compare OKFgraph reads against the old store and fail closed on
+any mismatch.
 
 ## Verifying an install
 

@@ -148,6 +148,34 @@ class WatchConfig(BaseModel):
     max_file_size_bytes: int = 1_048_576
 
 
+class _OkfgraphEmbeddingConfig(BaseModel):
+    """CodeRadar-owned embedding pins for its own OKFgraph database.
+
+    Explicit CodeRadar configuration values — not OKFgraph global defaults.
+    OKFgraph keeps generic defaults for unrelated consumers; mismatches are
+    refused rather than silently falling back.
+    """
+    model: str = "google/embeddinggemma-2"
+    dimension: int = 512
+    precision: str = "int8"
+    device: str = "cpu"
+    preprocess_version: int = 2
+    store: str = "okfgraph"
+
+
+class _OkfgraphConfig(BaseModel):
+    """`[okfgraph]` — bridge to an OKFgraph 0.19.0 `okf serve` owner."""
+    enabled: bool = False
+    repo_id: str = ""
+    db_path: str = "okfgraph.db"
+    url: str | None = None
+    token_file: str | None = None
+    allow_macrame_fallback: bool = False
+    dual_read: bool = False
+    embedding: _OkfgraphEmbeddingConfig = Field(
+        default_factory=_OkfgraphEmbeddingConfig)
+
+
 class CodeRadarConfig(BaseModel):
     """Root configuration model for .coderadar.toml.
 
@@ -177,6 +205,7 @@ class CodeRadarConfig(BaseModel):
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     query: QueryConfig = Field(default_factory=QueryConfig)
     watch: WatchConfig = Field(default_factory=WatchConfig)
+    okfgraph: _OkfgraphConfig = Field(default_factory=_OkfgraphConfig)
 
 
 # ── Config Loading ─────────────────────────────────────────────────────────

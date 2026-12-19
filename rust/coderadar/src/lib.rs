@@ -1951,8 +1951,8 @@ fn apply_plan_op(py: Python<'_>, id: String) -> PyResult<Py<PyAny>> {
 #[pyo3(name = "open_items_op", signature = (scope=None))]
 fn open_items_op(py: Python<'_>, scope: Option<String>) -> PyResult<Py<PyAny>> {
     let store = crate::state::store().map_err(error)?;
-    let items = core_indexer::annotations::open_items(&store, scope.as_deref())
-        .map_err(|e| format!("EngineError: {e:?}"))
+    let items = core_indexer::okf::annotations::open_items(&store, scope.as_deref())
+        .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let rows = serde_json::to_value(items)
         .map_err(|e| format!("EngineError: {e:?}"))
@@ -2027,8 +2027,8 @@ fn call_sites_op(py: Python<'_>, entity_id: String) -> PyResult<Py<PyAny>> {
 #[pyo3(name = "export_annotations_op", signature = (path=None))]
 fn export_annotations_op(py: Python<'_>, path: Option<String>) -> PyResult<Py<PyAny>> {
     let store = crate::state::store().map_err(error)?;
-    let document = core_indexer::annotations::export_all(&store)
-        .map_err(|e| format!("EngineError: {e:?}"))
+    let document = core_indexer::okf::annotations::export_all(&store)
+        .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let value = serde_json::to_value(document)
         .map_err(|e| format!("EngineError: {e:?}"))
@@ -2119,8 +2119,8 @@ fn import_annotations_op(
             .map_err(error)?,
     };
     let store = crate::state::store().map_err(error)?;
-    let report = core_indexer::annotations::import_all(&store, &payload, &on_conflict)
-        .map_err(|e| format!("EngineError: {e:?}"))
+    let report = core_indexer::okf::annotations::import_all(&store, &payload, &on_conflict)
+        .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let rows = serde_json::to_value(report)
         .map_err(|e| format!("EngineError: {e:?}"))

@@ -20,6 +20,7 @@ pub mod lsp;
 pub mod mcp_catalogue;
 pub mod mcp_runtime;
 pub mod mutation;
+pub mod okf;
 pub mod query;
 pub mod render_api;
 pub mod render_data;
@@ -1807,11 +1808,19 @@ fn apply_mutation(plan_json: &str) -> PyResult<PyObject> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let disk_lock = disk_attempt_lock_for(disk_lock_root);
     let _disk_attempt_guard = disk_lock.lock();
+    let mut provenance_files: Vec<String> = plan.affected_files.clone();
+    for edit in &plan.edits {
+        if !provenance_files.contains(&edit.file) {
+            provenance_files.push(edit.file.clone());
+        }
+    }
+    let pre_bytes = crate::okf::provenance::capture_pre_files(&provenance_files);
     with_graph(|_graph, _snap| {
         let mut engine = mutation_engine();
         let result = engine.apply(&plan);
+        let disk_status = format!("{:?}", result.disk_status);
         let dict = PyDict::new(py);
-        dict.set_item("disk_status", format!("{:?}", result.disk_status))?;
+        dict.set_item("disk_status", &disk_status)?;
         dict.set_item("attempt_id", result.attempt_id)?;
         let failure = |failure: &Option<mutation::MutationFailure>| -> PyResult<PyObject> {
             match failure {
@@ -1870,8 +1879,70 @@ fn apply_mutation(plan_json: &str) -> PyResult<PyObject> {
         sync.set_item("errors", Vec::<PyObject>::new())?;
         sync.set_item("warnings", Vec::<PyObject>::new())?;
         dict.set_item("sync", sync)?;
+        match crate::okf::provenance::record_mutation(
+            &crate::indexed_root(),
+            &crate::okf::provenance::MutationOutcome {
+                tool: &plan.tool,
+                targets: Vec::new(),
+                affected_files: provenance_files.clone(),
+                pre_bytes: pre_bytes.clone(),
+                post_bytes: std::collections::BTreeMap::new(),
+                disk_status: &disk_status,
+                rationale: None,
+            },
+        ) {
+            Ok(None) => {}
+            Ok(Some(report)) => {
+                dict.set_item("provenance", json_to_py(py, &report.to_json())?)?;
+            }
+            Err(error) => {
+                let config = crate::okf::runtime::active_okfgraph_config();
+                if config.allow_macrame_fallback {
+                    dict.set_item("provenance_warning", error.to_error_string())?;
+                } else {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "EngineError: mutation applied but provenance recording failed: {}",
+                        error.to_error_string()
+                    )));
+                }
+            }
+        }
         Ok(dict.into())
     })
+}
+
+/// Convert a JSON value into Python objects for the mutation result dict.
+fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
+    use pyo3::types::{PyBool, PyList};
+    match value {
+        serde_json::Value::Null => Ok(py.None()),
+        serde_json::Value::Bool(flag) => Ok(PyBool::new(py, *flag).to_owned().unbind().into()),
+        serde_json::Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                Ok(value.into_pyobject(py)?.unbind().into())
+            } else if let Some(value) = number.as_u64() {
+                Ok(value.into_pyobject(py)?.unbind().into())
+            } else {
+                let value = number.as_f64().unwrap_or(0.0);
+                Ok(value.into_pyobject(py)?.unbind().into())
+            }
+        }
+        serde_json::Value::String(text) => Ok(text.into_pyobject(py)?.unbind().into()),
+        serde_json::Value::Array(rows) => {
+            let list = PyList::empty(py);
+            for row in rows {
+                list.append(json_to_py(py, row)?)?;
+            }
+            Ok(list.into_any().unbind())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (key, item) in map {
+                dict.set_item(key, json_to_py(py, item)?)?;
+            }
+            Ok(dict.into_any().unbind())
+        }
+    }
 }
 
 /// Convert a MutationPlan to a Python dict.
@@ -2969,7 +3040,12 @@ fn annotate(py: Python<'_>, about: &str, body: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let created = py
         .allow_threads(|| {
-            crate::annotations::create(&store, crate::annotations::ANNOTATION_KIND, about, body)
+            crate::okf::annotations::create(
+                &store,
+                crate::annotations::ANNOTATION_KIND,
+                about,
+                body,
+            )
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&created)
@@ -2984,7 +3060,7 @@ fn comment(py: Python<'_>, about: &str, body: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let created = py
         .allow_threads(|| {
-            crate::annotations::create(&store, crate::annotations::COMMENT_KIND, about, body)
+            crate::okf::annotations::create(&store, crate::annotations::COMMENT_KIND, about, body)
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&created)
@@ -3000,7 +3076,7 @@ fn comment(py: Python<'_>, about: &str, body: &str) -> PyResult<String> {
 fn revise_annotation(py: Python<'_>, id: &str, body: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let revised = py
-        .allow_threads(|| crate::annotations::revise(&store, id, body))
+        .allow_threads(|| crate::okf::annotations::revise(&store, id, body))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&revised)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3014,7 +3090,7 @@ fn revise_annotation(py: Python<'_>, id: &str, body: &str) -> PyResult<String> {
 fn retire_annotation(py: Python<'_>, id: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let retired = py
-        .allow_threads(|| crate::annotations::retire(&store, id))
+        .allow_threads(|| crate::okf::annotations::retire(&store, id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&serde_json::json!({ "id": id, "retired": retired }))
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3057,7 +3133,7 @@ fn annotations_on(py: Python<'_>, target: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let versions = py
         .allow_threads(|| {
-            crate::annotations::versions_for_chain(
+            crate::okf::annotations::versions_for_chain(
                 &store,
                 crate::annotations::ANNOTATION_KIND,
                 target,
@@ -3076,7 +3152,11 @@ fn comments_on(py: Python<'_>, target: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let versions = py
         .allow_threads(|| {
-            crate::annotations::versions_for_chain(&store, crate::annotations::COMMENT_KIND, target)
+            crate::okf::annotations::versions_for_chain(
+                &store,
+                crate::annotations::COMMENT_KIND,
+                target,
+            )
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
@@ -3090,7 +3170,7 @@ fn comments_on(py: Python<'_>, target: &str) -> PyResult<String> {
 fn annotation_history(py: Python<'_>, id: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let versions = py
-        .allow_threads(|| crate::annotations::history(&store, id))
+        .allow_threads(|| crate::okf::annotations::history(&store, id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3103,7 +3183,7 @@ fn annotation_history(py: Python<'_>, id: &str) -> PyResult<String> {
 fn comment_history(py: Python<'_>, id: &str) -> PyResult<String> {
     let store = snapshot_store()?;
     let versions = py
-        .allow_threads(|| crate::annotations::history(&store, id))
+        .allow_threads(|| crate::okf::annotations::history(&store, id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3117,7 +3197,7 @@ fn comment_history(py: Python<'_>, id: &str) -> PyResult<String> {
 fn open_items(py: Python<'_>, scope: Option<&str>, store_path: Option<&str>) -> PyResult<String> {
     let store = annotation_store(store_path)?;
     let items = py
-        .allow_threads(|| crate::annotations::open_items(&store, scope))
+        .allow_threads(|| crate::okf::annotations::open_items(&store, scope))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&items)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3134,7 +3214,7 @@ fn notes_for(py: Python<'_>, abouts: Vec<String>) -> PyResult<String> {
         Err(_) => return Ok("[]".to_string()),
     };
     let notes = py
-        .allow_threads(|| crate::annotations::notes_for(&store, &abouts))
+        .allow_threads(|| crate::okf::annotations::notes_for(&store, &abouts))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&notes)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3188,7 +3268,7 @@ fn holds_store(store_path: &str) -> bool {
 fn export_annotations(py: Python<'_>, store_path: Option<&str>) -> PyResult<String> {
     let store = annotation_store(store_path)?;
     let file = py
-        .allow_threads(|| crate::annotations::export_all(&store))
+        .allow_threads(|| crate::okf::annotations::export_all(&store))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string_pretty(&file)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3209,7 +3289,7 @@ fn import_annotations(
 ) -> PyResult<String> {
     let store = annotation_store(store_path)?;
     let report = py
-        .allow_threads(|| crate::annotations::import_all(&store, payload, on_conflict))
+        .allow_threads(|| crate::okf::annotations::import_all(&store, payload, on_conflict))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&report)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
@@ -3232,12 +3312,13 @@ fn annotation_store(
 /// surface expects: user errors (bad id, bad target, lint refusal,
 /// wrong kind, retired, a refused export) refuse as `ValueError`; ledger
 /// failures surface as `RuntimeError`.
-fn annotation_ffi_error(e: crate::annotations::AnnError) -> pyo3::PyErr {
-    use crate::annotations::AnnError;
-    let msg = e.to_string();
+fn annotation_ffi_error(e: crate::okf::annotations::ProxyError) -> pyo3::PyErr {
+    use crate::okf::annotations::ProxyError;
     match e {
-        AnnError::Store(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
-        _ => pyo3::exceptions::PyValueError::new_err(msg),
+        ProxyError::Invalid(message) => pyo3::exceptions::PyValueError::new_err(message),
+        ProxyError::Unavailable(message) | ProxyError::Engine(message) => {
+            pyo3::exceptions::PyRuntimeError::new_err(message)
+        }
     }
 }
 

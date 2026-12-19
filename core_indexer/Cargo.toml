@@ -57,6 +57,11 @@ libsql = "0.10.0"
 smol_str = "0.2"
 ulid = "1.1"
 postcard = "1.0"
+blake3 = "1"
+uuid = { version = "1", features = ["v7"] }
+# OKFgraph client only: client-blocking never enables store/lbug/embed, so
+# CodeRadar links no graph database or ONNX runtime from OKFgraph.
+okfgraph = { version = "=0.19.0", default-features = false, features = ["client-blocking"] }
 
 [features]
 default = ["watcher"]

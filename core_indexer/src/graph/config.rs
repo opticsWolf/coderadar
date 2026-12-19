@@ -19,6 +19,10 @@ pub struct GraphConfig {
     /// body parses. Default OFF until validated (Milestone C); the AST
     /// numbers remain the fallback.
     pub analysis: AnalysisConfig,
+    /// `[okfgraph]` — the OKFgraph 0.19.0 single-writer bridge (Phase 1).
+    /// Disabled by default so existing Macrame-backed projects keep their
+    /// Phase 0 behaviour until the migration gate is switched on.
+    pub okfgraph: OkfgraphConfig,
 }
 
 /// What `analyze` walks.
@@ -289,4 +293,78 @@ pub struct AnalysisConfig {
     /// Refine cyclomatic complexity with CFG math and emit
     /// `intra-dead-statements` findings when bodies parse.
     pub use_cfg_metrics: bool,
+}
+
+/// `[okfgraph]` — bridge configuration for the OKFgraph 0.19.0 owner.
+///
+/// `enabled` is the Phase 1 migration gate: when false CodeRadar keeps its
+/// existing Macrame behaviour. A `[okfgraph]` section supplied without an
+/// explicit `enabled` key activates the bridge; an explicit `enabled = false`
+/// disables it. `allow_macrame_fallback` is the explicit migration flag that
+/// permits annotation writes to fall back to Macrame while OKFgraph is
+/// unreachable (otherwise the bridge returns `OKF_UNAVAILABLE`).
+#[derive(Clone, Debug)]
+pub struct OkfgraphConfig {
+    pub enabled: bool,
+    /// Stable repository id scoped into every OKFgraph node key. Persisted by
+    /// `coderadar init` as the canonical project root with forward slashes;
+    /// when empty the runtime derives that same value.
+    pub repo_id: String,
+    /// Path to `okfgraph.db` (relative to the project root unless absolute).
+    pub db_path: String,
+    /// Optional explicit `okf serve` URL. When absent the OKFgraph blocking
+    /// client discovers the live owner from the discovery file beside `db_path`.
+    pub url: Option<String>,
+    /// Optional bearer-token file for an explicit URL. When absent the client
+    /// reads the discovery-adjacent token / `OKFGRAPH_TOKEN`.
+    pub token_file: Option<String>,
+    /// Explicit migration flag: allow annotation writes to fall back to the
+    /// old Macrame store while OKFgraph is unavailable.
+    pub allow_macrame_fallback: bool,
+    /// Compare annotation reads against the old Macrame store and fail closed
+    /// on any mismatch during migration.
+    pub dual_read: bool,
+    /// CodeRadar-owned embedding pins for its own OKFgraph database. These are
+    /// explicit CodeRadar configuration values, never assumptions about
+    /// OKFgraph's generic global defaults.
+    pub embedding: OkfgraphEmbeddingConfig,
+}
+
+impl Default for OkfgraphConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repo_id: String::new(),
+            db_path: "okfgraph.db".to_string(),
+            url: None,
+            token_file: None,
+            allow_macrame_fallback: false,
+            dual_read: false,
+            embedding: OkfgraphEmbeddingConfig::default(),
+        }
+    }
+}
+
+/// `[okfgraph.embedding]` — CodeRadar's explicit pins for its own database.
+#[derive(Clone, Debug)]
+pub struct OkfgraphEmbeddingConfig {
+    pub model: String,
+    pub dimension: usize,
+    pub precision: String,
+    pub device: String,
+    pub preprocess_version: u32,
+    pub store: String,
+}
+
+impl Default for OkfgraphEmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            model: "google/embeddinggemma-2".to_string(),
+            dimension: 512,
+            precision: "int8".to_string(),
+            device: "cpu".to_string(),
+            preprocess_version: 2,
+            store: "okfgraph".to_string(),
+        }
+    }
 }

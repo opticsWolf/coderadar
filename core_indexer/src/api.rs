@@ -2003,13 +2003,42 @@ pub fn plan_create_entity(
 /// # Errors
 /// Returns `MutationFailed` when the plan is unknown or the write fails.
 pub fn apply_plan(id: &str) -> Result<Value, String> {
+    apply_plan_context(id, None)
+}
+
+/// Apply a previously planned mutation with an explicit canonical target id
+/// (used by the ported mutation ops so provenance events target entities).
+pub fn apply_plan_context(id: &str, target: Option<&str>) -> Result<Value, String> {
     let plan = plans()
         .write()
         .map_err(|e| mutation_error(e.to_string()))?
         .remove(id)
         .ok_or_else(|| format!("MutationFailed: unknown plan {id:?}"))?;
+    let mut files: Vec<String> = plan.affected_files.clone();
+    for edit in &plan.edits {
+        if !files.contains(&edit.file) {
+            files.push(edit.file.clone());
+        }
+    }
+    let pre_bytes = crate::okf::provenance::capture_pre_files(&files);
     let result = make_engine().apply(&plan);
-    serde_json::to_value(result).map_err(|e| mutation_error(e.to_string()))
+    let disk_status = format!("{:?}", result.disk_status);
+    let mut value = serde_json::to_value(&result).map_err(|e| mutation_error(e.to_string()))?;
+    let targets: Vec<String> = target.map(|id| vec![id.to_string()]).unwrap_or_default();
+    let outcome = crate::okf::provenance::record_mutation(
+        &crate::indexed_root(),
+        &crate::okf::provenance::MutationOutcome {
+            tool: &plan.tool,
+            targets,
+            affected_files: files,
+            pre_bytes,
+            post_bytes: std::collections::BTreeMap::new(),
+            disk_status: &disk_status,
+            rationale: None,
+        },
+    );
+    crate::okf::provenance::attach_report(&mut value, outcome)?;
+    Ok(value)
 }
 
 /// Sync one file into the graph, from `content` or from disk.
@@ -2017,22 +2046,46 @@ pub fn apply_plan(id: &str) -> Result<Value, String> {
 /// # Errors
 /// Returns the engine's update failure.
 pub fn update_file(file_path: &str, content: Option<&str>) -> Result<Value, String> {
-    let outcome = {
+    let files = vec![file_path.to_string()];
+    let pre_bytes = crate::okf::provenance::capture_pre_files(&files);
+    let outcome = match (|| -> Result<_, String> {
         let mut guard = crate::GLOBAL_GRAPH.write();
         let graph = guard
             .as_mut()
             .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
         graph
             .update_file(file_path, content, None)
-            .map_err(|e| format!("EngineError: {e}"))?
+            .map_err(|e| format!("EngineError: {e}"))
+    })() {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // Best-effort record of the rejected attempt; the mutation
+            // failure itself is what the caller must see.
+            let mut scratch = Value::Null;
+            let outcome = crate::okf::provenance::record_mutation(
+                &crate::indexed_root(),
+                &crate::okf::provenance::MutationOutcome {
+                    tool: "update_file",
+                    targets: Vec::new(),
+                    affected_files: files,
+                    pre_bytes,
+                    post_bytes: std::collections::BTreeMap::new(),
+                    disk_status: "Restored",
+                    rationale: None,
+                },
+            );
+            let _ = crate::okf::provenance::attach_report(&mut scratch, outcome);
+            return Err(error);
+        }
     };
+    let applied = outcome.update_error.is_none();
     let quality = match outcome.parse_quality {
         crate::types::ParseQuality::Clean => "clean",
         crate::types::ParseQuality::Partial => "partial",
         crate::types::ParseQuality::Tainted => "tainted",
         crate::types::ParseQuality::Deferred => "deferred",
     };
-    Ok(json!({
+    let mut value = json!({
         "fully_applied": outcome.parse_errors == 0,
         "entities_added": outcome.entities_added,
         "entities_removed": outcome.entities_removed,
@@ -2062,7 +2115,26 @@ pub fn update_file(file_path: &str, content: Option<&str>) -> Result<Value, Stri
         "blobs_skipped_oversize": outcome.blobs_skipped_oversize,
         "blobs_skipped_excluded": outcome.blobs_skipped_excluded,
         "blobs_bytes": outcome.blobs_bytes,
-    }))
+    });
+    let post_bytes = if applied {
+        crate::okf::provenance::capture_post_files(&files)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let outcome = crate::okf::provenance::record_mutation(
+        &crate::indexed_root(),
+        &crate::okf::provenance::MutationOutcome {
+            tool: "update_file",
+            targets: Vec::new(),
+            affected_files: files,
+            pre_bytes,
+            post_bytes,
+            disk_status: if applied { "Installed" } else { "Restored" },
+            rationale: None,
+        },
+    );
+    crate::okf::provenance::attach_report(&mut value, outcome)?;
+    Ok(value)
 }
 
 /// Fold several `update_file` calls into one report, as the Python

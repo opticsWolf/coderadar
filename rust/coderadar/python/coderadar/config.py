@@ -74,6 +74,29 @@ class WatchConfig:
 
 
 @dataclass
+class _OkfgraphEmbeddingConfig:
+    model: str = "google/embeddinggemma-2"
+    dimension: int = 512
+    precision: str = "int8"
+    device: str = "cpu"
+    preprocess_version: int = 2
+    store: str = "okfgraph"
+
+
+@dataclass
+class _OkfgraphConfig:
+    enabled: bool = False
+    repo_id: str = ""
+    db_path: str = "okfgraph.db"
+    url: str | None = None
+    token_file: str | None = None
+    allow_macrame_fallback: bool = False
+    dual_read: bool = False
+    embedding: _OkfgraphEmbeddingConfig = field(
+        default_factory=_OkfgraphEmbeddingConfig)
+
+
+@dataclass
 class CodeRadarConfig:
     project: ProjectConfig = field(default_factory=ProjectConfig)
     import_graph: ImportGraphConfig = field(default_factory=ImportGraphConfig)
@@ -85,6 +108,7 @@ class CodeRadarConfig:
     mutation: MutationConfig = field(default_factory=MutationConfig)
     query: QueryConfig = field(default_factory=QueryConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    okfgraph: _OkfgraphConfig = field(default_factory=_OkfgraphConfig)
 
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
         """The pydantic-compatible spelling callers already use."""
@@ -132,6 +156,14 @@ def _build(raw: dict[str, Any]) -> CodeRadarConfig:
         mutation=MutationConfig(**(raw.get("mutation") or {})),
         query=QueryConfig(**(raw.get("query") or {})),
         watch=WatchConfig(**(raw.get("watch") or {})),
+        okfgraph=_OkfgraphConfig(
+            **({
+                **(raw.get("okfgraph") or {}),
+                "embedding": _OkfgraphEmbeddingConfig(
+                    **((raw.get("okfgraph") or {}).get("embedding") or {})
+                ),
+            })
+        ),
     )
 
 

@@ -242,7 +242,9 @@ pub fn search(query: String, kind: Option<String>, top_k: i64) -> Result<Vec<Val
     }
     let hits = backend_text_search(&query, top_k.min(20), kind.as_deref())?;
     let take = top_k.clamp(0, i64::MAX) as usize;
-    Ok(hits.into_iter().take(take).collect())
+    let mut rows: Vec<Value> = hits.into_iter().take(take).collect();
+    core_indexer::okf::enrich::enrich_rows(&mut rows);
+    Ok(rows)
 }
 
 /// Port of `search_symbols` (`py_agent/src/coderadar/ops.py:414`).
@@ -571,12 +573,14 @@ pub fn explore(
         }
     }
     let _ = snap;
-    Ok(json!({
+    let mut out = json!({
         "names": names,
         "files": files,
         "relationships": relationships,
         "stale_files": [],
-    }))
+    });
+    core_indexer::okf::enrich::enrich_explore(&mut out);
+    Ok(out)
 }
 
 /// Port of `traverse` (`py_agent/src/coderadar/ops.py:805`).
@@ -927,7 +931,7 @@ pub fn replace_body(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan(&plan_id)?
+        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -954,7 +958,7 @@ pub fn update_signature(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan(&plan_id)?
+        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -974,7 +978,7 @@ pub fn rename(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan(&plan_id)?
+        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -1165,7 +1169,7 @@ pub fn create_entity(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan(&plan_id)?
+        core_indexer::api::apply_plan_context(&plan_id, Some(&target))?
     };
     Ok(json!({"plan": plan, "result": result, "note": note}))
 }
