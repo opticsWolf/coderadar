@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -468,9 +468,135 @@ pub struct MutationOutcome<'a> {
     pub rationale: Option<&'a str>,
 }
 
+/// One provenance batch whose synchronous flush failed. The events stay in
+/// process memory for inspection and retry; they are never silently dropped
+/// after the disk mutation already applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingProvenanceBatch {
+    pub root: PathBuf,
+    pub session_id: String,
+    pub events: Vec<EventInput>,
+    pub error: BridgeError,
+}
+
+static PENDING_BATCHES: OnceLock<Mutex<Vec<PendingProvenanceBatch>>> = OnceLock::new();
+
+fn pending_batches_lock() -> &'static Mutex<Vec<PendingProvenanceBatch>> {
+    PENDING_BATCHES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Snapshot of pending failed provenance batches in this process.
+pub fn pending_batches() -> Vec<PendingProvenanceBatch> {
+    pending_batches_lock()
+        .lock()
+        .expect("pending provenance batches lock")
+        .clone()
+}
+
+/// Remove and return every pending failed provenance batch.
+pub fn take_pending_batches() -> Vec<PendingProvenanceBatch> {
+    std::mem::take(
+        &mut *pending_batches_lock()
+            .lock()
+            .expect("pending provenance batches lock"),
+    )
+}
+
+/// Clear pending failed provenance batches (tests/diagnostics).
+pub fn clear_pending_batches() {
+    pending_batches_lock()
+        .lock()
+        .expect("pending provenance batches lock")
+        .clear();
+}
+
+fn remember_failed_batch(
+    root: &Path,
+    session_id: &str,
+    events: Vec<EventInput>,
+    error: BridgeError,
+) {
+    let mut queue = pending_batches_lock()
+        .lock()
+        .expect("pending provenance batches lock");
+    queue.push(PendingProvenanceBatch {
+        root: root.to_path_buf(),
+        session_id: session_id.to_string(),
+        events,
+        error,
+    });
+}
+
+/// Retry every pending failed batch once with the currently configured
+/// bridge. Successful batches are removed; failed ones remain queued with
+/// their latest error.
+pub fn retry_pending_batches() -> Vec<Result<ProvenanceReport, BridgeError>> {
+    let batches = take_pending_batches();
+    let mut results = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let outcome = (|| -> Result<ProvenanceReport, BridgeError> {
+            let config = runtime::active_okfgraph_config();
+            if !config.enabled {
+                return Err(BridgeError::new(
+                    "CONFIG_INVALID",
+                    "cannot retry a provenance batch while [okfgraph] is disabled",
+                ));
+            }
+            let root = runtime::resolve_root(Some(&batch.root));
+            let resolved = runtime::resolve_config_paths(&config, &root);
+            let bridge = OkfBridge::connect(&resolved, &root, None)?;
+            let head = head_snapshot(&root);
+            let values: Vec<Value> = batch.events.iter().map(EventInput::to_value).collect();
+            let result = bridge.provenance_record_edit(head.as_ref(), &values)?;
+            Ok(ProvenanceReport {
+                event_ids: result.event_ids,
+                entry_hashes: result.entry_hashes,
+                closed_event_ids: result.closed_event_ids,
+                commit_closed: result.commit_closed,
+                head_seq: result.head_seq,
+                batch_size: batch.events.len(),
+                external_edits: batch
+                    .events
+                    .iter()
+                    .filter(|event| event.op_kind == OP_EXTERNAL_EDIT)
+                    .count(),
+            })
+        })();
+        match outcome {
+            Ok(report) => results.push(Ok(report)),
+            Err(error) => {
+                remember_failed_batch(&batch.root, &batch.session_id, batch.events, error.clone());
+                results.push(Err(error));
+            }
+        }
+    }
+    results
+}
+
+/// Transport used only to route a connect-time failure through the normal
+/// event builder so its intended event batch is still retained for retry.
+struct ConnectFailureTransport {
+    error: BridgeError,
+}
+
+impl OkfTransport for ConnectFailureTransport {
+    fn call(
+        &self,
+        _op: &str,
+        _params: &serde_json::Map<String, Value>,
+    ) -> Result<Value, BridgeError> {
+        Err(self.error.clone())
+    }
+
+    fn health(&self) -> Result<Value, BridgeError> {
+        Err(self.error.clone())
+    }
+}
+
 /// Record one mutation attempt. Returns `Ok(None)` when `[okfgraph]` is not
 /// enabled. With `[okfgraph]` enabled, every event is flushed synchronously
-/// in one `provenance_record_edit` request.
+/// in one `provenance_record_edit` request. A failed request keeps the
+/// built event batch in [`pending_batches`] for inspection/retry.
 pub fn record_mutation(
     root: &Path,
     outcome: &MutationOutcome<'_>,
@@ -481,7 +607,29 @@ pub fn record_mutation(
     }
     let root = runtime::resolve_root(Some(root));
     let resolved = runtime::resolve_config_paths(&config, &root);
-    let bridge = OkfBridge::connect(&resolved, &root, None)?;
+    let bridge = match OkfBridge::connect(&resolved, &root, None) {
+        Ok(bridge) => bridge,
+        Err(error) => {
+            // Still build and retain the intended events so an unavailable
+            // owner does not lose the batch. The same explicit error reaches
+            // the caller and becomes a result warning field.
+            let transport = Arc::new(ConnectFailureTransport {
+                error: error.clone(),
+            });
+            let bridge =
+                OkfBridge::with_transport(runtime::resolved_repo_id(&config, &root), transport)
+                    .with_db_path(runtime::resolved_db_path(&config, &root));
+            return record_mutation_with_bridge(&bridge, &root, outcome)
+                .map(Some)
+                .map_err(|reported| {
+                    if reported.op.is_some() {
+                        reported
+                    } else {
+                        error
+                    }
+                });
+        }
+    };
     record_mutation_with_bridge(&bridge, &root, outcome).map(Some)
 }
 
@@ -556,6 +704,7 @@ pub fn record_mutation_with_bridge(
     writer = writer.with_session_id(session.clone());
     let mut external_edits = 0usize;
     let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut lookup_error: Option<BridgeError> = None;
 
     for file in &files {
         let raw_matches: Vec<&String> = outcome
@@ -599,13 +748,19 @@ pub fn record_mutation_with_bridge(
             .iter()
             .any(|(id, _)| seen_targets.insert(id.clone()));
         if needs_check {
-            if let Some(external) =
-                stale_external_event(bridge, &root, &session, &event_targets, file, &pre_hash)?
-            {
-                let external_id = external.event_id.clone();
-                writer.push(external);
-                external_edits += 1;
-                previous_event_id = Some(external_id);
+            match stale_external_event(bridge, &root, &session, &event_targets, file, &pre_hash) {
+                Ok(Some(external)) => {
+                    let external_id = external.event_id.clone();
+                    writer.push(external);
+                    external_edits += 1;
+                    previous_event_id = Some(external_id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if lookup_error.is_none() {
+                        lookup_error = Some(error);
+                    }
+                }
             }
         }
 
@@ -643,7 +798,19 @@ pub fn record_mutation_with_bridge(
     }
 
     let batch_size = writer.len();
-    let result = writer.flush()?;
+    if let Some(error) = lookup_error {
+        remember_failed_batch(&root, &session, writer.events().to_vec(), error.clone());
+        return Err(error);
+    }
+    let result = match writer.flush() {
+        Ok(result) => result,
+        Err(error) => {
+            // The writer keeps its events on flush failure; retain a copy
+            // in the process-wide queue before surfacing the explicit error.
+            remember_failed_batch(&root, &session, writer.events().to_vec(), error.clone());
+            return Err(error);
+        }
+    };
     Ok(ProvenanceReport {
         event_ids: result.event_ids,
         entry_hashes: result.entry_hashes,
@@ -742,9 +909,13 @@ pub fn capture_post_files(files: &[String]) -> BTreeMap<String, Option<Vec<u8>>>
         .collect()
 }
 
-/// Attach a provenance report to a result JSON object, or attach a warning
-/// when the explicit migration fallback is enabled. Without the fallback flag
-/// a configured-but-unrecordable mutation returns an explicit error.
+/// Attach a provenance report to a result JSON object. With `[okfgraph]`
+/// enabled, a failed recording never erases the applied mutation outcome:
+/// both `provenance_warning` and `provenance_error` carry the explicit
+/// failure string (and the batch remains inspectable via
+/// [`pending_batches`]). `allow_macrame_fallback` is the annotation fallback
+/// flag only. With `[okfgraph]` disabled legacy behavior is unchanged: no
+/// field is added.
 pub fn attach_report(
     result: &mut Value,
     outcome: Result<Option<ProvenanceReport>, BridgeError>,
@@ -758,21 +929,14 @@ pub fn attach_report(
             Ok(())
         }
         Err(error) => {
-            let config = runtime::active_okfgraph_config();
-            if config.allow_macrame_fallback {
+            if runtime::active_okfgraph_config().enabled {
                 if let Some(object) = result.as_object_mut() {
-                    object.insert(
-                        "provenance_warning".into(),
-                        Value::String(error.to_error_string()),
-                    );
+                    let text = error.to_error_string();
+                    object.insert("provenance_warning".into(), Value::String(text.clone()));
+                    object.insert("provenance_error".into(), Value::String(text));
                 }
-                Ok(())
-            } else {
-                Err(format!(
-                    "EngineError: mutation applied but provenance recording failed: {}",
-                    error.to_error_string()
-                ))
             }
+            Ok(())
         }
     }
 }
@@ -1041,7 +1205,87 @@ mod tests {
         let error = record_mutation_with_bridge(&bridge, &root, &outcome).unwrap_err();
         assert_eq!(error.code, "OKF_UNAVAILABLE");
         assert!(error.to_error_string().contains("okf --db-path"));
+        // The failed batch is retained for inspection/retry instead of being
+        // dropped with the local writer.
+        let canonical = runtime::resolve_root(Some(&root));
+        let pending: Vec<_> = pending_batches()
+            .into_iter()
+            .filter(|batch| batch.root == canonical)
+            .collect();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].error.code, "OKF_UNAVAILABLE");
+        assert!(!pending[0].events.is_empty());
+        assert_eq!(pending[0].events[0].file_path, "a.py");
+        clear_pending_batches();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writer_flush_failure_keeps_events_available() {
+        let root = repo_root();
+        let transport = StubTransport::new(|_op, _params| {
+            Err(BridgeError::new("DB_LOCKED", "write transaction busy"))
+        });
+        let bridge = OkfBridge::with_transport("repo", transport);
+        let mut writer = ProvenanceWriter::new(bridge, &root).with_session_id("session-1");
+        writer.push_builder(EventBuilder::new(
+            &root,
+            None,
+            "replace_body",
+            "Applied",
+            "a.py",
+            &"11".repeat(32),
+            Some(&"22".repeat(32)),
+        ));
+        let error = writer.flush().unwrap_err();
+        assert_eq!(error.code, "DB_LOCKED");
+        assert_eq!(writer.len(), 1, "failed flush must retain the batch");
+        assert_eq!(writer.events()[0].file_path, "a.py");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn with_okfgraph_enabled<T>(run: impl FnOnce() -> T) -> T {
+        struct Restore(std::sync::Arc<crate::graph::GraphConfig>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ACTIVE_CONFIG.write() = self.0.clone();
+            }
+        }
+        let previous = crate::active_config();
+        let _restore = Restore(previous.clone());
+        let mut enabled = (*previous).clone();
+        enabled.okfgraph.enabled = true;
+        enabled.okfgraph.allow_macrame_fallback = false;
+        *crate::ACTIVE_CONFIG.write() = std::sync::Arc::new(enabled);
+        run()
+    }
+
+    #[test]
+    fn attach_report_returns_applied_outcome_with_explicit_warning_when_enabled() {
+        with_okfgraph_enabled(|| {
+            let mut result = json!({"disk_status": "Installed", "files_written": ["a.py"]});
+            let error =
+                BridgeError::new("OKF_UNAVAILABLE", "no live owner").with_remedy("start okf serve");
+            attach_report(&mut result, Err(error)).unwrap();
+            assert_eq!(result["disk_status"], "Installed");
+            assert!(result["provenance_warning"]
+                .as_str()
+                .unwrap()
+                .contains("OKF_UNAVAILABLE"));
+            assert!(result["provenance_error"]
+                .as_str()
+                .unwrap()
+                .contains("okf serve"));
+            assert!(result.get("provenance").is_none());
+        });
+    }
+
+    #[test]
+    fn attach_report_keeps_legacy_no_field_when_disabled() {
+        let mut result = json!({"disk_status": "Installed"});
+        let error = BridgeError::new("OKF_UNAVAILABLE", "not configured");
+        attach_report(&mut result, Err(error)).unwrap();
+        assert_eq!(result, json!({"disk_status": "Installed"}));
     }
 
     #[test]

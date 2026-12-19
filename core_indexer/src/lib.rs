@@ -1897,8 +1897,13 @@ fn apply_mutation(plan_json: &str) -> PyResult<PyObject> {
             }
             Err(error) => {
                 let config = crate::okf::runtime::active_okfgraph_config();
-                if config.allow_macrame_fallback {
-                    dict.set_item("provenance_warning", error.to_error_string())?;
+                if config.enabled {
+                    // Part A semantics: the disk mutation already applied;
+                    // return its outcome with explicit provenance failure
+                    // fields instead of raising and losing the applied result.
+                    let text = error.to_error_string();
+                    dict.set_item("provenance_warning", &text)?;
+                    dict.set_item("provenance_error", &text)?;
                 } else {
                     return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                         "EngineError: mutation applied but provenance recording failed: {}",
