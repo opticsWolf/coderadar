@@ -1,6 +1,9 @@
 {
   "schema": "coderadar.okf.embedding_golden_manifest.v1",
   "status": "pending-capture",
+  "owner": "coderadar",
+  "config_source": "CodeRadar configuration for its own OKFgraph database (not OKFgraph global defaults; other consumers retain their own configurable defaults)",
+  "consumer_settable": true,
   "model": "google/embeddinggemma-2",
   "dimension": 512,
   "precision": "int8",
@@ -28,5 +31,5 @@
     "default_output": "target/okf-fixtures/embeddings/gemma2_int8_cpu.vectors.json",
     "commit_policy": "Capture output is written under target/ (gitignored). Only commit a reviewed, deterministic capture explicitly after a maintainer validates model/runtime pins; never commit model binaries or caches."
   },
-  "note": "Vectors are intentionally absent in Phase 0: no google/embeddinggemma-2 INT8 CPU runtime/model cache is available in this checkout, and undeterministic captures must not be checked in. Deterministic hash/domain/dedup contract tests live in hash_contract.json and require no network or model."
+  "note": "These are CodeRadar configuration requirements for its own OKFgraph database, not OKFgraph global defaults: OKFgraph keeps its generic defaults and other consumers configure their own model/precision (pins are consumer-settable; mismatches are refused, never silently fallen back). Vectors are intentionally absent in Phase 0: no google/embeddinggemma-2 INT8 CPU runtime/model cache is available in this checkout, and undeterministic captures must not be checked in. Deterministic hash/domain/dedup contract tests live in hash_contract.json and require no network or model."
 }

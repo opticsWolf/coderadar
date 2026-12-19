@@ -13,8 +13,9 @@ belong here.
 | `annotations/lint_cases.json` | Linter parity cases from `core_indexer/src/annotations.rs` / `tests/test_annotations.py` (canonical bodies, open counts, repairs, refusals). |
 | `annotations/corpus.json` | Store behaviors: prefix scopes (`a.py`, `a.py::C`, `a.pyx`, `a.py/`), revisions/toggles, retired rows/sequence reuse, kind isolation, validation. |
 | `annotations/export_v1.json` | Valid `coderadar.annotations.v1` export with multi-version chains, retired row, annotations + comments; imports with read-back verification and re-exports identical rows. |
-| `embeddings/hash_contract.json` | BLAKE3 `derive_key` vectors for `coderadar.embed_body.v1`, `coderadar.file.v1`, `coderadar.cache.v1`; target `google/embeddinggemma-2#pp2#{hex}` dedup keys. |
-| `embeddings/gemma2_int8_cpu.manifest.json` | Pending opt-in capture manifest for `google/embeddinggemma-2`, 512d, INT8 CPU; intentionally `vectors_file: null`. |
+| `embeddings/hash_contract.json` | BLAKE3 `derive_key` vectors for `coderadar.embed_body.v1`, `coderadar.file.v1`, `coderadar.cache.v1`; CodeRadar-config-owned explicit `google/embeddinggemma-2#pp2#{hex}` dedup keys. |
+| `embeddings/coderadar_okfgraph_config.template.toml` | Phase 0 documentation template of explicit CodeRadar config values (`model`, `dimension`, `precision`, `device`) for its own OKFgraph DB; not wired into production. |
+| `embeddings/gemma2_int8_cpu.manifest.json` | Pending opt-in capture manifest for CodeRadar-owned `google/embeddinggemma-2`, 512d, INT8 CPU; intentionally `vectors_file: null`. |
 
 ## History fixture coverage and commands
 
@@ -72,11 +73,18 @@ re-export matches the fixture rows byte-for-byte aside from `exported_at`.
 `embeddings/hash_contract.json` uses the target contract from
 `docs/okf-migration-plan.md` §4.3:
 
+- **Ownership:** model/dimension/precision are explicit **CodeRadar
+  configuration values for CodeRadar's own OKFgraph database** (template:
+  `embeddings/coderadar_okfgraph_config.template.toml`, Phase 0 documentation
+  only). They are not OKFgraph global defaults: OKFgraph keeps its generic
+  defaults so other consumers can configure their own model/precision, and
+  consumer-set pin/precision mismatches are refused rather than silently
+  falling back.
 - `coderadar.embed_body.v1` over embedded text → `blake3_hex`
   (32 bytes / 64 lowercase hex);
 - dedup key `google/embeddinggemma-2#pp${PREPROCESS_VERSION}#${blake3_hex}`
-  with target `PREPROCESS_VERSION = 2` (production is still `1` + xxh3 until
-  Phase 3; these fixtures must not be wired into production early);
+  with CodeRadar-target `PREPROCESS_VERSION = 2` (production is still `1` +
+  xxh3 until Phase 3; these fixtures must not be wired into production early);
 - `coderadar.file.v1` over raw file bytes (including CRLF and binary bytes);
 - `coderadar.cache.v1` over canonical config byte fixtures (Phase 2 must pin
   its canonical config encoding and update these fingerprints deliberately).
@@ -96,4 +104,6 @@ Gemma-2 model vectors are intentionally not checked in. When a pinned
 candidate under the ignored `target/` directory with
 `scripts/okf/capture_gemma2_vectors.py` (see its docstring and the manifest's
 encoder protocol), review determinism/runtime pins, and only then decide
-whether to commit a validated vector file and update the manifest.
+whether to commit a validated vector file and update the manifest. The
+manifest records `owner: "coderadar"` and explicit config values, not an
+assumption about OKFgraph global defaults.

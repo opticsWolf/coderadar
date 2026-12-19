@@ -4,15 +4,18 @@
 Phase 0 deliberately does not bundle the model, an ONNX runtime, or
 unverifiable vectors. The deterministic contract fixtures in
 `tests/fixtures/okf/embeddings/hash_contract.json` run everywhere without a
-model. When the OKFgraph/CodeRadar integration can run the pinned
-`embroider 0.17.1` Gemma-2 INT8 CPU path, use this harness to capture a
-reviewable vector candidate under `target/` (gitignored) and decide later
-whether to commit it.
+model. Model/dimension/precision are explicit CodeRadar configuration values
+for CodeRadar's own OKFgraph database (not OKFgraph global defaults; generic
+consumers keep their own configurable defaults). When the
+OKFgraph/CodeRadar integration can run the pinned `google/embeddinggemma-2`
+512d INT8 CPU path, use this harness to capture a reviewable vector candidate
+under `target/` (gitignored) and decide later whether to commit it.
 
 The harness is backend-agnostic: pass `--encoder-cmd` naming a local helper
 that reads the JSON request on stdin and writes the JSON response on stdout:
 
     request  = {
+      "owner": "coderadar",              # CodeRadar config owns these pins
       "model": "google/embeddinggemma-2",
       "dimension": 512,
       "precision": "int8",
@@ -26,7 +29,7 @@ that reads the JSON request on stdin and writes the JSON response on stdout:
       "precision": "int8",
       "device": "cpu",
       "preprocess_version": 2,
-      "runtime": {...},          # e.g. embroider/ort versions and model hash
+      "runtime": {...},          # e.g. runtime/library versions and model hash
       "vectors": [[512 floats], ...]
     }
 
@@ -67,6 +70,8 @@ def load_manifest() -> dict:
 
 def check_metadata(doc: dict, manifest: dict, require_runtime: bool = True) -> list[str]:
     problems: list[str] = []
+    if manifest.get("owner") and doc.get("owner") != manifest["owner"]:
+        problems.append(f"owner: got {doc.get('owner')!r}, expected {manifest['owner']!r}")
     for key in ("model", "dimension", "precision", "device", "preprocess_version"):
         want = manifest[key]
         got = doc.get(key)
@@ -124,6 +129,11 @@ def parse_command(command: str) -> list[str]:
 
 
 def capture(command: str, out: Path, manifest: dict) -> int:
+    """Capture vectors using CodeRadar-owned explicit pins from the manifest.
+
+    The manifest records CodeRadar configuration for its own OKFgraph
+    database; it does not assume OKFgraph global defaults equal those pins.
+    """
     if manifest.get("vectors_file") is not None:
         print(
             "note: manifest already names a committed vectors file; capturing a new candidate",
@@ -135,6 +145,7 @@ def capture(command: str, out: Path, manifest: dict) -> int:
         "precision": manifest["precision"],
         "device": manifest["device"],
         "preprocess_version": manifest["preprocess_version"],
+        "owner": manifest.get("owner", "coderadar"),
         "texts": manifest["texts"],
     }
     try:
@@ -167,6 +178,7 @@ def capture(command: str, out: Path, manifest: dict) -> int:
         print(f"encoder output is not JSON: {exc}", file=sys.stderr)
         return 1
     doc["texts"] = manifest["texts"]
+    doc.setdefault("owner", manifest.get("owner", "coderadar"))
     doc.setdefault("preprocess_version", manifest["preprocess_version"])
     doc["status"] = "candidate-pending-review"
     doc["source_manifest"] = str(MANIFEST.relative_to(ROOT)).replace("\\", "/")
@@ -209,7 +221,9 @@ def main(argv: list[str] | None = None) -> int:
         hash_contract = MANIFEST.with_name("hash_contract.json")
         contract = json.loads(hash_contract.read_text(encoding="utf-8"))
         if (
-            contract.get("target_model") != manifest["model"]
+            contract.get("owner") != manifest.get("owner")
+            or contract.get("coderadar_config") is None
+            or contract.get("target_model") != manifest["model"]
             or contract.get("target_dimension") != manifest["dimension"]
             or contract.get("target_precision") != manifest["precision"]
             or contract.get("target_device") != manifest["device"]

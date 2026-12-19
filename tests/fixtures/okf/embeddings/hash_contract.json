@@ -1,16 +1,27 @@
 {
   "schema": "coderadar.okf.hash_contract_fixture.v1",
+  "owner": "coderadar",
+  "config_source": "CodeRadar configuration for its own OKFgraph database, not an OKFgraph global default. OKFgraph keeps its generic defaults and other consumers set their own pins/precision.",
+  "coderadar_config": {
+    "model": "google/embeddinggemma-2",
+    "dimension": 512,
+    "precision": "int8",
+    "device": "cpu",
+    "preprocess_version": 2,
+    "store": "okfgraph"
+  },
   "target_model": "google/embeddinggemma-2",
   "target_dimension": 512,
   "target_precision": "int8",
   "target_device": "cpu",
   "target_preprocess_version": 2,
+  "mismatch_policy": "consumer-set pins/precision are explicit; mismatches are refused with BAD_VALUE/SEARCH_UNAVAILABLE, never silent fallback or mixed spaces",
   "domains": {
     "embed_body": "coderadar.embed_body.v1",
     "cache_config": "coderadar.cache.v1",
     "file_state": "coderadar.file.v1"
   },
-  "note": "Expected digests are BLAKE3 derive_key(domain, bytes), 32 bytes, lowercase 64-char hex. Target dedup keys are {model}#pp2#{blake3_hex}. Production still uses EMBED_PREPROCESS_VERSION=1 and xxh3 until Phase 3; these fixtures pin the target contract and must not be used to silently mix old keys.",
+  "note": "The target_* values above are CodeRadar explicit configuration for its own OKFgraph database (template: coderadar_okfgraph_config.template.toml), not OKFgraph global defaults. Expected digests are BLAKE3 derive_key(domain, bytes), 32 bytes, lowercase 64-char hex. Target dedup keys are {model}#pp2#{blake3_hex}. Production still uses EMBED_PREPROCESS_VERSION=1 and xxh3 until Phase 3; these fixtures pin the target contract and must not be used to silently mix old keys.",
   "embed_body_cases": [
     {
       "name": "function_signature_docstring",

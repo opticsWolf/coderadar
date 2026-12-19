@@ -246,11 +246,49 @@ def verify_embedding_contract() -> None:
         contract.get("schema") == "coderadar.okf.hash_contract_fixture.v1",
         "hash contract schema",
     )
+    check(contract.get("owner") == "coderadar", "hash contract owner must be CodeRadar")
+    config = contract.get("coderadar_config", {})
+    check(
+        "CodeRadar" in str(contract.get("config_source", "")),
+        "hash contract records CodeRadar config ownership (not OKFgraph global defaults)",
+    )
     check(contract["target_model"] == "google/embeddinggemma-2", "target model")
     check(contract["target_dimension"] == 512, "target dimension")
     check(contract["target_precision"] == "int8", "target precision")
     check(contract["target_device"] == "cpu", "target device")
     check(contract["target_preprocess_version"] == 2, "target preprocess version")
+    check(
+        config
+        == {
+            "model": contract["target_model"],
+            "dimension": contract["target_dimension"],
+            "precision": contract["target_precision"],
+            "device": contract["target_device"],
+            "preprocess_version": contract["target_preprocess_version"],
+            "store": "okfgraph",
+        },
+        "coderadar_config must explicitly mirror the target_* CodeRadar settings",
+    )
+    check(
+        "refused" in str(contract.get("mismatch_policy", "")).lower()
+        and "silent" in str(contract.get("mismatch_policy", "")).lower(),
+        "mismatch refusal policy recorded",
+    )
+    template_text = (
+        FIXTURES / "embeddings" / "coderadar_okfgraph_config.template.toml"
+    ).read_text(encoding="utf-8")
+    for needle in (
+        "CodeRadar configuration",
+        "not wired into production config",
+        'model = "google/embeddinggemma-2"',
+        "dimension = 512",
+        'precision = "int8"',
+        'device = "cpu"',
+        "preprocess_version = 2",
+        'store = "okfgraph"',
+        "consumer-settable",
+    ):
+        check(needle in template_text, f"CodeRadar config template missing {needle!r}")
     domains = contract["domains"]
     body_domain = domains["embed_body"]
     check(body_domain == "coderadar.embed_body.v1", "embed body domain")
@@ -301,6 +339,12 @@ def verify_embedding_contract() -> None:
     )
     check(manifest["status"] == "pending-capture", "gemma manifest status")
     check(manifest["vectors_file"] is None, "no unverified vectors should be checked in")
+    check(manifest.get("owner") == "coderadar", "gemma manifest owner must be CodeRadar")
+    check(
+        "CodeRadar" in str(manifest.get("config_source", "")),
+        "gemma manifest names CodeRadar config ownership",
+    )
+    check(manifest.get("consumer_settable") is True, "pins must be consumer-settable")
     check(manifest["model"] == contract["target_model"], "gemma model pin matches contract")
     check(manifest["dimension"] == contract["target_dimension"], "gemma dimension pin")
     check(manifest["precision"] == contract["target_precision"], "gemma precision pin")

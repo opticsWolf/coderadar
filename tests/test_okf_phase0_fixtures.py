@@ -342,6 +342,7 @@ def test_gemma_capture_manifest_is_pending_without_vectors(tmp_path):
     assert done.returncode == 0, done.stderr
     captured = json.loads(out.read_text(encoding="utf-8"))
     assert captured["status"] == "candidate-pending-review"
+    assert captured["owner"] == "coderadar"
     assert len(captured["vectors"]) == len(manifest["texts"])
     assert all(len(v) == 512 for v in captured["vectors"])
     verify = subprocess.run(
@@ -376,6 +377,11 @@ def test_contract_exchange_helper_template_and_validation(tmp_path):
         "annotations_export",
         "code_entities_embedding_pins",
     }
+    assert doc["embedding_pins"]["owner"] == "coderadar"
+    assert doc["embedding_pins"]["model"] == "google/embeddinggemma-2"
+    assert doc["embedding_pins"]["dimension"] == 512
+    assert doc["embedding_pins"]["precision"] == "int8"
+    assert doc["embedding_pins"]["consumer_settable"] is True
     pending = subprocess.run(
         [sys.executable, str(script), "--validate", str(template_path)],
         cwd=str(ROOT),

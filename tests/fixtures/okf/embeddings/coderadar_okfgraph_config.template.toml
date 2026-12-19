@@ -1,0 +1,14 @@
+# Phase 0 documentation template ONLY — not wired into production config yet.
+#
+# Ownership: CodeRadar configuration sets these embedding values for its own
+# OKFgraph database. OKFgraph keeps its generic defaults; unrelated/generic
+# consumers retain their own defaults and may choose different values.
+# Settings are consumer-settable and explicit: pin mismatches are refused
+# (no silent fallback to another model, dimension, or precision).
+[embedding]
+model = "google/embeddinggemma-2"
+dimension = 512
+precision = "int8"
+device = "cpu"
+preprocess_version = 2
+store = "okfgraph"

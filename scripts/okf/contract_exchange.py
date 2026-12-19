@@ -53,6 +53,22 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 STATUSES = {"pending", "pass", "fail", "not-applicable"}
 SIDES = {"okfgraph", "coderadar"}
 
+# CodeRadar configuration values for its own OKFgraph database; these are not
+# OKFgraph global defaults (generic consumers keep their own defaults).
+EMBEDDING_PINS = {
+    "owner": "coderadar",
+    "config_source": "CodeRadar configuration for its own OKFgraph database "
+    "(not OKFgraph global defaults; generic consumers keep their own defaults)",
+    "consumer_settable": True,
+    "model": "google/embeddinggemma-2",
+    "dimension": 512,
+    "precision": "int8",
+    "device": "cpu",
+    "preprocess_version": 2,
+    "mismatch_policy": "consumer-set pins are checked; mismatches are refused "
+    "with BAD_VALUE/SEARCH_UNAVAILABLE, never silent fallback",
+}
+
 
 def template(side: str, phase: str) -> dict:
     return {
@@ -71,6 +87,7 @@ def template(side: str, phase: str) -> dict:
         ]
         if side == "okfgraph"
         else [],
+        "embedding_pins": dict(EMBEDDING_PINS),
         "verification": [
             {"command": "", "exit_code": None, "summary": ""}
         ],
@@ -123,6 +140,26 @@ def validate(doc: dict, final: bool) -> list[str]:
         if missing:
             problems.append(f"missing ops: {missing}")
     verification = doc.get("verification")
+    pins = doc.get("embedding_pins")
+    if not isinstance(pins, dict):
+        problems.append(
+            "embedding_pins must record CodeRadar-owned explicit model/dimension/precision"
+        )
+    else:
+        if pins.get("owner") != "coderadar":
+            problems.append("embedding_pins.owner must be 'coderadar' (consumer config)")
+        if pins.get("consumer_settable") is not True:
+            problems.append("embedding_pins.consumer_settable must be true")
+        for key in ("model", "dimension", "precision", "device", "preprocess_version"):
+            if pins.get(key) != EMBEDDING_PINS[key]:
+                problems.append(
+                    f"embedding_pins.{key} must be {EMBEDDING_PINS[key]!r} for Phase 0"
+                )
+        if "CodeRadar" not in str(pins.get("config_source", "")):
+            problems.append("embedding_pins.config_source must name CodeRadar configuration")
+        policy = str(pins.get("mismatch_policy", "")).lower()
+        if "refused" not in policy or "silent" not in policy:
+            problems.append("embedding_pins.mismatch_policy must refuse mismatches without silent fallback")
     if not isinstance(verification, list) or not verification:
         problems.append("verification must list at least one command/result")
     else:

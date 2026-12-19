@@ -74,6 +74,15 @@ pass  module-children app.py::module
 
 ## Phase 0 fixtures and verification
 
+**Embedding pins ownership (coordinator clarification):** CodeRadar — not
+OKFgraph — sets the embedding model, dimension, and precision for its own
+OKFgraph database via explicit CodeRadar configuration (`google/embeddinggemma-2`,
+dimension `512`, precision `int8` on CPU). OKFgraph keeps its generic defaults
+so other consumers retain their own default model/precision; pins/precision are
+consumer-settable and mismatches are refused (no silent fallback). Phase 0
+represents these as explicit config fixture/template values and deterministic
+no-network key/fingerprint tests; no production config/source is changed yet.
+
 Checked-in deliverables (all outside production sources and dependency manifests):
 
 | Path | Purpose |
@@ -82,8 +91,9 @@ Checked-in deliverables (all outside production sources and dependency manifests
 | `tests/fixtures/okf/annotations/lint_cases.json` | Linter parity vectors derived from `core_indexer/src/annotations.rs` tests / `tests/test_annotations.py` |
 | `tests/fixtures/okf/annotations/corpus.json` | Prefix scopes, task lists, toggles, retired rows, sequence/validation scenarios |
 | `tests/fixtures/okf/annotations/export_v1.json` | Valid `coderadar.annotations.v1` export document (round-trip fixture) |
-| `tests/fixtures/okf/embeddings/hash_contract.json` | Deterministic BLAKE3/domain/file/cache/embedding dedup-key contract vectors |
-| `tests/fixtures/okf/embeddings/gemma2_int8_cpu.manifest.json` | Opt-in pending Gemma-2 512d INT8 CPU vector capture manifest (no vectors/model binaries) |
+| `tests/fixtures/okf/embeddings/hash_contract.json` | Deterministic BLAKE3/domain/file/cache/embedding dedup-key contract vectors owned by explicit CodeRadar config settings |
+| `tests/fixtures/okf/embeddings/coderadar_okfgraph_config.template.toml` | CodeRadar-owned explicit model/dimension/precision template for its OKFgraph DB (not wired in Phase 0; not OKFgraph global defaults) |
+| `tests/fixtures/okf/embeddings/gemma2_int8_cpu.manifest.json` | Opt-in pending Gemma-2 512d INT8 CPU vector capture manifest owned by CodeRadar config (no vectors/model binaries) |
 | `scripts/okf/build_history_fixtures.py` | Materializes deterministic Git fixtures into a target/temp directory |
 | `scripts/okf/blake3_ref.py` | Dependency-free BLAKE3 hash/`derive_key` reference used by fixture verification |
 | `scripts/okf/verify_okf_fixtures.py` | Pure-stdlib fixture/hash/history verification script |
