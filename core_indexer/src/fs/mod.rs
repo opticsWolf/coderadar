@@ -1,5 +1,7 @@
 // CodeRadar v3.6 — Filesystem Module
 pub mod git;
+#[cfg(test)]
+pub(crate) mod git_test_support;
 pub mod watcher;
 
 use std::path::{Path, PathBuf};

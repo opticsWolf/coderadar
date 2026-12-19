@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// Targets are stored **root-relative** (anchored to the config file's
 /// own directory at parse time, §2.5 slice B), so nested package configs
 /// never leak their relative targets into the wrong subtree.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TsAlias {
     /// Specifier prefix before the `*` (`""` for a bare `*` key), or the
     /// full key when `exact`.
@@ -36,7 +36,7 @@ pub struct TsAlias {
 /// One config file's contribution: the directory that owns it plus the
 /// maps parsed from it (targets already anchored to the project root).
 /// `dir == ""` is the project-root scope.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ConfigScope {
     /// Config directory, root-relative (`""` = project root).
     pub dir: String,
@@ -60,7 +60,7 @@ impl ConfigScope {
 /// kept — they mark "a config exists here with no maps", which still
 /// wins nearest-scope selection over an ancestor's aliases (TS: the
 /// nearest config is THE config).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathMaps {
     /// One scope per config file found (root scope first, `dir == ""`).
     pub scopes: Vec<ConfigScope>,

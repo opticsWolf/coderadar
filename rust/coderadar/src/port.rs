@@ -39,6 +39,27 @@ fn backend_loaded() -> bool {
     crate::state::projection().is_some()
 }
 
+/// The active project root, used to decide whether history reads go straight
+/// to `.git` (Phase 2) instead of the Macrame ledger.
+pub fn project_root() -> Option<std::path::PathBuf> {
+    crate::state::root().or_else(|| std::env::current_dir().ok())
+}
+
+/// `Some(root)` when the loaded project is a Git repository whose store has
+/// no Macrame commit-history index (analyze-only/plain stores and storeless
+/// Git projects). `None` keeps the legacy Macrame history path.
+pub fn git_history_project() -> Option<std::path::PathBuf> {
+    let root = project_root()?;
+    if !core_indexer::git_graph::is_git_root(&root) {
+        return None;
+    }
+    let store = crate::state::store().ok();
+    if core_indexer::git_graph::store_has_commit_history(store.as_ref()) {
+        return None;
+    }
+    Some(root)
+}
+
 fn graph() -> Result<std::sync::Arc<core_indexer::types::ProjectedGraph>, String> {
     crate::state::projection().ok_or_else(|| NO_GRAPH.to_string())
 }
@@ -720,8 +741,23 @@ pub fn blob_get(digest: String) -> Result<Option<Value>, String> {
     if !backend_loaded() {
         return Err(NO_GRAPH_ENGINE.to_string());
     }
-    let store = crate::state::store()?;
-    core_indexer::api::blob_get(&store, &digest)
+    match crate::state::store() {
+        Ok(store) => {
+            if let Some(value) = core_indexer::api::blob_get(&store, &digest)? {
+                return Ok(Some(value));
+            }
+        }
+        Err(error) => {
+            if let Some(bytes) = core_indexer::git_graph::cached_blob(&digest) {
+                return Ok(Some(json!({"$bytes": bytes})));
+            }
+            return Err(error);
+        }
+    }
+    if let Some(bytes) = core_indexer::git_graph::cached_blob(&digest) {
+        return Ok(Some(json!({"$bytes": bytes})));
+    }
+    Ok(None)
 }
 
 /// `[retention] archive_after_days` → canonical cutoff stamp.
@@ -1565,6 +1601,17 @@ pub fn as_of(
         }));
     }
     let _ = graph_arg;
+    if let Some(root) = git_history_project() {
+        return core_indexer::api::lookup_at_git(
+            &root,
+            &names,
+            &timestamp,
+            &branch,
+            strict,
+            at.as_deref(),
+            valid,
+        );
+    }
     let store = crate::state::store()?;
     let batch = core_indexer::api::lookup_at(
         &store,
@@ -1811,8 +1858,11 @@ pub fn history_of(file: String, graph_arg: Option<Value>) -> Result<Value, Strin
     let Some(_snap) = crate::state::projection() else {
         return Err(NO_INDEX.to_string());
     };
-    let store = crate::state::store()?;
     let _ = graph_arg;
+    if let Some(root) = git_history_project() {
+        return core_indexer::api::history_of_git(&root, &file);
+    }
+    let store = crate::state::store()?;
     core_indexer::api::history_of(&store, &file)
 }
 
@@ -1827,7 +1877,6 @@ pub fn changes_between(
 ) -> Result<Value, String> {
     require_index()?;
     let _ = graph_arg;
-    let store = crate::state::store()?;
     let start = core_indexer::api::normalize_timestamp(&t1)?;
     let end = core_indexer::api::normalize_timestamp(&t2)?;
     if start > end {
@@ -1835,6 +1884,17 @@ pub fn changes_between(
             "InvalidRequest: empty window: t1 '{t1}' sorts after t2 '{t2}' once normalized."
         ));
     }
+    if let Some(root) = git_history_project() {
+        return core_indexer::api::changes_between_git(
+            &root,
+            &start,
+            &end,
+            scope.as_deref(),
+            &branch,
+            valid,
+        );
+    }
+    let store = crate::state::store()?;
     let ever = core_indexer::api::visible_all_concept_ids(&store, &branch)?;
     let mut groups: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();

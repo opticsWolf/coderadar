@@ -3087,6 +3087,17 @@ def changes_between(t1: str, t2: str, scope: str | None = None,
         raise InvalidRequest(
             f"empty window: t1 {t1!r} sorts after t2 {t2!r} once normalized.")
     try:
+        from coderadar._core import changes_between_git as _changes_between_git
+        git_report = _changes_between_git(start, end, scope, branch, valid=bool(valid))
+    except ImportError:
+        git_report = None
+    except ValueError as e:
+        raise InvalidRequest(str(e)) from None
+    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
+        raise EngineError(str(e)) from None
+    if git_report is not None:
+        return dict(git_report)
+    try:
         ever = _ever_ids(branch)
         canon = [(raw, _canonical(raw)) for raw in ever]
     except ValueError as e:  # unknown lineage (ancestry lookup refuses)

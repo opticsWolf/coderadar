@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod annotations;
 pub mod api;
+pub mod cache;
 pub mod clones;
 pub mod coldstart;
 pub mod config_activation;
@@ -15,6 +16,8 @@ mod ffi_synthetic;
 mod ffi_watcher;
 pub mod frameworks;
 pub mod fs;
+pub mod git_graph;
+pub mod git_history;
 pub mod graph;
 pub mod lsp;
 pub mod mcp_catalogue;
@@ -110,6 +113,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fork_branch, m)?)?;
     m.add_function(wrap_pyfunction!(write_branch_content, m)?)?;
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
+    m.add_function(wrap_pyfunction!(changes_between_git, m)?)?;
     m.add_function(wrap_pyfunction!(rename_chain, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_history, m)?)?;
     m.add_function(wrap_pyfunction!(reingest_merged_commits, m)?)?;
@@ -832,13 +836,41 @@ pub(crate) fn analyze_inner(
     // alive (end of the walk scope) and read at the v2 flush below.
     let mut blob_digests = crate::storage::SourceBlobDigests::new();
 
+    // Phase 2 disposable extraction cache. Loaded only when `.coderadar`
+    // already exists or the project is a Git repository: a bare non-Git
+    // `analyze(create_store=False)` must not plant the `.coderadar` marker.
+    let git_hist = if root_path.is_dir() {
+        crate::git_history::GitHistory::open(root_path).ok()
+    } else {
+        None
+    };
+    let cache_allowed =
+        root_path.is_dir() && (git_hist.is_some() || root_path.join(".coderadar").exists());
+    let mut cache_payload = if cache_allowed {
+        crate::cache::load(root_path).unwrap_or_default()
+    } else {
+        crate::cache::CachePayload::default()
+    };
+    let mut cache_changed = false;
+
     if root_path.is_dir() {
         // Phase 1: Collect file paths + source content for all indexable files.
         // Read into memory upfront to avoid I/O contention in parallel phase.
+        #[derive(Clone)]
+        struct CacheMeta {
+            key: crate::cache::ContentKey,
+            path: String,
+            digest: String,
+            size_bytes: u64,
+            line_count: u64,
+            hit: bool,
+        }
         struct FileTask {
             path: String,
             source: String,
             language: Language,
+            cache_meta: Option<CacheMeta>,
+            cached_fragment: Option<ProjectedGraph>,
         }
         let mut tasks: Vec<FileTask> = Vec::new();
         for entry in project_walk(root, &config.project, extra_excludes) {
@@ -879,6 +911,8 @@ pub(crate) fn analyze_inner(
                                     path: canon,
                                     source,
                                     language,
+                                    cache_meta: None,
+                                    cached_fragment: None,
                                 });
                             }
                             Err(e) => {
@@ -902,6 +936,8 @@ pub(crate) fn analyze_inner(
                                         path: canon,
                                         source,
                                         language,
+                                        cache_meta: None,
+                                        cached_fragment: None,
                                     });
                                 }
                                 Err(e) => {
@@ -916,6 +952,46 @@ pub(crate) fn analyze_inner(
                     reconciliation_safe = false;
                     failures.push(format!("project walk: {e}"));
                 }
+            }
+        }
+
+        // Key every task in the cache key space and pick up reusable
+        // fragments. Git repositories hash bytes to the Git blob object id
+        // (dirty files share the key space with commits); non-Git projects
+        // use an explicitly tagged BLAKE3 content-hash key.
+        if cache_allowed {
+            for task in &mut tasks {
+                let rel = crate::git_graph::normalize_rel(std::path::Path::new(&task.path));
+                let key = if let Some(hist) = &git_hist {
+                    match gix::objs::compute_hash(
+                        hist.repo().object_hash(),
+                        gix::objs::Kind::Blob,
+                        task.source.as_bytes(),
+                    ) {
+                        Ok(oid) => crate::cache::ContentKey::git(oid.to_string(), rel.clone()),
+                        Err(_) => continue,
+                    }
+                } else {
+                    crate::cache::ContentKey::non_git(
+                        crate::git_graph::blake3_hex(task.source.as_bytes()),
+                        rel.clone(),
+                    )
+                };
+                let hit_entry = cache_payload
+                    .get(&key)
+                    .filter(|entry| entry.path == rel)
+                    .cloned();
+                if let Some(entry) = &hit_entry {
+                    task.cached_fragment = Some(entry.fragment.clone());
+                }
+                task.cache_meta = Some(CacheMeta {
+                    key,
+                    path: rel,
+                    digest: crate::git_history::sha256_hex(task.source.as_bytes()),
+                    size_bytes: task.source.len() as u64,
+                    line_count: crate::git_graph::line_count_of(task.source.as_bytes()),
+                    hit: hit_entry.is_some(),
+                });
             }
         }
 
@@ -941,6 +1017,7 @@ pub(crate) fn analyze_inner(
             type ChunkResult = Vec<(
                 ProjectedGraph,              // local fragment
                 Vec<macrame::ConceptUpsert>, // concepts
+                Option<CacheMeta>,           // cache metadata for writes
             )>;
 
             let mut all_results: Vec<ChunkResult> = Vec::new();
@@ -961,6 +1038,22 @@ pub(crate) fn analyze_inner(
                         let mut results = Vec::new();
                         let mut errors: Vec<String> = Vec::new();
                         for task in &bucket {
+                            if let Some(fragment) = &task.cached_fragment {
+                                let module_id = format!("{}::module", task.path);
+                                ImportGraph::build_import_edges_from_fragment(
+                                    import_graph_ref,
+                                    fragment,
+                                    &task.path,
+                                    task.language,
+                                    &module_id,
+                                );
+                                results.push((
+                                    fragment.clone(),
+                                    Vec::new(),
+                                    task.cache_meta.clone(),
+                                ));
+                                continue;
+                            }
                             match CodeGraph::extract_only(&task.source, &task.path, &task.language)
                             {
                                 Ok((units, concepts)) => {
@@ -977,7 +1070,7 @@ pub(crate) fn analyze_inner(
                                         &task.path,
                                         &task.language,
                                     );
-                                    results.push((fragment, concepts));
+                                    results.push((fragment, concepts, task.cache_meta.clone()));
                                 }
                                 Err(e) => errors.push(format!("{}: {:?}", task.path, e)),
                             }
@@ -1003,7 +1096,16 @@ pub(crate) fn analyze_inner(
             {
                 let mut proj = (*graph.snapshot()).clone();
                 for chunk_results in all_results {
-                    for (fragment, concepts) in chunk_results {
+                    for (fragment, concepts, cache_meta) in chunk_results {
+                        let mut pending_cache: Option<(CacheMeta, ProjectedGraph)> = None;
+                        if cache_allowed {
+                            if let Some(meta) = cache_meta {
+                                if !meta.hit {
+                                    cache_changed = true;
+                                    pending_cache = Some((meta, fragment.clone()));
+                                }
+                            }
+                        }
                         // Tree-sitter can recover a partial projection from
                         // malformed source without returning an extraction
                         // error. Keep old ledger concepts until every file is
@@ -1047,12 +1149,27 @@ pub(crate) fn analyze_inner(
                         for (k, v) in fragment.overridden_by {
                             proj.overridden_by.entry(k).or_default().extend(v);
                         }
+                        if let Some((meta, cached_fragment)) = pending_cache {
+                            cache_payload.insert(
+                                meta.key,
+                                crate::cache::CachedFile {
+                                    path: meta.path,
+                                    fragment: cached_fragment,
+                                    digest: meta.digest,
+                                    size_bytes: meta.size_bytes,
+                                    line_count: meta.line_count,
+                                },
+                            );
+                        }
                         total_entities += entity_count;
                         files_indexed += 1;
                         all_concepts.extend(concepts);
                     }
                 }
                 graph.commit_projection(proj);
+            }
+            if cache_allowed && cache_changed {
+                let _ = crate::cache::write(root_path, &cache_payload);
             }
         } // if !tasks.is_empty()
           // §1.9 put-then-assert, part 1: every file's bytes hit the blob
@@ -2094,27 +2211,130 @@ fn entities_at(
     } else {
         timestamp.to_string()
     };
+    let root = crate::git_graph::history_root();
+    let git_enabled = crate::git_graph::is_git_root(&root);
     // Snapshot the store handle under the read lock, then release BEFORE
     // the DB fold — a slow reconstruct must not block a writer.
     let store = {
         let guard = GLOBAL_GRAPH.read();
-        let graph = guard.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("No graph loaded — run coderadar init first")
-        })?;
-        graph.store.clone().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "No persistent store — temporal lookup needs a .coderadar store",
-            )
-        })?
+        match guard.as_ref() {
+            Some(graph) => graph.store.clone(),
+            None if git_enabled => None,
+            None => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "No graph loaded — run coderadar init first",
+                ));
+            }
+        }
     };
+    let git_only = git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref());
+
+    let entity_dicts = |projection: &ProjectedGraph| -> Vec<Option<PyObject>> {
+        entity_ids
+            .iter()
+            .map(|id| {
+                // R2-16: existence checks accept any id spelling too. Raw
+                // first: the requested spelling resolves when IT is the one
+                // live at T (an old spelling at an old T — H-11); canonical
+                // covers the reverse (an old spelling at a new T). When both
+                // spellings are live under one canonical form they are the
+                // same concept, so order cannot double-count.
+                let canon = canonical_lookup_id(id);
+                if let Some(found) = entity_ref_to_dict(py, id, projection) {
+                    return Some(found);
+                }
+                if canon != *id {
+                    if let Some(found) = entity_ref_to_dict(py, &canon, projection) {
+                        return Some(found);
+                    }
+                }
+                match resolve_qualified_name(projection, &canon) {
+                    Some(resolved) => entity_ref_to_dict(py, &resolved, projection),
+                    None => None,
+                }
+            })
+            .collect()
+    };
+
+    if git_only {
+        let read = py
+            .allow_threads(|| {
+                crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let projection = py
+            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let resolved = crate::graph::ingest::ResolvedRead {
+            fold_ts: read.fold_ts.clone(),
+            basis: read.basis,
+            sha: read.sha.clone(),
+            horizon: None,
+            dirty_at_commit: Vec::new(),
+            address: read.address,
+            parent_drift: 0,
+            fold_branch: read.fold_branch.clone(),
+        };
+        let entities = entity_dicts(&projection.graph);
+        return Ok((entities, false, resolved));
+    }
+
+    let store = store.ok_or_else(|| {
+        pyo3::exceptions::PyRuntimeError::new_err(
+            "No persistent store — temporal lookup needs a .coderadar store",
+        )
+    })?;
     // P5b.3a: the arm resolves the fold instant (recorded past the
     // horizon, the commit's completion before it) and names the basis.
-    let resolved = if valid {
-        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at).map_err(arm_err)?
+    let resolved_result = if valid {
+        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at)
     } else {
         crate::graph::ingest::resolve_temporal_read(&store, read_lineage(branch), &ts, strict, at)
-            .map_err(arm_err)?
     };
+    let mut used_git_resolution = false;
+    let resolved = match resolved_result {
+        Ok(resolved) => resolved,
+        Err(error) if git_enabled && at.is_some() && !valid => {
+            // A tag/branch address the Macrame address map never recorded
+            // can still resolve directly through `.git`.
+            match py
+                .allow_threads(|| {
+                    crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
+                })
+                .ok()
+            {
+                Some(read) => {
+                    used_git_resolution = true;
+                    crate::graph::ingest::ResolvedRead {
+                        fold_ts: read.fold_ts.clone(),
+                        basis: read.basis,
+                        sha: read.sha.clone(),
+                        horizon: None,
+                        dirty_at_commit: Vec::new(),
+                        address: read.address,
+                        parent_drift: 0,
+                        fold_branch: read.fold_branch.clone(),
+                    }
+                }
+                None => return Err(arm_err(error)),
+            }
+        }
+        Err(error) => return Err(arm_err(error)),
+    };
+
+    // Historical reads on Git repositories build the full graph from the
+    // commit tree + disposable cache instead of folding Macrame.
+    if git_enabled && (used_git_resolution || resolved.basis == "git-history") {
+        if let Some(sha) = resolved.sha.as_deref() {
+            if let Ok(projection) =
+                py.allow_threads(|| crate::git_graph::projection_for_sha(&root, sha))
+            {
+                let entities = entity_dicts(&projection.graph);
+                return Ok((entities, false, resolved));
+            }
+        }
+    }
+
     let state = py
         .allow_threads(|| {
             if valid {
@@ -2131,30 +2351,7 @@ fn entities_at(
             resolved.fold_ts
         ))
     })?;
-    let entities = entity_ids
-        .iter()
-        .map(|id| {
-            // R2-16: existence checks accept any id spelling too. Raw
-            // first: the requested spelling resolves when IT is the one
-            // live at T (an old spelling at an old T — H-11); canonical
-            // covers the reverse (an old spelling at a new T). When both
-            // spellings are live under one canonical form they are the
-            // same concept, so order cannot double-count.
-            let canon = canonical_lookup_id(id);
-            if let Some(found) = entity_ref_to_dict(py, id, &projection) {
-                return Some(found);
-            }
-            if canon != *id {
-                if let Some(found) = entity_ref_to_dict(py, &canon, &projection) {
-                    return Some(found);
-                }
-            }
-            match resolve_qualified_name(&projection, &canon) {
-                Some(resolved) => entity_ref_to_dict(py, &resolved, &projection),
-                None => None,
-            }
-        })
-        .collect();
+    let entities = entity_dicts(&projection);
     Ok((entities, predates, resolved))
 }
 
@@ -2303,21 +2500,48 @@ fn blob_get(py: Python<'_>, digest: &str) -> PyResult<PyObject> {
             "malformed blob digest {digest:?}: expected 64 lowercase hex characters"
         )));
     }
-    let bytes = with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "blob_get needs a stored graph (analyze with create_store=True): \
-                 blobs live in the ledger, and a storeless graph has none",
-            )
-        })?;
-        store
-            .blob_get(digest)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
-    })?;
-    match bytes {
-        Some(b) => Ok(pyo3::types::PyBytes::new(py, &b).into()),
-        None => Ok(py.None()),
+    let mut store_error: Option<PyErr> = None;
+    {
+        let guard = GLOBAL_GRAPH.read();
+        if let Some(graph) = guard.as_ref() {
+            if let Some(store) = graph.store.as_ref() {
+                match store.blob_get(digest) {
+                    Ok(Some(bytes)) => {
+                        return Ok(pyo3::types::PyBytes::new(py, &bytes).into());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        store_error =
+                            Some(pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")));
+                    }
+                }
+            }
+        }
     }
+    // Historical Git reads keep their raw bytes in a process-local cache
+    // keyed by the same SHA-256 digest shape, so a storeless/Git-backed
+    // snapshot never needs the ledger to serve committed bytes.
+    if let Some(bytes) = crate::git_graph::cached_blob(digest) {
+        return Ok(pyo3::types::PyBytes::new(py, &bytes).into());
+    }
+    if let Some(error) = store_error {
+        return Err(error);
+    }
+    let (loaded, has_store) = {
+        let guard = GLOBAL_GRAPH.read();
+        (
+            guard.is_some(),
+            guard.as_ref().is_some_and(|graph| graph.store.is_some()),
+        )
+    };
+    if !loaded || (!has_store && !crate::git_graph::is_git_root(&crate::git_graph::history_root()))
+    {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "blob_get needs a stored graph (analyze with create_store=True): \
+             blobs live in the ledger, and a storeless graph has none",
+        ));
+    }
+    Ok(py.None())
 }
 
 /// Dict shape for one `SourceRef`: the ten keys `entity_source_ref_at`
@@ -2338,6 +2562,148 @@ fn source_ref_to_dict(py: Python<'_>, r: &crate::storage::SourceRef) -> PyResult
     Ok(d.into())
 }
 
+fn source_refs_at_inner(
+    py: Python<'_>,
+    entity_ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    strict: bool,
+    at: Option<&str>,
+    valid: bool,
+) -> PyResult<(
+    HashMap<String, crate::storage::SourceRef>,
+    bool,
+    crate::graph::ingest::ResolvedRead,
+)> {
+    let ts = if at.is_none() {
+        normalize_timestamp(timestamp)?
+    } else {
+        timestamp.to_string()
+    };
+    let root = crate::git_graph::history_root();
+    let git_enabled = crate::git_graph::is_git_root(&root);
+    let store = {
+        let guard = GLOBAL_GRAPH.read();
+        match guard.as_ref() {
+            Some(graph) => graph.store.clone(),
+            None if git_enabled => None,
+            None => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "No graph loaded — run coderadar init first",
+                ));
+            }
+        }
+    };
+    let git_only = git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref());
+    if git_only {
+        let read = py
+            .allow_threads(|| {
+                crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let projection = py
+            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let refs = py.allow_threads(|| {
+            crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
+        });
+        let resolved = crate::graph::ingest::ResolvedRead {
+            fold_ts: read.fold_ts.clone(),
+            basis: read.basis,
+            sha: read.sha.clone(),
+            horizon: None,
+            dirty_at_commit: Vec::new(),
+            address: read.address,
+            parent_drift: 0,
+            fold_branch: read.fold_branch.clone(),
+        };
+        return Ok((refs, false, resolved));
+    }
+    let store = store.ok_or_else(|| {
+        pyo3::exceptions::PyRuntimeError::new_err(
+            "No persistent store — temporal lookup needs a .coderadar store",
+        )
+    })?;
+    let resolved_result = if valid {
+        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at)
+    } else {
+        crate::graph::ingest::resolve_temporal_read(&store, read_lineage(branch), &ts, strict, at)
+    };
+    let mut used_git_resolution = false;
+    let resolved = match resolved_result {
+        Ok(resolved) => resolved,
+        Err(error) if git_enabled && at.is_some() && !valid => {
+            match py
+                .allow_threads(|| {
+                    crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
+                })
+                .ok()
+            {
+                Some(read) => {
+                    used_git_resolution = true;
+                    crate::graph::ingest::ResolvedRead {
+                        fold_ts: read.fold_ts.clone(),
+                        basis: read.basis,
+                        sha: read.sha.clone(),
+                        horizon: None,
+                        dirty_at_commit: Vec::new(),
+                        address: read.address,
+                        parent_drift: 0,
+                        fold_branch: read.fold_branch.clone(),
+                    }
+                }
+                None => return Err(arm_err(error)),
+            }
+        }
+        Err(error) => return Err(arm_err(error)),
+    };
+    if git_enabled && (used_git_resolution || resolved.basis == "git-history") {
+        if let Some(sha) = resolved.sha.as_deref() {
+            if let Ok(projection) =
+                py.allow_threads(|| crate::git_graph::projection_for_sha(&root, sha))
+            {
+                let refs = py.allow_threads(|| {
+                    crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
+                });
+                return Ok((refs, false, resolved));
+            }
+        }
+    }
+    // Store/Macrame path (recorded/valid/analyze-only stores).
+    let (refs, predates) = py.allow_threads(|| {
+        if valid && !git_enabled {
+            let state = store
+                .reconstruct_valid(&resolved.fold_ts)
+                .map_err(temporal_err)?;
+            crate::storage::CodeGraphStore::source_refs_from_state(
+                &state,
+                entity_ids,
+                &resolved.fold_ts,
+                "main",
+            )
+            .map_err(temporal_err)
+        } else if valid {
+            // Existing valid behavior on a Git repo with a history
+            // store: resolve_valid_read is trunk-only and folds valid.
+            let state = store
+                .reconstruct_valid(&resolved.fold_ts)
+                .map_err(temporal_err)?;
+            crate::storage::CodeGraphStore::source_refs_from_state(
+                &state,
+                entity_ids,
+                &resolved.fold_ts,
+                "main",
+            )
+            .map_err(temporal_err)
+        } else {
+            store
+                .source_refs_at(entity_ids, &resolved.fold_ts, &resolved.fold_branch)
+                .map_err(temporal_err)
+        }
+    })?;
+    Ok((refs, predates, resolved))
+}
+
 /// Where one entity's bytes live at one timestamp (§3.0, DR-25):
 /// `{id, file_path, digest | None, span_start, span_end, has_span,
 /// full_file, start_line, end_line, handler_id | None} | None`. `None` = not in the
@@ -2356,47 +2722,16 @@ fn entity_source_ref_at(
     at: Option<String>,
     valid: bool,
 ) -> PyResult<PyObject> {
-    let ts = if at.is_none() {
-        normalize_timestamp(timestamp)?
-    } else {
-        timestamp.to_string()
-    };
-    let found = with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "No persistent store — temporal lookup needs a .coderadar store",
-            )
-        })?;
-        // P5b.3a/P5b.3: the arm resolves the fold instant; the singular
-        // keeps its ref-or-None shape (no basis to surface on one ref).
-        if valid {
-            let resolved =
-                crate::graph::ingest::resolve_valid_read(store, branch, &ts, at.as_deref())
-                    .map_err(arm_err)?;
-            let state = store
-                .reconstruct_valid(&resolved.fold_ts)
-                .map_err(temporal_err)?;
-            let (refs, _predates) = crate::storage::CodeGraphStore::source_refs_from_state(
-                &state,
-                &[entity_id.to_string()],
-                &resolved.fold_ts,
-                "main",
-            )
-            .map_err(temporal_err)?;
-            return Ok(refs.into_iter().next().map(|(_, r)| r));
-        }
-        let resolved = crate::graph::ingest::resolve_temporal_read(
-            store,
-            read_lineage(branch),
-            &ts,
-            strict,
-            at.as_deref(),
-        )
-        .map_err(arm_err)?;
-        store
-            .entity_source_ref_at(entity_id, &resolved.fold_ts, &resolved.fold_branch)
-            .map_err(temporal_err)
-    })?;
+    let (refs, _predates, _resolved) = source_refs_at_inner(
+        py,
+        &[entity_id.to_string()],
+        timestamp,
+        branch,
+        strict,
+        at.as_deref(),
+        valid,
+    )?;
+    let found = refs.into_iter().next().map(|(_, r)| r);
     match found {
         Some(r) => source_ref_to_dict(py, &r),
         None => Ok(py.None()),
@@ -2421,43 +2756,15 @@ fn source_refs_at(
     at: Option<String>,
     valid: bool,
 ) -> PyResult<PyObject> {
-    let ts = if at.is_none() {
-        normalize_timestamp(timestamp)?
-    } else {
-        timestamp.to_string()
-    };
-    // Same snapshot-then-release discipline as `entities_at`: a slow
-    // reconstruct must not hold the graph lock or block a writer.
-    let store = {
-        let guard = GLOBAL_GRAPH.read();
-        let graph = guard.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("No graph loaded — run coderadar init first")
-        })?;
-        graph.store.clone().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "No persistent store — temporal lookup needs a .coderadar store",
-            )
-        })?
-    };
-    // P5b.3a/P5b.3: the arm resolves the fold instant and names the basis.
-    let resolved = if valid {
-        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at.as_deref())
-            .map_err(arm_err)?
-    } else {
-        crate::graph::ingest::resolve_temporal_read(
-            &store,
-            read_lineage(branch),
-            &ts,
-            strict,
-            at.as_deref(),
-        )
-        .map_err(arm_err)?
-    };
-    let (refs, predates) = py
-        .allow_threads(|| {
-            store.source_refs_at(&entity_ids, &resolved.fold_ts, &resolved.fold_branch)
-        })
-        .map_err(temporal_err)?;
+    let (refs, predates, resolved) = source_refs_at_inner(
+        py,
+        &entity_ids,
+        timestamp,
+        branch,
+        strict,
+        at.as_deref(),
+        valid,
+    )?;
     let by_id = PyDict::new(py);
     for (id, r) in refs {
         by_id.set_item(id, source_ref_to_dict(py, &r)?)?;
@@ -3342,6 +3649,45 @@ fn history_of(py: Python<'_>, file_path: &str) -> PyResult<PyObject> {
         .strip_suffix("::module")
         .unwrap_or(file_path)
         .to_string();
+    let root = crate::git_graph::history_root();
+    let git_enabled = crate::git_graph::is_git_root(&root);
+    let loaded_store = {
+        let guard = GLOBAL_GRAPH.read();
+        guard.as_ref().and_then(|graph| graph.store.clone())
+    };
+    if git_enabled && !crate::git_graph::store_has_commit_history(loaded_store.as_deref()) {
+        let versions = py
+            .allow_threads(|| crate::git_graph::git_history_of(&root, &path))
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "history_of({file_path:?}) failed: {e}"
+                ))
+            })?;
+        let out = PyList::empty(py);
+        for version in versions {
+            let d = PyDict::new(py);
+            d.set_item("digest", &version.digest)?;
+            d.set_item("valid_from", &version.valid_from)?;
+            d.set_item("valid_to", &version.valid_to)?;
+            d.set_item("open", version.open)?;
+            d.set_item("parent_digest", &version.parent_digest)?;
+            d.set_item("size_bytes", version.size_bytes)?;
+            d.set_item("line_count", version.line_count)?;
+            if let Some(hop) = &version.via_rename {
+                if let Some(file) = &version.file {
+                    d.set_item("file", file)?;
+                }
+                let hop_dict = PyDict::new(py);
+                hop_dict.set_item("from", &hop.from)?;
+                hop_dict.set_item("to", &hop.to)?;
+                hop_dict.set_item("commit", &hop.commit)?;
+                hop_dict.set_item("similarity", hop.similarity)?;
+                d.set_item("via_rename", hop_dict)?;
+            }
+            out.append(d)?;
+        }
+        return Ok(out.into());
+    }
     let store = snapshot_store()?;
     let chain = py.allow_threads(|| store.history_of(&path)).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -3425,6 +3771,34 @@ fn history_of(py: Python<'_>, file_path: &str) -> PyResult<PyObject> {
     Ok(out.into())
 }
 
+/// `changes_between` directly over Git trees when the project is a Git
+/// repository whose store has no Macrame commit-history index; `None`
+/// means the caller should use the legacy store fold.
+#[pyfunction]
+#[pyo3(signature = (t1, t2, scope=None, branch="main", valid=false))]
+fn changes_between_git(
+    py: Python<'_>,
+    t1: &str,
+    t2: &str,
+    scope: Option<&str>,
+    branch: &str,
+    valid: bool,
+) -> PyResult<Option<PyObject>> {
+    let root = crate::git_graph::history_root();
+    let git_enabled = crate::git_graph::is_git_root(&root);
+    let store = {
+        let guard = GLOBAL_GRAPH.read();
+        guard.as_ref().and_then(|graph| graph.store.clone())
+    };
+    if !(git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref())) {
+        return Ok(None);
+    }
+    let report = py
+        .allow_threads(|| crate::api::changes_between_git(&root, t1, t2, scope, branch, valid))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(Some(json_to_py(py, &report)?))
+}
+
 /// to, its `content_hash` (`None` for kinds the extractor never hashed —
 /// imports, constants, type aliases, routes), and its line span (`None`
 /// where the projection carries none: modules are the whole file, routes
@@ -3489,17 +3863,55 @@ fn content_hashes_at(
 ) -> PyResult<PyObject> {
     use crate::graph::cold_start::projection_from_state;
     let ts = normalize_timestamp(timestamp)?;
-    let store = {
+    let root = crate::git_graph::history_root();
+    let git_enabled = crate::git_graph::is_git_root(&root);
+    let loaded_store = {
         let guard = GLOBAL_GRAPH.read();
-        let graph = guard.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("No graph loaded — run coderadar init first")
-        })?;
-        graph.store.clone().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "No persistent store — temporal lookup needs a .coderadar store",
-            )
-        })?
+        match guard.as_ref() {
+            Some(graph) => graph.store.clone(),
+            None if git_enabled => None,
+            None => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "No graph loaded — run coderadar init first",
+                ));
+            }
+        }
     };
+    if git_enabled && !crate::git_graph::store_has_commit_history(loaded_store.as_deref()) {
+        let read = py
+            .allow_threads(|| {
+                crate::git_graph::resolve_git_read(&root, branch, &ts, false, None, valid)
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let projection = py
+            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let by_id = PyDict::new(py);
+        for id in &entity_ids {
+            let found = crate::git_graph::find_entity_id_in_projection(&projection.graph, id)
+                .and_then(|actual| entity_hash_span(&projection.graph, &actual));
+            match found {
+                Some((actual, hash, start, end)) => {
+                    let entry = PyDict::new(py);
+                    entry.set_item("id", actual)?;
+                    entry.set_item("content_hash", hash)?;
+                    entry.set_item("start_line", start)?;
+                    entry.set_item("end_line", end)?;
+                    by_id.set_item(id, entry)?;
+                }
+                None => by_id.set_item(id, py.None())?,
+            }
+        }
+        let out = PyDict::new(py);
+        out.set_item("hashes", by_id)?;
+        out.set_item("predates_recorded_history", false)?;
+        return Ok(out.into());
+    }
+    let store = loaded_store.ok_or_else(|| {
+        pyo3::exceptions::PyRuntimeError::new_err(
+            "No persistent store — temporal lookup needs a .coderadar store",
+        )
+    })?;
     // P5b.3: the valid axis folds its own state (trunk-only, refused by
     // name for a branch before the fold).
     if valid && branch != "main" {
@@ -3972,6 +4384,38 @@ pub fn traverse_at_nodes(
         direction,
         Some(as_of.to_string()),
         branch,
+        false,
+        None,
+        false,
+    )
+}
+
+/// Context-carrying variant of [`traverse_at_nodes`] for `Snapshot`
+/// snapshots opened with `at=`/`strict=`/`valid=`.
+#[allow(clippy::too_many_arguments)]
+pub fn traverse_at_nodes_ctx(
+    py: Python<'_>,
+    start_id: &str,
+    max_depth: usize,
+    edge_kinds: &[String],
+    direction: &str,
+    as_of: &str,
+    branch: &str,
+    strict: bool,
+    at: Option<&str>,
+    valid: bool,
+) -> PyResult<Vec<PyObject>> {
+    traverse(
+        py,
+        start_id,
+        max_depth,
+        edge_kinds.to_vec(),
+        direction,
+        Some(as_of.to_string()),
+        branch,
+        strict,
+        at.map(str::to_string),
+        valid,
     )
 }
 
@@ -4002,7 +4446,8 @@ fn normalize_edge_kinds(edge_kinds: &[String]) -> Vec<String> {
 /// `out`/`downstream` or `both`; `as_of` reads the graph as it was at a past
 /// timestamp. Returns one dict per reached node.
 #[pyfunction]
-#[pyo3(signature = (start_id, max_depth, edge_kinds, direction, as_of=None, branch="main"))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (start_id, max_depth, edge_kinds, direction, as_of=None, branch="main", strict=false, at=None, valid=false))]
 fn traverse(
     py: Python<'_>,
     start_id: &str,
@@ -4011,6 +4456,9 @@ fn traverse(
     direction: &str,
     as_of: Option<String>,
     branch: &str,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
 ) -> PyResult<Vec<PyObject>> {
     // ── Direction normalization ────────────────────────────────────
     let (up, down) = match direction.trim().to_ascii_lowercase().as_str() {
@@ -4041,6 +4489,64 @@ fn traverse(
 
     // ── Temporal traversal: route `as_of` to Macrame (downstream only) ──
     if let Some(ts) = as_of {
+        let root = crate::git_graph::history_root();
+        let git_enabled = crate::git_graph::is_git_root(&root);
+        let git_only = if git_enabled {
+            let store = {
+                let guard = GLOBAL_GRAPH.read();
+                guard.as_ref().and_then(|g| g.store.clone())
+            };
+            !crate::git_graph::store_has_commit_history(store.as_deref())
+        } else {
+            false
+        };
+        if git_only {
+            let resolved_ts = if at.is_none() {
+                crate::api::normalize_timestamp(&ts)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?
+            } else {
+                ts.clone()
+            };
+            let read = py
+                .allow_threads(|| {
+                    crate::git_graph::resolve_git_read(
+                        &root,
+                        branch,
+                        &resolved_ts,
+                        strict,
+                        at.as_deref(),
+                        valid,
+                    )
+                })
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            let projection = py
+                .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+            let start_owned = start_id.to_string();
+            let kinds_for_bfs = kinds.clone();
+            let graph_for_bfs = projection.graph.clone();
+            let reached: Vec<(String, usize, String)> = py.allow_threads(move || {
+                crate::graph::CodeGraph::traverse_bfs(
+                    &graph_for_bfs,
+                    &start_owned,
+                    max_depth,
+                    &kinds_for_bfs,
+                    up,
+                    down,
+                )
+            });
+            let mut results = Vec::with_capacity(reached.len());
+            for (id, depth, ek) in reached {
+                let d = entity_ref_to_dict(py, &id, &projection.graph)
+                    .unwrap_or_else(|| unresolved_ref_to_dict(py, &id));
+                if let Ok(dd) = d.downcast_bound::<pyo3::types::PyDict>(py) {
+                    let _ = dd.set_item("depth", depth);
+                    let _ = dd.set_item("edge_type", &ek);
+                }
+                results.push(d);
+            }
+            return Ok(results);
+        }
         if up {
             return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "as_of traversal supports downstream ('out') only — Macrame's \

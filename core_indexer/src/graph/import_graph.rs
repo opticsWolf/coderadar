@@ -130,6 +130,85 @@ impl ImportGraph {
         }
     }
 
+    /// Rebuild import-graph edges from a cached projection fragment (used
+    /// when a file's extraction came from the disposable cache instead of a
+    /// fresh parse). Mirrors [`Self::build_import_edges`] exactly.
+    pub fn build_import_edges_from_fragment(
+        import_graph: &parking_lot::RwLock<Self>,
+        fragment: &ProjectedGraph,
+        file_path: &str,
+        language: Language,
+        module_id: &str,
+    ) {
+        let mut ig = import_graph.write();
+        ig.add_file(file_path, Some(module_id.to_string()), language);
+        for import in fragment.imports.values() {
+            let src_mod: Option<String> = match &import.kind {
+                ImportKind::FromImport { module, .. }
+                | ImportKind::ModuleImport { module, .. }
+                | ImportKind::StarImport { module, .. } => Some(module.clone()),
+                ImportKind::RelativeImport { module, .. } => module.clone(),
+                _ => None,
+            };
+            if let Some(src_mod) = src_mod {
+                let target_path = format!(
+                    "{}/{}.py",
+                    std::path::Path::new(file_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    src_mod.replace('.', "/")
+                );
+                ig.add_file(&target_path, None, language);
+                ig.add_import_edge(file_path, &target_path);
+            }
+        }
+    }
+
+    /// Rebuild import-graph edges from a full projection (used by the
+    /// Git-tree projection builder, whose fragments may come from cache).
+    pub fn build_import_edges_from_projection(
+        import_graph: &parking_lot::RwLock<Self>,
+        projection: &ProjectedGraph,
+    ) {
+        let mut ig = import_graph.write();
+        let mut languages: std::collections::HashMap<String, Language> =
+            std::collections::HashMap::new();
+        for module in projection.modules.values() {
+            let path = module.path.to_string_lossy().replace('\\', "/");
+            languages.insert(path.clone(), module.language);
+            ig.add_file(&path, Some(module.id.clone()), module.language);
+        }
+        for import in projection.imports.values() {
+            let Some(file_path) = import.id.split("::").next() else {
+                continue;
+            };
+            let language = languages
+                .get(file_path)
+                .copied()
+                .unwrap_or(Language::OtherTen);
+            let src_mod: Option<String> = match &import.kind {
+                ImportKind::FromImport { module, .. }
+                | ImportKind::ModuleImport { module, .. }
+                | ImportKind::StarImport { module, .. } => Some(module.clone()),
+                ImportKind::RelativeImport { module, .. } => module.clone(),
+                _ => None,
+            };
+            if let Some(src_mod) = src_mod {
+                let target_path = format!(
+                    "{}/{}.py",
+                    std::path::Path::new(file_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    src_mod.replace('.', "/")
+                );
+                ig.add_file(&target_path, None, language);
+                ig.add_import_edge(file_path, &target_path);
+            }
+        }
+    }
+
     pub fn add_import_edge(&mut self, importer: &str, imported: &str) {
         let from = self.path_to_node.get(importer);
         let to = self.path_to_node.get(imported);

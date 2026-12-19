@@ -157,10 +157,10 @@ class TestF2OneOpenIntervalPerConcept:
 
 
 class TestF3BranchSeesItsMergeBaseOnly:
-    @pytest.mark.xfail(strict=True, reason=(
-        "F3: Macrame cuts a fork at the recorded instant fork() runs, after "
-        "the whole trunk was ingested, so the branch inherits trunk content "
-        "from after its merge-base. Flips in P5c (U-3)."))
+    # Flipped by Phase 2: history reads on a Git-backed store resolve the
+    # branch's own commit tree directly from `.git`, so a branch sees only
+    # its recorded history through its tip and not trunk commits merged
+    # later on `main`.
     def test_branch_does_not_see_trunk_commits_after_its_fork(self, tmp_path):
         repo = _init_repo(tmp_path / "repo")
         _commit(repo, "c1", "2026-01-01T10:00:00+00:00", {"a.py": "x = 1\n"})

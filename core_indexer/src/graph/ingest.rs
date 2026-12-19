@@ -874,8 +874,11 @@ pub fn ingest_history(
         // force-pushed, or shallow-fetched away (P5-D8). The ledger keeps
         // what it was told; the ingest refuses rather than writing after
         // a commit it can no longer see.
-        let git = git2::Repository::open(repo).map_err(GitError::Open)?;
-        if git.revparse_single(h).is_err() {
+        let git = gix::open(repo).map_err(GitError::Open)?;
+        if git
+            .rev_parse_single(gix::bstr::BStr::new(h.as_str()))
+            .is_err()
+        {
             return Err(IngestError::UnknownHighWater { head: h.clone() });
         }
     }
@@ -925,12 +928,13 @@ pub fn ingest_history(
     let plan_all: Vec<CommitPlan> = match plan_ingest(repo, branch, effective_from.as_deref()) {
         Ok(plan) => plan,
         Err(GitError::NotAncestor(cursor)) if to.is_none() => {
-            let tip = match git2::Repository::open(repo) {
+            let tip = match gix::open(repo) {
                 Ok(git) => git
-                    .revparse_single(branch)
+                    .rev_parse_single(gix::bstr::BStr::new(branch))
                     .ok()
+                    .and_then(|id| id.object().ok())
                     .and_then(|obj| obj.peel_to_commit().ok())
-                    .map(|commit| commit.id().to_string())
+                    .map(|commit| commit.id.to_string())
                     .unwrap_or_else(|| branch.to_string()),
                 Err(_) => branch.to_string(),
             };
@@ -1023,7 +1027,7 @@ pub fn ingest_history(
         }
     };
 
-    let git = git2::Repository::open(repo).map_err(GitError::Open)?;
+    let git = gix::open(repo).map_err(GitError::Open)?;
     let mut query_cache: HashMap<crate::types::Language, crate::extract::tagger::CompiledQuery> =
         HashMap::new();
     let mut parser = tree_sitter::Parser::new();
@@ -1866,8 +1870,11 @@ pub fn ingest_branch_history(
         stamp_prev = later_instant(later_instant(stamp_prev, own), trunk);
     }
     if let Some(ref h) = head {
-        let git = git2::Repository::open(repo).map_err(GitError::Open)?;
-        if git.revparse_single(h).is_err() {
+        let git = gix::open(repo).map_err(GitError::Open)?;
+        if git
+            .rev_parse_single(gix::bstr::BStr::new(h.as_str()))
+            .is_err()
+        {
             return Err(IngestError::UnknownHighWater { head: h.clone() });
         }
     }
@@ -1957,7 +1964,7 @@ pub fn ingest_branch_history(
     let canonical = |rel: &Path| -> String {
         canonical_file_form_with_root(&rel.to_string_lossy().replace('\\', "/"), repo_root)
     };
-    let git = git2::Repository::open(repo).map_err(GitError::Open)?;
+    let git = gix::open(repo).map_err(GitError::Open)?;
     let mut query_cache: HashMap<crate::types::Language, crate::extract::tagger::CompiledQuery> =
         HashMap::new();
     let mut parser = tree_sitter::Parser::new();
@@ -2598,21 +2605,23 @@ fn start_next_generation(
         .kv_get_sync(&ingest_head_key(parent_ref))
         .map_err(|e| IngestError::Store(format!("cannot read trunk cursor: {e:?}")))?
     {
-        let git = git2::Repository::open(repo).map_err(GitError::Open)?;
-        let tip = git
-            .revparse_single(parent_ref)
-            .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-            .peel_to_commit()
-            .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-            .id();
-        let cursor_oid = git
-            .revparse_single(&cursor)
-            .ok()
-            .and_then(|o| o.peel_to_commit().ok())
-            .map(|c| c.id());
+        let repo_handle = gix::open(repo).map_err(GitError::Open)?;
+        let resolve_commit_id = |rev: &str| -> Result<Option<gix::ObjectId>, GitError> {
+            let Some(id) = repo_handle.rev_parse_single(gix::bstr::BStr::new(rev)).ok() else {
+                return Ok(None);
+            };
+            Ok(id
+                .object()
+                .ok()
+                .and_then(|obj| obj.peel_to_commit().ok())
+                .map(|commit| commit.id))
+        };
+        let tip = resolve_commit_id(parent_ref)?
+            .ok_or_else(|| GitError::UnknownRevision(parent_ref.to_string()))?;
+        let cursor_oid = resolve_commit_id(&cursor)?;
         let intact = match cursor_oid {
             Some(cursor_oid) => {
-                cursor_oid == tip || git.graph_descendant_of(tip, cursor_oid).unwrap_or(false)
+                cursor_oid == tip || repo_handle.is_ancestor(cursor_oid, tip).unwrap_or(false)
             }
             None => false,
         };
@@ -3299,29 +3308,33 @@ struct CommitMeta {
     body: String,
 }
 
-fn read_commit_meta(git: &git2::Repository, sha: &str) -> Result<CommitMeta, String> {
-    let oid = git2::Oid::from_str(sha).map_err(|e| format!("bad sha: {e}"))?;
+fn read_commit_meta(git: &gix::Repository, sha: &str) -> Result<CommitMeta, String> {
+    let oid = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|e| format!("bad sha: {e}"))?;
     let commit = git
         .find_commit(oid)
         .map_err(|e| format!("commit object gone: {e}"))?;
-    let author = commit.author();
-    let committer = commit.committer();
+    let author = commit
+        .author()
+        .map_err(|e| format!("commit author unreadable: {e}"))?;
+    let committer = commit
+        .committer()
+        .map_err(|e| format!("commit committer unreadable: {e}"))?;
+    let message = commit
+        .message()
+        .map_err(|e| format!("commit message unreadable: {e}"))?;
     Ok(CommitMeta {
-        author_name: author.name().unwrap_or("").to_string(),
-        author_email: author.email().unwrap_or("").to_string(),
-        committer_name: committer.name().unwrap_or("").to_string(),
-        committer_email: committer.email().unwrap_or("").to_string(),
-        subject: commit.summary().ok().flatten().unwrap_or("").to_string(),
+        author_name: author.name.to_string(),
+        author_email: author.email.to_string(),
+        committer_name: committer.name.to_string(),
+        committer_email: committer.email.to_string(),
+        subject: message.summary().to_string(),
         // P6c slice (DR-45): the body rides the same payload as the
-        // subject (one bulk, no new generation). `body()` is the message
-        // minus the subject line; absent or whitespace-only reads empty.
-        body: commit
-            .body()
-            .ok()
-            .flatten()
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+        // subject (one bulk, no new generation). `body` is the message
+        // minus the first paragraph; absent or whitespace-only reads empty.
+        body: message
+            .body
+            .map(|body| body.to_string().trim().to_string())
+            .unwrap_or_default(),
     })
 }
 
@@ -4574,22 +4587,22 @@ pub fn backfill_commit_messages(
             )))
         }
     }
-    let git = git2::Repository::open(repo_path)
+    let git = gix::open(repo_path)
         .map_err(|e| BackfillError::Repo(format!("cannot open {repo_path:?}: {e}")))?;
     let (healed, skipped) = store
         .backfill_commit_bodies(&|sha| {
-            let oid = git2::Oid::from_str(sha).map_err(|_| "unknown-sha".to_string())?;
+            let oid =
+                gix::ObjectId::from_hex(sha.as_bytes()).map_err(|_| "unknown-sha".to_string())?;
             let commit = git
                 .find_commit(oid)
                 .map_err(|_| "unknown-sha".to_string())?;
-            match commit
-                .body()
-                .ok()
-                .flatten()
-                .map(str::trim)
+            let message = commit.message().map_err(|_| "unknown-sha".to_string())?;
+            match message
+                .body
+                .map(|body| body.to_string().trim().to_string())
                 .filter(|b| !b.is_empty())
             {
-                Some(body) => Ok(Some(body.to_string())),
+                Some(body) => Ok(Some(body)),
                 None => Ok(None),
             }
         })
@@ -4609,42 +4622,30 @@ pub fn backfill_commit_messages(
 #[cfg(test)]
 mod backfill_tests {
     use super::*;
+    use crate::fs::git_test_support as ts;
 
-    fn write_and_stage(repo: &git2::Repository, name: &str, contents: &str) {
-        let workdir = repo.workdir().unwrap();
-        std::fs::write(workdir.join(name), contents).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new(name)).unwrap();
-        index.write().unwrap();
+    fn write_and_stage(dir: &Path, name: &str, contents: &str) {
+        ts::write_files(dir, &[(name, contents)]);
+        ts::stage(dir, &[name]);
     }
 
-    fn commit_on(
-        repo: &git2::Repository,
-        reference: &str,
-        message: &str,
-        parents: &[&git2::Commit],
-    ) -> String {
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("t", "t@t.t").unwrap();
-        repo.commit(Some(reference), &sig, &sig, message, &tree, parents)
-            .unwrap()
-            .to_string()
+    fn commit_on(dir: &Path, reference: &str, message: &str, parents: &[&str]) -> String {
+        ts::commit_index(dir, reference, message, parents)
     }
 
     /// main: c1 subject-only, c2 with a two-line body. Returns (dir, c1, c2).
     fn tiny_repo() -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_and_stage(&repo, "a.py", "x = 1\n");
-        let c1 = commit_on(&repo, "refs/heads/main", "first subject", &[]);
-        let p1 = repo.find_commit(git2::Oid::from_str(&c1).unwrap()).unwrap();
-        write_and_stage(&repo, "a.py", "x = 2\n");
+        let workdir = dir.path();
+        ts::init(workdir);
+        write_and_stage(workdir, "a.py", "x = 1\n");
+        let c1 = commit_on(workdir, "refs/heads/main", "first subject", &[]);
+        write_and_stage(workdir, "a.py", "x = 2\n");
         let c2 = commit_on(
-            &repo,
+            workdir,
             "refs/heads/main",
             "second subject\n\nsecond body line one\nsecond body line two",
-            &[&p1],
+            &[&c1],
         );
         (dir, c1, c2)
     }
@@ -4833,65 +4834,32 @@ mod backfill_tests {
     /// tip still reaches, and a merge makes that the tip), so a
     /// post-merged branch ingest walks nothing, and the mint the heal
     /// adopts has to predate the merge's arrival in the ledger.
-    fn pre_merge_repo() -> (tempfile::TempDir, git2::Repository, String, String) {
+    fn pre_merge_repo() -> (tempfile::TempDir, PathBuf, String, String) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_and_stage(
-            &repo, "a.py", "x = 1
-",
-        );
-        let a = commit_on(&repo, "refs/heads/main", "one", &[]);
-        let b = {
-            let pa = repo.find_commit(git2::Oid::from_str(&a).unwrap()).unwrap();
-            write_and_stage(
-                &repo,
-                "lib_x.py",
-                "def x_fn():
-    return 1
-",
-            );
-            write_and_stage(
-                &repo,
-                "gone.py",
-                "def gone_fn():
-    return 2
-",
-            );
-            commit_on(&repo, "refs/heads/feat", "feature", &[&pa])
-        };
-        (dir, repo, a, b)
+        let workdir = dir.path().to_path_buf();
+        ts::init(&workdir);
+        write_and_stage(&workdir, "a.py", "x = 1\n");
+        let a = commit_on(&workdir, "refs/heads/main", "one", &[]);
+        write_and_stage(&workdir, "lib_x.py", "def x_fn():\n    return 1\n");
+        write_and_stage(&workdir, "gone.py", "def gone_fn():\n    return 2\n");
+        let b = commit_on(&workdir, "refs/heads/feat", "feature", &[&a]);
+        (dir, workdir, a, b)
     }
 
     /// The trunk's side of the story, built after the branch ingest: M
     /// merges feat onto main and adds a file of its own, C deletes
     /// gone.py. `a` and `b` name both merge parents.
-    fn apply_merge(repo: &git2::Repository, a: &str, b: &str) -> (String, String) {
-        let pa = repo.find_commit(git2::Oid::from_str(a).unwrap()).unwrap();
-        let pb = repo.find_commit(git2::Oid::from_str(b).unwrap()).unwrap();
-        repo.set_head("refs/heads/main").unwrap();
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
-            .unwrap();
-        let a_tree = pa.tree().unwrap();
-        let mut index = repo.index().unwrap();
-        index.read_tree(&a_tree).unwrap();
-        index.write().unwrap();
+    fn apply_merge(repo: &Path, a: &str, b: &str) -> (String, String) {
+        ts::checkout(repo, "main");
+        ts::read_tree(repo, &ts::tree_id(repo, a));
         write_and_stage(repo, "lib_x.py", "def x_fn():\n    return 1\n");
         write_and_stage(repo, "gone.py", "def gone_fn():\n    return 2\n");
         write_and_stage(repo, "fresh.py", "def fresh_fn():\n    return 3\n");
-        let m = commit_on(repo, "refs/heads/main", "merge", &[&pa, &pb]);
-        let pm = repo.find_commit(git2::Oid::from_str(&m).unwrap()).unwrap();
-        write_and_stage(
-            repo,
-            "lib_x.py",
-            "def x_fn():
-    return 5
-",
-        );
-        let mut index = repo.index().unwrap();
-        index.remove_path(std::path::Path::new("gone.py")).unwrap();
-        index.write().unwrap();
-        let _ = std::fs::remove_file(repo.workdir().unwrap().join("gone.py"));
-        let e = commit_on(repo, "refs/heads/main", "tail", &[&pm]);
+        let m = commit_on(repo, "refs/heads/main", "merge", &[a, b]);
+        write_and_stage(repo, "lib_x.py", "def x_fn():\n    return 5\n");
+        ts::remove_files(repo, &["gone.py"]);
+        ts::stage(repo, &["gone.py"]);
+        let e = commit_on(repo, "refs/heads/main", "tail", &[&m]);
         (m, e)
     }
 

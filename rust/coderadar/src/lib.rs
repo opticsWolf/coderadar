@@ -411,6 +411,17 @@ fn lookup_entities_at_inner(
     at: Option<String>,
     valid: bool,
 ) -> Result<serde_json::Value, String> {
+    if let Some(root) = crate::port::git_history_project() {
+        return core_indexer::api::lookup_at_git(
+            &root,
+            &entity_ids,
+            &timestamp,
+            &branch,
+            strict,
+            at.as_deref(),
+            valid,
+        );
+    }
     let store = crate::state::store()?;
     core_indexer::api::lookup_at(
         &store,
@@ -493,16 +504,28 @@ fn entity_source_ref_at_inner(
     at: Option<String>,
     valid: bool,
 ) -> Result<serde_json::Value, String> {
-    let store = crate::state::store()?;
-    let batch = core_indexer::api::source_refs_at(
-        &store,
-        std::slice::from_ref(&entity_id),
-        &timestamp,
-        &branch,
-        strict,
-        at.as_deref(),
-        valid,
-    )?;
+    let batch = if let Some(root) = crate::port::git_history_project() {
+        core_indexer::api::source_refs_at_git(
+            &root,
+            std::slice::from_ref(&entity_id),
+            &timestamp,
+            &branch,
+            strict,
+            at.as_deref(),
+            valid,
+        )?
+    } else {
+        let store = crate::state::store()?;
+        core_indexer::api::source_refs_at(
+            &store,
+            std::slice::from_ref(&entity_id),
+            &timestamp,
+            &branch,
+            strict,
+            at.as_deref(),
+            valid,
+        )?
+    };
     Ok(batch
         .get("refs")
         .and_then(|refs| refs.get(&entity_id))
@@ -529,7 +552,7 @@ fn entity_source_ref_at(
 
 /// Downstream walk as of T: the engine's one temporal traversal, not a copy.
 #[pyfunction]
-#[pyo3(name = "traverse_at", signature = (start_id, max_depth, edge_kinds, direction, timestamp, branch=String::from("main")))]
+#[pyo3(name = "traverse_at", signature = (start_id, max_depth, edge_kinds, direction, timestamp, branch=String::from("main"), strict=false, at=None, valid=false))]
 fn traverse_at(
     py: Python<'_>,
     start_id: String,
@@ -538,8 +561,11 @@ fn traverse_at(
     direction: String,
     timestamp: String,
     branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    core_indexer::traverse_at_nodes(
+    core_indexer::traverse_at_nodes_ctx(
         py,
         &start_id,
         max_depth.max(0) as usize,
@@ -547,6 +573,9 @@ fn traverse_at(
         &direction,
         &timestamp,
         &branch,
+        strict,
+        at.as_deref(),
+        valid,
     )
 }
 

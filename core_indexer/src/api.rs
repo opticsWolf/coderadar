@@ -1686,6 +1686,249 @@ pub fn source_refs_at(
     Ok(Value::Object(out))
 }
 
+/// Whether history reads for `root` should use the Git-backed full-graph
+/// path: a Git repository whose loaded store has no Macrame commit-history
+/// index (a plain `analyze`/storeless project).
+pub fn git_backed_project(root: &Path, store: Option<&CodeGraphStore>) -> bool {
+    crate::git_graph::is_git_root(root) && !crate::git_graph::store_has_commit_history(store)
+}
+
+fn git_read_err(message: String) -> String {
+    if message.starts_with("InvalidRequest:")
+        || message.starts_with("EngineError:")
+        || message.starts_with("RuntimeError:")
+    {
+        message
+    } else {
+        format!("InvalidRequest: {message}")
+    }
+}
+
+fn git_resolved_map(read: &crate::git_graph::GitRead) -> Map<String, Value> {
+    let mut out = Map::new();
+    insert(&mut out, "fold_ts", json!(read.fold_ts));
+    insert(&mut out, "basis", json!(read.basis));
+    insert(&mut out, "sha", json!(read.sha));
+    insert(&mut out, "horizon", Value::Null);
+    insert(&mut out, "dirty_at_commit", json!([]));
+    insert(&mut out, "address", json!(read.address));
+    insert(&mut out, "parent_drift", json!(0));
+    insert(&mut out, "lineage", json!(read.fold_branch));
+    out
+}
+
+fn lookup_entity_json(snap: &ProjectedGraph, id: &str) -> Value {
+    let canon = crate::canonical_lookup_id(id);
+    entity_json(snap, id)
+        .or_else(|| {
+            if canon != id {
+                entity_json(snap, &canon)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            crate::resolve_qualified_name(snap, &canon)
+                .and_then(|resolved_id| entity_json(snap, &resolved_id))
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn source_ref_value(r: &crate::storage::SourceRef) -> Value {
+    json!({
+        "id": r.id,
+        "file_path": r.file_path,
+        "digest": r.digest,
+        "span_start": r.span_start,
+        "span_end": r.span_end,
+        "has_span": r.has_span,
+        "full_file": r.full_file,
+        "start_line": r.start_line,
+        "end_line": r.end_line,
+        "handler_id": r.handler_id,
+    })
+}
+
+/// Batched entity fold at one instant directly over Git history (Phase 2).
+///
+/// # Errors
+/// Returns `InvalidRequest` for bad timestamps/unknown refs, or the failure
+/// to build the projection from the commit tree and cache.
+pub fn lookup_at_git(
+    root: &Path,
+    ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    strict: bool,
+    at: Option<&str>,
+    valid: bool,
+) -> Result<Value, String> {
+    let ts = if at.is_none() {
+        normalize_timestamp(timestamp)?
+    } else {
+        timestamp.to_string()
+    };
+    let read = crate::git_graph::resolve_git_read(root, branch, &ts, strict, at, valid)
+        .map_err(git_read_err)?;
+    let projection = crate::git_graph::projection_for_read(root, &read)
+        .map_err(|e| format!("EngineError: {e}"))?;
+    let mut entities = Map::new();
+    for id in ids {
+        entities.insert(id.clone(), lookup_entity_json(&projection.graph, id));
+    }
+    let mut out = Map::new();
+    insert(&mut out, "entities", entities);
+    insert(&mut out, "predates_recorded_history", false);
+    for (key, value) in git_resolved_map(&read) {
+        out.insert(key, value);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Per-entity content hashes at one instant directly over Git history.
+///
+/// # Errors
+/// Returns `InvalidRequest` for bad timestamps/unknown refs, or the failure
+/// to build the projection from the commit tree and cache.
+pub fn content_hashes_at_git(
+    root: &Path,
+    ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    valid: bool,
+) -> Result<Value, String> {
+    let ts = normalize_timestamp(timestamp)?;
+    if valid && branch != "main" {
+        return Err("InvalidRequest: valid-axis reads on a branch need U-2".to_string());
+    }
+    let read = crate::git_graph::resolve_git_read(root, branch, &ts, false, None, valid)
+        .map_err(git_read_err)?;
+    let projection = crate::git_graph::projection_for_read(root, &read)
+        .map_err(|e| format!("EngineError: {e}"))?;
+    let snap = &projection.graph;
+    let mut hashes = Map::new();
+    for id in ids {
+        let canon = crate::canonical_lookup_id(id);
+        let found = hash_span(snap, id)
+            .or_else(|| {
+                if canon != *id {
+                    hash_span(snap, &canon)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                crate::resolve_qualified_name(snap, &canon).and_then(|r| hash_span(snap, &r))
+            });
+        let value = match found {
+            Some((actual, hash, start, end)) => json!({
+                "id": actual,
+                "content_hash": hash,
+                "start_line": start,
+                "end_line": end,
+            }),
+            None => Value::Null,
+        };
+        hashes.insert(id.clone(), value);
+    }
+    Ok(json!({"hashes": hashes, "predates_recorded_history": false}))
+}
+
+/// Source refs for a set of entity ids at one instant directly over Git.
+///
+/// # Errors
+/// Returns `InvalidRequest` for bad timestamps/unknown refs, or the failure
+/// to build the projection from the commit tree and cache.
+pub fn source_refs_at_git(
+    root: &Path,
+    ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    strict: bool,
+    at: Option<&str>,
+    valid: bool,
+) -> Result<Value, String> {
+    let ts = if at.is_none() {
+        normalize_timestamp(timestamp)?
+    } else {
+        timestamp.to_string()
+    };
+    let read = crate::git_graph::resolve_git_read(root, branch, &ts, strict, at, valid)
+        .map_err(git_read_err)?;
+    let projection = crate::git_graph::projection_for_read(root, &read)
+        .map_err(|e| format!("EngineError: {e}"))?;
+    let refs = crate::git_graph::source_refs_for_projection(root, &projection, ids);
+    let mut by_id = Map::new();
+    for (id, r) in refs {
+        by_id.insert(id, source_ref_value(&r));
+    }
+    let mut out = Map::new();
+    insert(&mut out, "refs", by_id);
+    insert(&mut out, "predates_recorded_history", false);
+    for (key, value) in git_resolved_map(&read) {
+        out.insert(key, value);
+    }
+    Ok(Value::Object(out))
+}
+
+/// `history_of` directly over Git path history (Phase 2).
+///
+/// # Errors
+/// Returns `EngineError` when `.git` history cannot be read.
+pub fn history_of_git(root: &Path, file: &str) -> Result<Value, String> {
+    let module_id = crate::canonical_lookup_id(&format!("{file}::module"));
+    let path = module_id
+        .strip_suffix("::module")
+        .unwrap_or(file)
+        .to_string();
+    let chain = crate::git_graph::git_history_of(root, &path)
+        .map_err(|e| format!("EngineError: history_of({file:?}) failed: {e}"))?;
+    let mut versions = Vec::new();
+    for version in &chain {
+        let mut row = Map::new();
+        row.insert("digest".to_string(), json!(version.digest));
+        row.insert("valid_from".to_string(), json!(version.valid_from));
+        row.insert("valid_to".to_string(), json!(version.valid_to));
+        row.insert("open".to_string(), json!(version.open));
+        row.insert("parent_digest".to_string(), json!(version.parent_digest));
+        row.insert("size_bytes".to_string(), json!(version.size_bytes));
+        row.insert("line_count".to_string(), json!(version.line_count));
+        if let Some(hop) = &version.via_rename {
+            if let Some(file) = &version.file {
+                row.insert("file".to_string(), json!(file));
+            }
+            row.insert(
+                "via_rename".to_string(),
+                json!({
+                    "from": hop.from,
+                    "to": hop.to,
+                    "commit": hop.commit,
+                    "similarity": hop.similarity,
+                }),
+            );
+        }
+        versions.push(Value::Object(row));
+    }
+    let count = versions.len();
+    Ok(json!({"file": path, "versions": versions, "count": count}))
+}
+
+/// `changes_between` directly over Git trees (Phase 2), preserving the
+/// existing report shape.
+///
+/// # Errors
+/// Returns `InvalidRequest` for bad stamps or the Git read failure.
+pub fn changes_between_git(
+    root: &Path,
+    t1: &str,
+    t2: &str,
+    scope: Option<&str>,
+    branch: &str,
+    valid: bool,
+) -> Result<Value, String> {
+    crate::git_graph::changes_between_git(root, t1, t2, scope, branch, valid).map_err(git_read_err)
+}
+
 /// Every recorded generation in a window, oldest first.
 ///
 /// # Errors

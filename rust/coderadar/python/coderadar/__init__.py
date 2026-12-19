@@ -522,12 +522,29 @@ class Snapshot:
         )
 
     def callers(self, entity_id: str) -> list:
-        """Refuses: upstream walks have no temporal path (raises)."""
-        raise TemporalUnsupported(
-            "Snapshot.callers has no temporal path: Macrame's temporal leg follows "
-            "outgoing edges only. Use CodeGraph.callers for present-tense callers, "
-            "or Snapshot.callees / Snapshot.traverse(direction='out') for as-of-T reads."
-        )
+        """Direct callers as of T: full entity dicts.
+
+        A depth-1 upstream call walk at T. Git-backed full-graph snapshots
+        answer it; legacy Macrame reads still raise ``TemporalUnsupported``.
+        """
+        nodes = self.traverse(entity_id, direction="in",
+                              edge_kinds=["calls"], max_depth=1)
+        ids = [n["id"] for n in nodes
+               if isinstance(n, dict) and n.get("id") and n["id"] != entity_id
+               and n.get("depth", 1) == 1]
+        if not ids:
+            return []
+        try:
+            batch = _native.lookup_entities_at(
+                ids, self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except ValueError as e:
+            raise InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise EngineError(str(e)) from None
+        self._predates = bool(batch.get("predates_recorded_history", False))
+        found = batch.get("entities", {})
+        return [found[i] for i in ids if found.get(i)]
 
     def callees(self, entity_id: str) -> list:
         """Direct callees as of T: full entity dicts, never present-tense bodies."""
@@ -553,17 +570,19 @@ class Snapshot:
     def traverse(self, entity_id: str, direction: str = "both",
                  edge_kinds: list | None = None,
                  max_depth: int = 3) -> list:
-        """Downstream walk as of T (`direction='out'` only)."""
-        if direction.strip().lower() in ("in", "upstream", "both"):
-            raise TemporalUnsupported(
-                f"Snapshot.traverse(direction={direction!r}) has no temporal path: "
-                "Macrame's temporal leg follows outgoing edges only. Pass "
-                "direction='out', or use CodeGraph.traverse for present-tense walks."
-            )
+        """Breadth-first walk as of T.
+
+        Git-backed full-graph snapshots answer every direction; legacy
+        Macrame reads follow outgoing edges only and refuse upstream/both
+        with ``TemporalUnsupported``.
+        """
         try:
             return _native.traverse_at(
                 entity_id, max_depth, edge_kinds or [], direction,
-                self._timestamp, self._branch)
+                self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except NotImplementedError as e:
+            raise TemporalUnsupported(str(e)) from None
         except ValueError as e:
             raise InvalidRequest(str(e)) from None
         except RuntimeError as e:

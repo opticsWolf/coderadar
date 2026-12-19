@@ -1773,13 +1773,31 @@ class Snapshot:
         )
 
     def callers(self, entity_id: str) -> list[dict[str, Any]]:
-        """Refuses: upstream walks have no temporal path (raises)."""
+        """Direct callers as of T: full entity dicts (live-`lookup` shape).
+
+        A depth-1 upstream walk over calls at T. Git-backed full-graph reads
+        answer it; legacy Macrame reads still refuse via `TemporalUnsupported`.
+        """
+        nodes = self.traverse(entity_id, direction="in",
+                              edge_kinds=["calls"], max_depth=1)
+        ids = [n["id"] for n in nodes
+               if isinstance(n, dict) and n.get("id") and n["id"] != entity_id
+               and n.get("depth", 1) == 1]
+        if not ids:
+            return []
         from . import ops
-        raise ops.TemporalUnsupported(
-            "Snapshot.callers has no temporal path: Macrame's temporal leg follows "
-            "outgoing edges only. Use CodeGraph.callers for present-tense callers, "
-            "or Snapshot.callees / Snapshot.traverse(direction='out') for as-of-T reads."
-        )
+        try:
+            from coderadar._core import lookup_entities_at as _lookup_at
+            batch = _lookup_at(
+                ids, self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except ValueError as e:
+            raise ops.InvalidRequest(str(e)) from None
+        except RuntimeError as e:
+            raise ops.EngineError(str(e)) from None
+        self._predates = bool(batch.get("predates_recorded_history", False))
+        found = batch.get("entities", {})
+        return [found[i] for i in ids if found.get(i)]
 
     def callees(self, entity_id: str) -> list[dict[str, Any]]:
         """Direct callees as of T: full entity dicts (live-`lookup` shape).
@@ -1812,24 +1830,23 @@ class Snapshot:
     def traverse(self, entity_id: str, direction: str = "both",
                  edge_kinds: list[str] | None = None,
                  max_depth: int = 3) -> list[dict[str, Any]]:
-        """Downstream walk as of T (raw traversal node dicts: entity fields
+        """Breadth-first walk as of T (raw traversal node dicts: entity fields
         read from the at-T projection, plus `depth` + `edge_type`).
 
-        `direction='out'`/`'downstream'` only — anything upstream raises
-        `ops.TemporalUnsupported` (Macrame's temporal leg follows outgoing
-        edges). Garbage directions raise `ops.InvalidRequest` via the engine.
+        Git-backed full-graph snapshots answer every direction (`out`/`in`/
+        `both`); the legacy Macrame temporal leg follows outgoing edges only
+        and still refuses upstream/both with `ops.TemporalUnsupported`.
+        Garbage directions raise `ops.InvalidRequest` via the engine.
         """
         from . import ops
-        if direction.strip().lower() in ("in", "upstream", "both"):
-            raise ops.TemporalUnsupported(
-                f"Snapshot.traverse(direction={direction!r}) has no temporal path: "
-                "Macrame's temporal leg follows outgoing edges only. Pass "
-                "direction='out', or use CodeGraph.traverse for present-tense walks."
-            )
         try:
             from coderadar._core import traverse as _traverse
-            return _traverse(entity_id, max_depth, edge_kinds or [],
-                             direction, self._timestamp, self._branch)
+            return _traverse(
+                entity_id, max_depth, edge_kinds or [], direction,
+                self._timestamp, self._branch,
+                strict=self._strict, at=self._at, valid=self._valid)
+        except NotImplementedError as e:
+            raise ops.TemporalUnsupported(str(e)) from None
         except ValueError as e:
             raise ops.InvalidRequest(str(e)) from None
         except RuntimeError as e:

@@ -1,18 +1,17 @@
 // CodeRadar v3.6 — Git Integration (§12)
-// Branch-switch detection, .gitignore integration, and blame annotation.
+// Branch-switch detection, .gitignore integration, blame, history planning.
+//
+// Built on `gix` only (Phase 2, plan §6): no `git2` / libgit2 in the tree.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use git2::{
-    BlameOptions, Delta, DiffOptions, ObjectType, Repository, StatusOptions, TreeWalkMode,
-    TreeWalkResult,
-};
+use gix::bstr::BStr;
 
 use crate::graph::CodeGraph;
 use crate::types::Language;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {
     pub line_number: usize,
     pub line_count: usize,
@@ -20,13 +19,258 @@ pub struct BlameLine {
     pub commit: String,
 }
 
-// ── Feature-gated implementations ──────────────────────────────────────────
+// ── Repository / revision helpers ──────────────────────────────────────────
+
+fn open_repo(repo_path: &str) -> Result<gix::Repository, GitError> {
+    gix::open(repo_path).map_err(GitError::Open)
+}
+
+fn rev_bstr(rev: &str) -> &BStr {
+    BStr::new(rev)
+}
+
+fn resolve_commit_err<'repo>(
+    repo: &'repo gix::Repository,
+    rev: &str,
+    branch_error: bool,
+) -> Result<gix::Commit<'repo>, GitError> {
+    let Some(id) = repo.rev_parse_single(rev_bstr(rev)).ok() else {
+        return Err(if branch_error {
+            GitError::UnknownBranch(rev.to_string())
+        } else {
+            GitError::UnknownRevision(rev.to_string())
+        });
+    };
+    let commit = id
+        .object()
+        .ok()
+        .and_then(|obj| obj.peel_to_commit().ok())
+        .ok_or_else(|| {
+            if branch_error {
+                GitError::UnknownBranch(rev.to_string())
+            } else {
+                GitError::UnknownRevision(rev.to_string())
+            }
+        })?;
+    Ok(commit)
+}
+
+fn normalize_rel_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut out = PathBuf::new();
+    for part in text.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        out.push(part);
+    }
+    out
+}
+
+fn path_to_forward(path: &Path) -> String {
+    normalize_rel_path(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn commit_tree<'repo>(
+    _repo: &'repo gix::Repository,
+    commit: &gix::Commit<'repo>,
+) -> Result<gix::Tree<'repo>, GitError> {
+    commit.tree().map_err(GitError::Commit)
+}
+
+fn tree_entry_at<'repo>(
+    tree: &gix::Tree<'repo>,
+    path: &Path,
+) -> Result<Option<gix::object::tree::Entry<'repo>>, GitError> {
+    let rel = normalize_rel_path(path);
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    tree.lookup_entry_by_path(&rel).map_err(GitError::Diff)
+}
+
+fn blob_bytes_in_tree(
+    _repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, GitError> {
+    let Some(entry) = tree_entry_at(tree, path)? else {
+        return Ok(None);
+    };
+    let kind = entry.mode().kind();
+    if matches!(
+        kind,
+        gix::object::tree::EntryKind::Tree | gix::object::tree::EntryKind::Commit
+    ) {
+        return Ok(None);
+    }
+    let object = entry.object().map_err(GitError::Commit)?;
+    let blob = match object.try_into_blob() {
+        Ok(blob) => blob,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(blob.data.clone()))
+}
+
+fn first_parent_chain<'repo>(
+    repo: &'repo gix::Repository,
+    tip: gix::ObjectId,
+) -> Result<Vec<gix::Commit<'repo>>, GitError> {
+    let mut chain = Vec::new();
+    let mut current = Some(tip);
+    while let Some(oid) = current {
+        let commit = repo.find_commit(oid).map_err(GitError::Commit)?;
+        current = commit.parent_ids().next().map(|id| id.detach());
+        chain.push(commit);
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+fn collect_tree_paths(
+    tree: &gix::Tree<'_>,
+    prefix: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), GitError> {
+    for entry in tree.iter() {
+        let entry = entry.map_err(GitError::Diff)?;
+        let name = entry.filename().to_string();
+        let mut full = prefix.to_path_buf();
+        full.push(name);
+        match entry.mode().kind() {
+            gix::object::tree::EntryKind::Tree => {
+                let object = entry.id().object().map_err(GitError::Diff)?;
+                let subtree = object.try_into_tree().map_err(GitError::Diff)?;
+                collect_tree_paths(&subtree, &full, out)?;
+            }
+            gix::object::tree::EntryKind::Commit => {}
+            _ => {
+                if is_indexable_path(&full) {
+                    out.push(full);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn indexable_tree_paths(tree: &gix::Tree<'_>) -> Result<Vec<PathBuf>, GitError> {
+    let mut paths = Vec::new();
+    collect_tree_paths(tree, Path::new(""), &mut paths)?;
+    Ok(paths)
+}
+
+fn tree_diff(
+    repo: &gix::Repository,
+    old: &gix::Tree<'_>,
+    new: &gix::Tree<'_>,
+    renames: bool,
+) -> Result<Vec<gix::object::tree::diff::ChangeDetached>, GitError> {
+    let mut opts = gix::diff::Options::default();
+    opts.track_path();
+    if renames {
+        // Let gix surface rewrite candidates, then apply the line-similarity
+        // threshold the previous git2-backed path used (`find_similar` at
+        // 50%). gix's byte-span score is stricter on tiny files (e.g. one
+        // changed line of a two-line file scores 46%) where libgit2 scored
+        // 50%; filtering candidates below in `is_rename_pair` restores parity.
+        let rewrites = gix::diff::Rewrites {
+            percentage: Some(0.0),
+            ..Default::default()
+        };
+        opts.track_rewrites(Some(rewrites));
+    } else {
+        opts.track_rewrites(None);
+    }
+    repo.diff_tree_to_tree(Some(old), Some(new), Some(opts))
+        .map_err(GitError::Diff)
+}
+
+fn blob_bytes_by_id(repo: &gix::Repository, oid: gix::ObjectId) -> Option<Vec<u8>> {
+    let object = repo.find_object(oid).ok()?;
+    object.try_into_blob().ok().map(|blob| blob.data.clone())
+}
+
+/// Line-multiset similarity percentage, matching the threshold basis the
+/// git2 rename finder exposed (matching lines / larger line count).
+fn non_blank_lines(lines: Vec<&[u8]>) -> Vec<&[u8]> {
+    lines
+        .into_iter()
+        .filter(|line| line.iter().any(|byte| !byte.is_ascii_whitespace()))
+        .collect()
+}
+
+fn split_lines_inclusive(data: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&data[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < data.len() {
+        lines.push(&data[start..]);
+    }
+    lines
+}
+
+fn line_similarity_percent(old: &[u8], new: &[u8]) -> u8 {
+    if old == new {
+        return 100;
+    }
+    let old_lines = non_blank_lines(split_lines_inclusive(old));
+    let new_lines = non_blank_lines(split_lines_inclusive(new));
+    let max_lines = old_lines.len().max(new_lines.len());
+    if max_lines == 0 {
+        return 100;
+    }
+    let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+    for line in &old_lines {
+        *counts.entry(*line).or_default() += 1;
+    }
+    let mut common = 0usize;
+    for line in &new_lines {
+        if let Some(count) = counts.get_mut(*line) {
+            if *count > 0 {
+                *count -= 1;
+                common += 1;
+            }
+        }
+    }
+    ((common * 100) / max_lines) as u8
+}
+
+/// Whether a rewrite pair meets the rename similarity threshold (50%,
+/// matching the previous `find_similar` default). Exact blob identity is
+/// always a rename and is reported as score 100 elsewhere.
+fn is_rename_pair(repo: &gix::Repository, old_id: gix::ObjectId, new_id: gix::ObjectId) -> bool {
+    if old_id == new_id {
+        return true;
+    }
+    match (
+        blob_bytes_by_id(repo, old_id),
+        blob_bytes_by_id(repo, new_id),
+    ) {
+        (Some(old), Some(new)) => line_similarity_percent(&old, &new) >= 50,
+        _ => false,
+    }
+}
+
+fn bstr_location(location: impl AsRef<BStr>) -> PathBuf {
+    PathBuf::from(location.as_ref().to_string())
+}
+
+// ── Public surface ─────────────────────────────────────────────────────────
 
 pub fn detect_branch_switch(repo_path: &str) -> Result<Option<Vec<String>>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
+    let repo = open_repo(repo_path)?;
     let head = repo.head().map_err(GitError::Head)?;
-    let current_oid = head.target().ok_or(GitError::NoHead)?;
-    let _ = current_oid;
+    if head.is_unborn() || head.id().is_none() {
+        return Err(GitError::NoHead);
+    }
     Ok(None)
 }
 
@@ -35,87 +279,208 @@ pub fn changed_files_between(
     old_rev: Option<&str>,
     new_rev: Option<&str>,
 ) -> Result<Vec<String>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    // R2-6: unknown revisions used to degrade to None (two `.ok()`
-    // swallows) and report an empty diff -- indistinguishable from "no
-    // changes". Resolve strictly instead, accepting rev syntax (HEAD,
-    // HEAD~1, branches, tags) that Oid::from_str never could.
-    let resolve = |rev: &str| -> Result<git2::Tree, GitError> {
-        repo.revparse_single(rev)
-            .map_err(|_| GitError::UnknownRevision(rev.to_string()))?
-            .peel_to_tree()
-            .map_err(|_| GitError::UnknownRevision(rev.to_string()))
+    let repo = open_repo(repo_path)?;
+    // R2-6: resolve revisions strictly (HEAD~1, branches, tags, oids) so an
+    // unknown name refuses instead of reporting an empty diff.
+    let resolve_tree = |rev: &str| -> Result<gix::Tree<'_>, GitError> {
+        let commit = resolve_commit_err(&repo, rev, false)?;
+        commit_tree(&repo, &commit)
     };
-    let old_tree = old_rev.map(resolve).transpose()?;
+    let old_tree = old_rev.map(resolve_tree).transpose()?;
     // Documented CLI default: --new falls back to HEAD. A repo without HEAD
-    // (fresh, nothing committed) has nothing to diff against: None, which
-    // yields the same empty result as before.
+    // (fresh, nothing committed) has nothing to diff against: empty result.
     let new_tree = match new_rev {
-        Some(rev) => Some(resolve(rev)?),
-        None => repo.head().ok().and_then(|h| h.peel_to_tree().ok()),
+        Some(rev) => Some(resolve_tree(rev)?),
+        None => repo
+            .head()
+            .ok()
+            .and_then(|mut head| head.peel_to_commit().ok())
+            .and_then(|commit| commit.tree().ok()),
     };
     let mut files = Vec::new();
-    let mut diff_opts = DiffOptions::new();
     if let (Some(old), Some(new)) = (old_tree, new_tree) {
-        let diff = repo
-            .diff_tree_to_tree(Some(&old), Some(&new), Some(&mut diff_opts))
-            .map_err(GitError::Diff)?;
-        diff.foreach(
-            &mut |delta, _| {
-                if let Some(new_file) = delta.new_file().path() {
-                    files.push(new_file.to_string_lossy().to_string());
-                }
-                true
-            },
-            None,
-            None,
-            None,
-        )
-        .map_err(GitError::Diff)?;
+        for change in tree_diff(&repo, &old, &new, false)? {
+            if let Some(location) = change_location(&change) {
+                files.push(location.to_string_lossy().replace('\\', "/"));
+            }
+        }
     }
     Ok(files)
 }
 
+fn change_location(change: &gix::object::tree::diff::ChangeDetached) -> Option<PathBuf> {
+    use gix::object::tree::diff::ChangeDetached as Change;
+    match change {
+        Change::Addition { location, .. }
+        | Change::Deletion { location, .. }
+        | Change::Modification { location, .. }
+        | Change::Rewrite { location, .. } => {
+            if location.is_empty() {
+                None
+            } else {
+                Some(bstr_location(location))
+            }
+        }
+    }
+}
+
+/// Read the file's text at HEAD and attribute each line to the commit on the
+/// first-parent chain that last changed it. Run-length encoded into rows.
 pub fn blame_file(repo_path: &str, file_path: &str) -> Result<Vec<BlameLine>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let head = repo.head().map_err(GitError::Head)?;
-    let commit = head.peel_to_commit().map_err(GitError::Commit)?;
-    let mut blame_opts = BlameOptions::new();
-    blame_opts.newest_commit(commit.id());
-    let blame = repo
-        .blame_file(std::path::Path::new(file_path), Some(&mut blame_opts))
-        .map_err(|e| GitError::Blame(e.message().to_string()))?;
-    let mut lines = Vec::new();
-    for hunk in blame.iter() {
-        let sig = hunk.final_signature();
-        let commit_id = hunk.final_commit_id();
-        let author = match sig {
-            Some(s) => s.name().unwrap_or("unknown").to_string(),
-            None => "unknown".to_string(),
+    let repo = open_repo(repo_path)?;
+    let head = repo
+        .head()
+        .map_err(GitError::Head)?
+        .peel_to_commit()
+        .map_err(GitError::Head)?;
+    let rel = normalize_rel_path(Path::new(file_path));
+    let head_tree = commit_tree(&repo, &head)?;
+    let Some(head_bytes) = blob_bytes_in_tree(&repo, &head_tree, &rel)? else {
+        return Err(GitError::Blame(format!(
+            "path '{file_path}' does not exist in HEAD"
+        )));
+    };
+    // Fast path: no history beyond HEAD needed when there is only one commit.
+    let chain = first_parent_chain(&repo, head.id)?;
+    let mut bytes: Option<Vec<u8>> = None;
+    let mut attributions: Vec<Option<(gix::ObjectId, String)>> = Vec::new();
+    for commit in &chain {
+        let tree = commit_tree(&repo, commit)?;
+        let Some(commit_bytes) = blob_bytes_in_tree(&repo, &tree, &rel)? else {
+            bytes = None;
+            attributions.clear();
+            continue;
         };
-        lines.push(BlameLine {
-            line_number: hunk.final_start_line(),
-            line_count: hunk.lines_in_hunk(),
-            author,
+        let signature = commit.author().map_err(GitError::Commit)?;
+        let author = signature.name.to_string();
+        let commit_id = commit.id;
+        if bytes.is_none() {
+            let count = split_lines(&commit_bytes).len();
+            bytes = Some(commit_bytes);
+            attributions = (0..count)
+                .map(|_| Some((commit_id, author.clone())))
+                .collect();
+            continue;
+        }
+        let new_lines = split_lines(&commit_bytes);
+        if bytes.as_deref() == Some(commit_bytes.as_slice()) {
+            continue;
+        }
+        let old_attr = attributions.clone();
+        let next = {
+            let old_lines = split_lines(bytes.as_ref().expect("checked"));
+            let mapping = lcs_line_mapping(&old_lines, &new_lines);
+            mapping
+                .iter()
+                .map(|mapped| {
+                    let inherited =
+                        mapped.and_then(|old_index| old_attr.get(old_index).cloned().flatten());
+                    Some(inherited.unwrap_or_else(|| (commit_id, author.clone())))
+                })
+                .collect()
+        };
+        bytes = Some(commit_bytes);
+        attributions = next;
+    }
+    let final_bytes = bytes.unwrap_or(head_bytes);
+    let line_count = split_lines(&final_bytes).len();
+    if line_count == 0 {
+        return Ok(Vec::new());
+    }
+    if attributions.len() != line_count {
+        attributions = (0..line_count)
+            .map(|_| {
+                Some((
+                    head.id,
+                    head.author()
+                        .map(|s| s.name.to_string())
+                        .unwrap_or_default(),
+                ))
+            })
+            .collect();
+    }
+    let mut rows: Vec<BlameLine> = Vec::new();
+    let mut index = 0usize;
+    while index < line_count {
+        let (commit_id, author) = attributions[index]
+            .clone()
+            .unwrap_or_else(|| (head.id, "unknown".to_string()));
+        let mut end = index + 1;
+        while end < line_count {
+            let matches = attributions[end]
+                .as_ref()
+                .is_some_and(|(other, _)| *other == commit_id);
+            if !matches {
+                break;
+            }
+            end += 1;
+        }
+        rows.push(BlameLine {
+            line_number: index + 1,
+            line_count: end - index,
+            author: if author.is_empty() {
+                "unknown".to_string()
+            } else {
+                author
+            },
             commit: commit_id.to_string(),
         });
+        index = end;
     }
-    Ok(lines)
+    Ok(rows)
+}
+
+fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes.split_inclusive(|byte| *byte == b'\n').collect()
+}
+
+/// Map each line of `new` to the index of an equal line in `old` using an
+/// LCS table; lines without an equal ancestor map to `None`.
+fn lcs_line_mapping(old: &[&[u8]], new: &[&[u8]]) -> Vec<Option<usize>> {
+    let n = old.len();
+    let m = new.len();
+    let mut table = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut mapping = vec![None; m];
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            mapping[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    mapping
 }
 
 pub fn is_worktree_clean(repo_path: &str) -> Result<bool, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    // R2-8: `statuses(None)` (libgit2 defaults) reports IGNORED entries,
-    // so every initialized project -- ignored `.coderadar/` store present
-    // -- read as dirty while `git status` was clean. Spell out `git
-    // status` semantics explicitly: untracked counts, ignored never does.
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false)
-        .recurse_ignored_dirs(false);
-    let statuses = repo.statuses(Some(&mut opts)).map_err(GitError::Status)?;
-    Ok(statuses.is_empty())
+    let repo = open_repo(repo_path)?;
+    let platform = repo
+        .status(gix::progress::Discard)
+        .map_err(GitError::Status)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .dirwalk_options(|opts| opts.emit_ignored(None));
+    let mut iter = platform.into_iter(Vec::new()).map_err(GitError::Status)?;
+    match iter.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(GitError::Status(error)),
+    }
 }
 
 /// One commit's ingest input (P5a.1, DR-41): the walker output an ingest
@@ -144,12 +509,10 @@ pub struct CommitPlan {
 
 /// One rename as git reported it: the two paths and what can honestly be
 /// said about the similarity. Q-16 records a score on every link so a
-/// wrong pair is visible and a later row can correct it — and lot of the
-/// score git actually used is 100 only when the blobs are byte-identical,
-/// because git2 does not expose the computed score (its own
-/// `DiffDelta::similarity` is commented out upstream with "TODO: expose
-/// when diffs are more exposed"). A pair that needed content changes to
-/// match is reported as `None` rather than as a number nobody measured.
+/// wrong pair is visible and a later row can correct it — and the only
+/// score this side can honestly claim is 100 when the blobs are
+/// byte-identical; a pair that needed content changes to match is reported
+/// as `None` rather than as a number nobody measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameEntry {
     pub old: PathBuf,
@@ -167,30 +530,14 @@ pub fn plan_ingest(
     branch: &str,
     from: Option<&str>,
 ) -> Result<Vec<CommitPlan>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let tip = repo
-        .revparse_single(branch)
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?;
-    let mut chain = Vec::new();
-    let mut current = Some(tip);
-    while let Some(commit) = current {
-        let parent = commit.parent(0).ok();
-        chain.push(commit);
-        current = parent;
-    }
-    chain.reverse();
+    let repo = open_repo(repo_path)?;
+    let tip = resolve_commit_err(&repo, branch, true)?;
+    let chain = first_parent_chain(&repo, tip.id)?;
     let start = match from {
         None => 0,
         Some(rev) => {
-            let oid = repo
-                .revparse_single(rev)
-                .map_err(|_| GitError::UnknownRevision(rev.to_string()))?
-                .peel_to_commit()
-                .map_err(|_| GitError::UnknownRevision(rev.to_string()))?
-                .id();
-            match chain.iter().position(|commit| commit.id() == oid) {
+            let commit = resolve_commit_err(&repo, rev, false)?;
+            match chain.iter().position(|item| item.id == commit.id) {
                 Some(index) => index + 1,
                 None => return Err(GitError::NotAncestor(rev.to_string())),
             }
@@ -223,32 +570,29 @@ pub struct BranchPlanEntry {
 /// the rest are candidates for a lineage (the caller dedupes names that
 /// share a tip and applies the deny-list). Sorted by name.
 pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEntry>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let parent_tip = repo
-        .revparse_single(parent_ref)
-        .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-        .id();
-    // The trunk's first-parent chain, tip first: the addresses D-6 c names.
-    let mut trunk_chain: HashSet<git2::Oid> = HashSet::new();
-    let mut current = repo.find_commit(parent_tip).ok();
-    while let Some(commit) = current {
-        trunk_chain.insert(commit.id());
-        current = commit.parent(0).ok();
+    let repo = open_repo(repo_path)?;
+    let parent_commit = resolve_commit_err(&repo, parent_ref, false)?;
+    let mut trunk_chain: HashSet<gix::ObjectId> = HashSet::new();
+    let mut current = Some(parent_commit.id);
+    while let Some(oid) = current {
+        trunk_chain.insert(oid);
+        current = repo
+            .find_commit(oid)
+            .ok()
+            .and_then(|commit| commit.parent_ids().next().map(|id| id.detach()));
     }
     let mut out = Vec::new();
-    for kind in [git2::BranchType::Local, git2::BranchType::Remote] {
-        let branches = repo.branches(Some(kind)).map_err(GitError::Branches)?;
-        for branch in branches {
-            let (branch, _) = branch.map_err(GitError::Branches)?;
-            let name = match branch.name().map_err(GitError::Branches)? {
-                Some(name) => name.to_string(),
-                None => continue,
+    let collect = |iter: Result<gix::reference::iter::Iter<'_, '_>, gix::Error>,
+                   out: &mut Vec<BranchPlanEntry>|
+     -> Result<(), GitError> {
+        for reference in iter.map_err(GitError::Branches)? {
+            let mut reference = reference.map_err(GitError::Branches)?;
+            let name = reference.name().shorten().to_string();
+            let Ok(peeled) = reference.peel_to_id() else {
+                continue;
             };
-            let tip = match branch.get().peel_to_commit() {
-                Ok(commit) => commit.id(),
-                // An unborn or broken ref is not a name we can resolve.
+            let tip = match repo.find_commit(peeled.detach()) {
+                Ok(commit) => commit.id,
                 Err(_) => continue,
             };
             out.push(BranchPlanEntry {
@@ -257,6 +601,17 @@ pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEn
                 merged: trunk_chain.contains(&tip),
             });
         }
+        Ok(())
+    };
+    {
+        let platform = repo.references().map_err(GitError::Branches)?;
+        let iter = platform.local_branches().map_err(GitError::Branches)?;
+        collect(Ok(iter), &mut out)?;
+    }
+    {
+        let platform = repo.references().map_err(GitError::Branches)?;
+        let iter = platform.remote_branches().map_err(GitError::Branches)?;
+        collect(Ok(iter), &mut out)?;
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -264,111 +619,58 @@ pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEn
 
 /// How many commits on `parent_ref`'s first-parent chain sit after this
 /// branch's fork point (P5b.6): the parent history the branch cannot see
-/// through its own rows, and — until U-3 — *can* see through the leak
-/// D-6's `parent_drift` warns about. Zero for the trunk itself, and zero
-/// for a branch sitting on the trunk's chain.
+/// through its own rows.
 pub fn parent_drift_count(
     repo_path: &str,
     branch: &str,
     parent_ref: &str,
 ) -> Result<usize, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let tip = repo
-        .revparse_single(branch)
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?;
-    let mut current = Some(
-        repo.revparse_single(parent_ref)
-            .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-            .peel_to_commit()
-            .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?,
-    );
+    let repo = open_repo(repo_path)?;
+    let tip = resolve_commit_err(&repo, branch, true)?;
+    let parent_tip = resolve_commit_err(&repo, parent_ref, false)?;
+    let mut current = Some(parent_tip.id);
     let mut drift = 0usize;
-    while let Some(commit) = current {
-        // Shared point: this commit and everything older is on the
-        // branch's side of the fork (it is an ancestor of the tip).
-        if commit.id() == tip.id()
-            || repo
-                .graph_descendant_of(tip.id(), commit.id())
-                .unwrap_or(false)
-        {
+    while let Some(oid) = current {
+        if oid == tip.id || repo.is_ancestor(oid, tip.id).unwrap_or(false) {
             return Ok(drift);
         }
-        // The trunk's tip is the branch's own tip case is handled above;
-        // anything else on the chain is a post-fork parent commit.
         drift += 1;
-        current = commit.parent(0).ok();
+        current = repo
+            .find_commit(oid)
+            .ok()
+            .and_then(|commit| commit.parent_ids().next().map(|id| id.detach()));
     }
-    // No shared point: an unrelated history (`fork_point`'s
-    // NoCommonHistory covers the ingest path; a read just reports it all).
     Ok(drift)
 }
 
-/// Short names of every local branch, sorted (P5a.5, DR-41): the
-/// migration's default branch set — the caller puts the trunk first.
-/// A detached HEAD contributes nothing (it is not a branch entry); a
-/// repository with no branches reads as empty rather than refusing (the
-/// caller decides what that means). Iteration failures surface as
-/// `Branches`; only names that are not valid UTF-8 are skipped (git
-/// allows arbitrary bytes, the lineage cannot).
+/// Short names of every local branch, sorted (P5a.5, DR-41).
 pub fn list_branches(repo_path: &str) -> Result<Vec<String>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
+    let repo = open_repo(repo_path)?;
     let mut out = Vec::new();
-    let branches = repo
-        .branches(Some(git2::BranchType::Local))
-        .map_err(GitError::Branches)?;
-    for branch in branches {
-        let (branch, _) = branch.map_err(GitError::Branches)?;
-        match branch.name().map_err(GitError::Branches)? {
-            Some(name) => out.push(name.to_string()),
-            None => continue,
-        }
+    let platform = repo.references().map_err(GitError::Branches)?;
+    for reference in platform.local_branches().map_err(GitError::Branches)? {
+        let reference = reference.map_err(GitError::Branches)?;
+        out.push(reference.name().shorten().to_string());
     }
     out.sort();
     Ok(out)
 }
 
 /// Newest commit on `branch`'s first-parent chain that the parent ref's tip
-/// still reaches (P5a.4): the ingest's first-run window start, and the fork
-/// commit recorded in `kv`.
-///
-/// The scan walks newest-first and takes the first hit, so it is robust to
-/// the two shapes where a merge-base is not the answer: a branch that merged
-/// the trunk into itself (the merge commit is not parent-reachable, the fork
-/// stays where the branch left the trunk) and criss-cross merges (newest
-/// shared point wins — it is the INV-10 boundary, not a semantic merge-base).
-/// An orphan branch with nothing in common refuses (`NoCommonHistory`);
-/// unknown names surface as the walker's existing typed errors.
+/// still reaches (P5a.4).
 pub fn fork_point(repo_path: &str, branch: &str, parent_ref: &str) -> Result<String, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let tip = repo
-        .revparse_single(branch)
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownBranch(branch.to_string()))?;
-    let parent_tip = repo
-        .revparse_single(parent_ref)
-        .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownRevision(parent_ref.to_string()))?
-        .id();
-    let mut current = Some(tip);
-    while let Some(commit) = current {
-        // `graph_descendant_of` is strict: a commit is not its own
-        // descendant, so the parent tip itself (the common case — the
-        // branch forked straight off the trunk) needs the equality arm.
-        // Without it the scan slides past the true fork to an older
-        // commit, and the ingest re-writes the fork commit onto the
-        // branch until D-225 refuses it mid-bulk.
-        if commit.id() == parent_tip
-            || repo
-                .graph_descendant_of(parent_tip, commit.id())
-                .unwrap_or(false)
-        {
-            return Ok(commit.id().to_string());
+    let repo = open_repo(repo_path)?;
+    let tip = resolve_commit_err(&repo, branch, true)?;
+    let parent_tip = resolve_commit_err(&repo, parent_ref, false)?;
+    let mut current = Some(tip.id);
+    while let Some(oid) = current {
+        if oid == parent_tip.id || repo.is_ancestor(oid, parent_tip.id).unwrap_or(false) {
+            return Ok(oid.to_string());
         }
-        current = commit.parent(0).ok();
+        current = repo
+            .find_commit(oid)
+            .ok()
+            .and_then(|commit| commit.parent_ids().next().map(|id| id.detach()));
     }
     Err(GitError::NoCommonHistory {
         branch: branch.to_string(),
@@ -378,9 +680,7 @@ pub fn fork_point(repo_path: &str, branch: &str, parent_ref: &str) -> Result<Str
 
 /// Where HEAD points (P5d slice B). `branch` is `None` on a detached HEAD
 /// (and on an unborn repository), `sha` is `None` only when nothing is
-/// committed yet — the two are answered independently because a caller
-/// needs both facts: a detached HEAD has a tree but no lineage to write
-/// observations to.
+/// committed yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadInfo {
     pub branch: Option<String>,
@@ -389,11 +689,9 @@ pub struct HeadInfo {
 
 /// Read HEAD's branch and commit without checking anything out.
 pub fn head_info(repo_path: &str) -> Result<HeadInfo, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
+    let repo = open_repo(repo_path)?;
     let head = match repo.head() {
         Ok(head) => head,
-        // Unborn HEAD (no commit yet) and a corrupt HEAD are both "no
-        // tree to sync": the sync reports them, it does not invent one.
         Err(_) => {
             return Ok(HeadInfo {
                 branch: None,
@@ -401,22 +699,25 @@ pub fn head_info(repo_path: &str) -> Result<HeadInfo, GitError> {
             })
         }
     };
-    let detached = repo.head_detached().unwrap_or(false);
-    let branch: Option<String> = if detached {
+    if head.is_unborn() {
+        return Ok(HeadInfo {
+            branch: None,
+            sha: None,
+        });
+    }
+    let branch = if head.is_detached() {
         None
     } else {
-        head.shorthand().ok().map(str::to_string)
+        repo.head_name()
+            .ok()
+            .flatten()
+            .map(|name| name.shorten().to_string())
     };
-    let sha = head.target().map(|oid| oid.to_string());
+    let sha = head.id().map(|id| id.detach().to_string());
     Ok(HeadInfo { branch, sha })
 }
 
-/// One path the working tree differs on, against a commit (P5d slice B):
-/// `in_tree` / `in_workdir` say which sides hold the path, so the caller
-/// knows whether to read committed content, working content, or write a
-/// retirement. Renames arrive as a deletion plus an addition — the sweep
-/// has no re-keying to do, and the rename link is the ingest's business
-/// (P5b.7).
+/// One path the working tree differs on, against a commit (P5d slice B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkdirChange {
     pub path: String,
@@ -425,188 +726,196 @@ pub struct WorkdirChange {
 }
 
 /// The indexable paths where the working tree (index included) differs
-/// from `sha`'s tree. `sha` is a commit, so the same function answers both
-/// questions the checkout sweep asks: against the new head (what the tree
-/// carries now) and against the old one (what was dirty when the old
-/// lineage was left).
+/// from `sha`'s tree.
 pub fn workdir_changes(repo_path: &str, sha: &str) -> Result<Vec<WorkdirChange>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let tree = repo
-        .revparse_single(sha)
-        .map_err(|_| GitError::UnknownRevision(sha.to_string()))?
-        .peel_to_tree()
-        .map_err(|_| GitError::UnknownRevision(sha.to_string()))?;
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(false)
-        .recurse_ignored_dirs(false);
-    let diff = repo
-        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut opts))
-        .map_err(GitError::Diff)?;
-    let mut changes: Vec<WorkdirChange> = Vec::new();
-    let mut push = |path: Option<&Path>, in_tree: bool, in_workdir: bool| {
-        let Some(path) = path else { return };
-        if !is_indexable_path(path) {
-            return;
+    let repo = open_repo(repo_path)?;
+    let commit = resolve_commit_err(&repo, sha, false)?;
+    let tree = commit_tree(&repo, &commit)?;
+    let mut tree_paths: HashSet<String> = HashSet::new();
+    for path in indexable_tree_paths(&tree)? {
+        tree_paths.insert(path_to_forward(&path));
+    }
+    let platform = repo
+        .status(gix::progress::Discard)
+        .map_err(GitError::Status)?
+        .head_tree(tree.id)
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .dirwalk_options(|opts| opts.emit_ignored(None));
+    let mut candidates: Vec<String> = Vec::new();
+    for item in platform.into_iter(Vec::new()).map_err(GitError::Status)? {
+        let item = item.map_err(GitError::Status)?;
+        collect_status_paths(&item, &mut candidates);
+    }
+    candidates.sort();
+    candidates.dedup();
+    let workdir = repo.workdir().map(Path::to_path_buf);
+    let mut changes = Vec::new();
+    for path in candidates {
+        let rel = PathBuf::from(&path);
+        if !is_indexable_path(&rel) {
+            continue;
         }
-        let path = path.to_string_lossy().to_string();
-        match changes.iter_mut().find(|c| c.path == path) {
-            Some(existing) => {
-                existing.in_tree |= in_tree;
-                existing.in_workdir |= in_workdir;
-            }
-            None => changes.push(WorkdirChange {
+        let in_tree = tree_paths.contains(&path);
+        let in_workdir = workdir
+            .as_ref()
+            .map(|root| {
+                std::fs::symlink_metadata(root.join(&rel))
+                    .map(|meta| !meta.is_dir())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if in_tree || in_workdir {
+            changes.push(WorkdirChange {
                 path,
                 in_tree,
                 in_workdir,
-            }),
+            });
         }
-    };
-    diff.foreach(
-        &mut |delta, _| {
-            let new_path = delta.new_file().path();
-            let old_path = delta.old_file().path();
-            match delta.status() {
-                git2::Delta::Added | git2::Delta::Untracked => push(new_path, false, true),
-                git2::Delta::Deleted => push(old_path, true, false),
-                git2::Delta::Renamed | git2::Delta::Copied => {
-                    push(old_path, true, false);
-                    push(new_path, false, true);
-                }
-                _ => push(new_path, true, true),
-            }
-            true
-        },
-        None,
-        None,
-        None,
-    )
-    .map_err(GitError::Diff)?;
+    }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(changes)
+}
+
+fn collect_status_paths(item: &gix::status::Item, out: &mut Vec<String>) {
+    match item {
+        gix::status::Item::TreeIndex(change) => {
+            use gix::diff::index::ChangeRef;
+            match change {
+                ChangeRef::Addition { location, .. }
+                | ChangeRef::Deletion { location, .. }
+                | ChangeRef::Modification { location, .. } => {
+                    out.push(location.as_ref().to_string());
+                }
+                ChangeRef::Rewrite {
+                    source_location,
+                    location,
+                    ..
+                } => {
+                    out.push(source_location.as_ref().to_string());
+                    out.push(location.as_ref().to_string());
+                }
+            }
+        }
+        gix::status::Item::IndexWorktree(item) => {
+            out.push(item.rela_path().to_string());
+            if let gix::status::index_worktree::Item::Rewrite { source, .. } = item {
+                out.push(source.rela_path().to_string());
+            }
+        }
+    }
 }
 
 /// Raw bytes of `path` as committed in `sha` (P5a.1): the walker feeds git
 /// blob bytes, so no commit is ever checked out. `sha` must resolve to a
 /// commit and `path` must name a blob in that commit's tree.
 pub fn blob_bytes(repo_path: &str, sha: &str, path: &Path) -> Result<Vec<u8>, GitError> {
-    let repo = Repository::open(repo_path).map_err(GitError::Open)?;
-    let commit = repo
-        .revparse_single(sha)
-        .map_err(|_| GitError::UnknownRevision(sha.to_string()))?
-        .peel_to_commit()
-        .map_err(|_| GitError::UnknownRevision(sha.to_string()))?;
-    let tree = commit.tree().map_err(GitError::Commit)?;
-    let entry = tree.get_path(path).map_err(|_| GitError::PathNotFound {
-        sha: sha.to_string(),
-        path: path.to_string_lossy().to_string(),
-    })?;
-    let blob = entry
-        .to_object(&repo)
-        .map_err(GitError::Commit)?
-        .peel_to_blob()
-        .map_err(|_| GitError::PathNotFound {
+    let repo = open_repo(repo_path)?;
+    let commit = resolve_commit_err(&repo, sha, false)?;
+    let tree = commit_tree(&repo, &commit)?;
+    match blob_bytes_in_tree(&repo, &tree, path)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(GitError::PathNotFound {
             sha: sha.to_string(),
             path: path.to_string_lossy().to_string(),
-        })?;
-    Ok(blob.content().to_vec())
+        }),
+    }
 }
 
 fn commit_plan_for_commit(
-    repo: &Repository,
-    commit: &git2::Commit,
+    repo: &gix::Repository,
+    commit: &gix::Commit<'_>,
     excludes: &Option<ignore::gitignore::Gitignore>,
 ) -> Result<CommitPlan, GitError> {
-    let tree = commit.tree().map_err(GitError::Commit)?;
+    let tree = commit_tree(repo, commit)?;
     let mut changed = Vec::new();
     let mut deleted = Vec::new();
     let mut renamed = Vec::new();
-    if commit.parent_count() == 0 {
+    let parent_id = commit.parent_ids().next().map(|id| id.detach());
+    if let Some(parent_id) = parent_id {
+        let parent = repo.find_commit(parent_id).map_err(GitError::Commit)?;
+        let parent_tree = commit_tree(repo, &parent)?;
+        let changes = tree_diff(repo, &parent_tree, &tree, true)?;
+        for change in changes {
+            use gix::object::tree::diff::ChangeDetached as Change;
+            match change {
+                Change::Addition {
+                    location,
+                    entry_mode,
+                    ..
+                } => {
+                    if entry_mode.is_tree() || entry_mode.is_commit() {
+                        continue;
+                    }
+                    let path = bstr_location(location);
+                    if is_blob_eligible(&path, excludes) {
+                        changed.push(path);
+                    }
+                }
+                Change::Modification {
+                    location,
+                    entry_mode,
+                    ..
+                } => {
+                    if entry_mode.is_tree() || entry_mode.is_commit() {
+                        continue;
+                    }
+                    let path = bstr_location(location);
+                    if is_blob_eligible(&path, excludes) {
+                        changed.push(path);
+                    }
+                }
+                Change::Deletion {
+                    location,
+                    entry_mode,
+                    ..
+                } => {
+                    if entry_mode.is_tree() || entry_mode.is_commit() {
+                        continue;
+                    }
+                    let path = bstr_location(location);
+                    if is_indexable_path(&path) {
+                        deleted.push(path);
+                    }
+                }
+                Change::Rewrite {
+                    source_location,
+                    location,
+                    source_id,
+                    id,
+                    entry_mode,
+                    copy,
+                    ..
+                } => {
+                    if copy || entry_mode.is_tree() || entry_mode.is_commit() {
+                        continue;
+                    }
+                    let old_path = bstr_location(source_location);
+                    let new_path = bstr_location(location);
+                    if is_blob_eligible(&new_path, excludes) {
+                        changed.push(new_path.clone());
+                    }
+                    if is_indexable_path(&old_path) {
+                        deleted.push(old_path.clone());
+                    }
+                    if is_indexable_path(&old_path) && is_blob_eligible(&new_path, excludes) {
+                        let same_blob = source_id == id;
+                        if is_rename_pair(repo, source_id, id) {
+                            renamed.push(RenameEntry {
+                                old: old_path,
+                                new: new_path,
+                                similarity: same_blob.then_some(100),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    } else {
         for path in indexable_tree_paths(&tree)? {
             if is_blob_eligible(&path, excludes) {
                 changed.push(path);
             }
         }
-    } else {
-        let parent = commit.parent(0).map_err(GitError::Commit)?;
-        let parent_tree = parent.tree().map_err(GitError::Commit)?;
-        let mut diff_opts = DiffOptions::new();
-        let mut diff = repo
-            .diff_tree_to_tree(Some(&parent_tree), Some(&tree), Some(&mut diff_opts))
-            .map_err(GitError::Diff)?;
-        // git's default similarity (Q-16): 50 %. Lower finds more pairs and
-        // links more wrong ones; the score rides every row, so a wrong one
-        // is visible and correctable.
-        let mut find_opts = git2::DiffFindOptions::new();
-        find_opts.rename_threshold(50);
-        diff.find_similar(Some(&mut find_opts))
-            .map_err(GitError::Diff)?;
-        diff.foreach(
-            &mut |delta, _| {
-                match delta.status() {
-                    Delta::Added | Delta::Modified | Delta::Copied => {
-                        if let Some(path) = delta.new_file().path() {
-                            let path = PathBuf::from(path);
-                            if is_blob_eligible(&path, excludes) {
-                                changed.push(path);
-                            }
-                        }
-                    }
-                    Delta::Deleted => {
-                        if let Some(path) = delta.old_file().path() {
-                            let path = PathBuf::from(path);
-                            if is_indexable_path(&path) {
-                                deleted.push(path);
-                            }
-                        }
-                    }
-                    Delta::Renamed => {
-                        let old_path = delta.old_file().path().map(PathBuf::from);
-                        let new_path = delta.new_file().path().map(PathBuf::from);
-                        if let Some(path) = new_path.as_ref() {
-                            if is_blob_eligible(path, excludes) {
-                                changed.push(path.clone());
-                            }
-                        }
-                        if let Some(path) = old_path.as_ref() {
-                            if is_indexable_path(path) {
-                                deleted.push(path.clone());
-                            }
-                        }
-                        if let (Some(old), Some(new)) = (old_path, new_path) {
-                            if is_indexable_path(&old) && is_blob_eligible(&new, excludes) {
-                                let same_blob = delta.old_file().id() == delta.new_file().id();
-                                renamed.push(RenameEntry {
-                                    old,
-                                    new,
-                                    similarity: same_blob.then_some(100),
-                                });
-                            }
-                        }
-                    }
-                    Delta::Typechange => {
-                        if let Some(path) = delta.new_file().path() {
-                            let path = PathBuf::from(path);
-                            if is_blob_eligible(&path, excludes) {
-                                changed.push(path);
-                            } else if let Some(old) = delta.old_file().path() {
-                                let old = PathBuf::from(old);
-                                if is_indexable_path(&old) {
-                                    deleted.push(old);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                true
-            },
-            None,
-            None,
-            None,
-        )
-        .map_err(GitError::Diff)?;
     }
     let mut tree_paths = indexable_tree_paths(&tree)?;
     changed.sort();
@@ -615,34 +924,23 @@ fn commit_plan_for_commit(
     deleted.dedup();
     tree_paths.sort();
     tree_paths.dedup();
+    let committer = commit.committer().map_err(GitError::Commit)?;
+    let author = commit.author().map_err(GitError::Commit)?;
+    let committer_time = committer.time().map_err(GitError::Commit)?;
+    let author_time = author.time().map_err(GitError::Commit)?;
     Ok(CommitPlan {
-        sha: commit.id().to_string(),
-        committer_ts: rfc3339_from_git_time(&commit.committer().when()),
-        author_ts: rfc3339_from_git_time(&commit.author().when()),
-        parents: commit.parent_ids().map(|oid| oid.to_string()).collect(),
+        sha: commit.id.to_string(),
+        committer_ts: rfc3339_from_time(committer_time.seconds, committer_time.offset),
+        author_ts: rfc3339_from_time(author_time.seconds, author_time.offset),
+        parents: commit
+            .parent_ids()
+            .map(|id| id.detach().to_string())
+            .collect(),
         changed,
         deleted,
         tree: tree_paths,
         renamed,
     })
-}
-
-fn indexable_tree_paths(tree: &git2::Tree) -> Result<Vec<PathBuf>, GitError> {
-    let mut paths = Vec::new();
-    tree.walk(TreeWalkMode::PreOrder, |root, entry| {
-        if entry.kind() == Some(ObjectType::Blob) {
-            if let Ok(name) = entry.name() {
-                let mut full = PathBuf::from(root);
-                full.push(name);
-                if is_indexable_path(&full) {
-                    paths.push(full);
-                }
-            }
-        }
-        TreeWalkResult::Ok
-    })
-    .map_err(GitError::Diff)?;
-    Ok(paths)
 }
 
 fn is_indexable_path(path: &Path) -> bool {
@@ -680,9 +978,9 @@ fn blob_exclusion_matcher() -> Option<ignore::gitignore::Gitignore> {
     builder.build().ok()
 }
 
-fn rfc3339_from_git_time(when: &git2::Time) -> String {
-    let offset = when.offset_minutes();
-    let local = when.seconds() + i64::from(offset) * 60;
+fn rfc3339_from_time(seconds: i64, offset_seconds: i32) -> String {
+    let offset = offset_seconds / 60;
+    let local = seconds + i64::from(offset) * 60;
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -719,13 +1017,13 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 
 #[derive(Debug)]
 pub enum GitError {
-    Open(git2::Error),
-    Head(git2::Error),
+    Open(gix::Error),
+    Head(gix::Error),
     NoHead,
-    Diff(git2::Error),
-    Commit(git2::Error),
+    Diff(gix::Error),
+    Commit(gix::Error),
     Blame(String),
-    Status(git2::Error),
+    Status(gix::Error),
     /// R2-6: a revision string that resolves to nothing (bad hex, unknown
     /// object, unpeelable type). Surfaced instead of diffing empty.
     UnknownRevision(String),
@@ -740,12 +1038,9 @@ pub enum GitError {
         path: String,
     },
     /// P5a.5: branch enumeration failed mid-iteration (a corrupt ref).
-    /// Opening the repository is still `Open`; this is the walk itself.
-    Branches(git2::Error),
+    Branches(gix::Error),
     /// P5a.4: `branch` shares no commit with `parent_ref` — an orphan or
-    /// unrelated history. A lineage forked from the trunk with nothing in
-    /// common is almost certainly a wrong ref, so refusing beats
-    /// ingesting an unrelated tree as branch history.
+    /// unrelated history.
     NoCommonHistory {
         branch: String,
         parent: String,
@@ -755,27 +1050,20 @@ pub enum GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::git_test_support as ts;
 
-    // Shared by the R2-8 (clean) and R2-6 (revision) regression tests.
-    pub(super) fn init_commit_repo(dir: &std::path::Path) {
-        std::fs::write(dir.join("a.txt"), "hi\n").unwrap();
-        std::fs::write(dir.join(".gitignore"), ".coderadar/\n*.log\n").unwrap();
-        let repo = git2::Repository::init(dir).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new("a.txt")).unwrap();
-        index.add_path(std::path::Path::new(".gitignore")).unwrap();
-        index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("t", "t@t.t").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "t1", &tree, &[])
-            .unwrap();
+    pub(super) fn init_commit_repo(dir: &Path) {
+        ts::init(dir);
+        ts::write_files(
+            dir,
+            &[("a.txt", "hi\n"), (".gitignore", ".coderadar/\n*.log\n")],
+        );
+        ts::stage(dir, &["a.txt", ".gitignore"]);
+        ts::commit_index(dir, "HEAD", "t1", &[]);
     }
 
     #[test]
     fn worktree_clean_ignores_ignored_artifacts() {
-        // R2-8: `git status` is clean with only ignored artifacts present;
-        // is_worktree_clean must agree (it reported dirty instead).
         let dir = tempfile::tempdir().unwrap();
         init_commit_repo(dir.path());
         let root = dir.path().to_str().unwrap();
@@ -787,10 +1075,6 @@ mod tests {
         std::fs::write(dir.path().join("top.log"), "x\n").unwrap();
         std::fs::create_dir_all(dir.path().join(".coderadar/store")).unwrap();
         std::fs::write(dir.path().join(".coderadar/store/x.db"), "junk\n").unwrap();
-        let repo = Repository::open(root).unwrap();
-        for e in repo.statuses(None).unwrap().iter() {
-            eprintln!("STATUS ENTRY: {:?} {:?}", e.path(), e.status());
-        }
         assert!(
             is_worktree_clean(root).unwrap(),
             "ignored artifacts must not dirty the tree"
@@ -805,22 +1089,14 @@ mod tests {
 
     #[test]
     fn head_info_and_workdir_changes_are_the_sweeps_inputs() {
-        // P5d slice B: the sync needs HEAD's branch and the indexable
-        // working-tree diff, and neither may see ignored artifacts.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.py"), "x = 1\n").unwrap();
-        std::fs::write(dir.path().join(".gitignore"), ".coderadar/\n").unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new("a.py")).unwrap();
-        index.add_path(std::path::Path::new(".gitignore")).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("t", "t@t.t").unwrap();
-        let sha = repo
-            .commit(Some("HEAD"), &sig, &sig, "c1", &tree, &[])
-            .unwrap()
-            .to_string();
+        ts::init(dir.path());
+        ts::write_files(
+            dir.path(),
+            &[("a.py", "x = 1\n"), (".gitignore", ".coderadar/\n")],
+        );
+        ts::stage(dir.path(), &["a.py", ".gitignore"]);
+        let sha = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
         let root = dir.path().to_str().unwrap();
 
         let head = head_info(root).unwrap();
@@ -839,12 +1115,12 @@ mod tests {
                 WorkdirChange {
                     path: "a.py".into(),
                     in_tree: true,
-                    in_workdir: true,
+                    in_workdir: true
                 },
                 WorkdirChange {
                     path: "b.py".into(),
                     in_tree: false,
-                    in_workdir: true,
+                    in_workdir: true
                 },
             ],
             "ignored artifacts stay out of the sweep"
@@ -852,12 +1128,59 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("a.py")).unwrap();
         let changes = workdir_changes(root, &sha).unwrap();
-        assert!(
-            changes
-                .iter()
-                .any(|c| c.path == "a.py" && c.in_tree && !c.in_workdir),
-            "a deletion is in the tree and not in the workdir: {changes:?}"
+        assert!(changes
+            .iter()
+            .any(|c| c.path == "a.py" && c.in_tree && !c.in_workdir));
+    }
+
+    #[test]
+    fn blame_attributes_each_line_to_its_last_change() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("f.py", "a = 1\nb = 2\nc = 3\n")]);
+        ts::stage(dir.path(), &["f.py"]);
+        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
+        ts::write_files(dir.path(), &[("f.py", "a = 1\nb = 20\nc = 3\n")]);
+        ts::stage(dir.path(), &["f.py"]);
+        let c2 = ts::commit_index(dir.path(), "HEAD", "c2", &[&c1]);
+        let root = dir.path().to_str().unwrap();
+        let rows = blame_file(root, "f.py").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                BlameLine {
+                    line_number: 1,
+                    line_count: 1,
+                    author: "t".into(),
+                    commit: c1.clone()
+                },
+                BlameLine {
+                    line_number: 2,
+                    line_count: 1,
+                    author: "t".into(),
+                    commit: c2.clone()
+                },
+                BlameLine {
+                    line_number: 3,
+                    line_count: 1,
+                    author: "t".into(),
+                    commit: c1
+                },
+            ]
         );
+        assert!(matches!(
+            blame_file(root, "missing.py"),
+            Err(GitError::Blame(_))
+        ));
+    }
+
+    #[test]
+    fn detect_branch_switch_reports_no_switch_on_a_born_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        init_commit_repo(dir.path());
+        assert!(detect_branch_switch(dir.path().to_str().unwrap())
+            .unwrap()
+            .is_none());
     }
 }
 
@@ -865,25 +1188,17 @@ mod tests {
 mod revision_tests {
     use super::tests::init_commit_repo;
     use super::*;
+    use crate::fs::git_test_support as ts;
 
-    fn commit_file(dir: &std::path::Path, name: &str, msg: &str) {
-        std::fs::write(dir.join(name), "v\n").unwrap();
-        let repo = Repository::open(dir).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new(name)).unwrap();
-        index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("t", "t@t.t").unwrap();
-        let head = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&head])
-            .unwrap();
+    fn commit_file(dir: &Path, name: &str, msg: &str) {
+        let parent = ts::head_sha(dir);
+        ts::write_files(dir, &[(name, "v\n")]);
+        ts::stage(dir, &[name]);
+        ts::commit_index(dir, "HEAD", msg, &[&parent]);
     }
 
     #[test]
     fn unknown_revisions_error_instead_of_diffing_empty() {
-        // R2-6: garbage hex AND well-formed-but-unknown OIDs errored into
-        // an empty diff. Both must surface UnknownRevision now.
         let dir = tempfile::tempdir().unwrap();
         init_commit_repo(dir.path());
         let root = dir.path().to_str().unwrap();
@@ -895,15 +1210,12 @@ mod revision_tests {
             changed_files_between(root, Some(&"a".repeat(40)), None),
             Err(GitError::UnknownRevision(_))
         ));
-        // Same-rev diff is honestly empty (not an error).
         let files = changed_files_between(root, Some("HEAD"), Some("HEAD")).unwrap();
         assert!(files.is_empty());
     }
 
     #[test]
     fn rev_syntax_and_head_default_work() {
-        // R2-6: HEAD~1 never parsed as hex (silently diffed nothing); a bare
-        // --old now diffs against the documented HEAD default.
         let dir = tempfile::tempdir().unwrap();
         init_commit_repo(dir.path());
         commit_file(dir.path(), "b.txt", "t2");
@@ -913,90 +1225,31 @@ mod revision_tests {
             files.iter().any(|f| f == "b.txt"),
             "HEAD~1..HEAD must list b.txt, got {files:?}"
         );
+        let old = ts::rev_parse(dir.path(), "HEAD~1");
+        let new = ts::rev_parse(dir.path(), "HEAD");
+        let via_tag = changed_files_between(root, Some(&old), Some(&new)).unwrap();
+        assert!(via_tag.iter().any(|f| f == "b.txt"));
     }
 }
 
 #[cfg(test)]
 mod ingest_plan_tests {
     use super::*;
-
-    fn write_files(dir: &Path, files: &[(&str, &str)]) {
-        for (name, contents) in files {
-            let path = dir.join(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(path, contents).unwrap();
-        }
-    }
-
-    fn stage_paths(repo: &git2::Repository, paths: &[&str]) {
-        let mut index = repo.index().unwrap();
-        for path in paths {
-            index.add_path(Path::new(path)).unwrap();
-        }
-        index.write().unwrap();
-    }
-
-    fn remove_paths(repo: &git2::Repository, paths: &[&str]) {
-        let mut index = repo.index().unwrap();
-        for path in paths {
-            index.remove_path(Path::new(path)).unwrap();
-        }
-        index.write().unwrap();
-    }
-
-    fn commit_index_to_ref<'a>(
-        repo: &'a git2::Repository,
-        reference: &str,
-        message: &str,
-        sig: &git2::Signature<'_>,
-        parents: &[&git2::Commit<'_>],
-    ) -> git2::Commit<'a> {
-        let mut index = repo.index().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let oid = repo
-            .commit(Some(reference), sig, sig, message, &tree, parents)
-            .unwrap();
-        repo.find_commit(oid).unwrap()
-    }
-
-    fn commit_index<'a>(
-        repo: &'a git2::Repository,
-        message: &str,
-        sig: &git2::Signature<'_>,
-        parents: &[&git2::Commit<'_>],
-    ) -> git2::Commit<'a> {
-        commit_index_to_ref(repo, "HEAD", message, sig, parents)
-    }
-
-    fn now_sig() -> git2::Signature<'static> {
-        git2::Signature::now("t", "t@t.t").unwrap()
-    }
-
-    fn fixed_sig(secs: i64) -> git2::Signature<'static> {
-        git2::Signature::new("t", "t@t.t", &git2::Time::new(secs, 0)).unwrap()
-    }
+    use crate::fs::git_test_support as ts;
 
     fn linear_repo() -> (tempfile::TempDir, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        stage_paths(&repo, &["a.py"]);
-        let c1 = commit_index(&repo, "c1", &now_sig(), &[]);
-        write_files(dir.path(), &[("a.py", "x = 2\n"), ("b.py", "y = 3\n")]);
-        stage_paths(&repo, &["a.py", "b.py"]);
-        let c2 = commit_index(&repo, "c2", &now_sig(), &[&c1]);
-        std::fs::remove_file(dir.path().join("b.py")).unwrap();
-        remove_paths(&repo, &["b.py"]);
-        let c3 = commit_index(&repo, "c3", &now_sig(), &[&c2]);
-        let shas = vec![
-            c1.id().to_string(),
-            c2.id().to_string(),
-            c3.id().to_string(),
-        ];
-        (dir, shas)
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
+        ts::write_files(dir.path(), &[("a.py", "x = 2\n"), ("b.py", "y = 3\n")]);
+        ts::stage(dir.path(), &["a.py", "b.py"]);
+        let c2 = ts::commit_index(dir.path(), "HEAD", "c2", &[&c1]);
+        ts::remove_files(dir.path(), &["b.py"]);
+        ts::stage(dir.path(), &["b.py"]);
+        let c3 = ts::commit_index(dir.path(), "HEAD", "c3", &[&c2]);
+        (dir, vec![c1, c2, c3])
     }
 
     fn assert_rfc3339_shape(ts: &str) {
@@ -1073,26 +1326,34 @@ mod ingest_plan_tests {
     }
 
     #[test]
+    fn blob_bytes_preserves_crlf_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::init(dir.path());
+        ts::write_bytes(dir.path(), &[("crlf.py", b"x = 1\r\ny = 2\r\n")]);
+        ts::stage(dir.path(), &["crlf.py"]);
+        let sha = ts::commit_index(dir.path(), "HEAD", "crlf", &[]);
+        let got = blob_bytes(dir.path().to_str().unwrap(), &sha, Path::new("crlf.py")).unwrap();
+        assert_eq!(got, b"x = 1\r\ny = 2\r\n");
+    }
+
+    #[test]
     fn rename_lists_new_path_changed_and_old_path_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_files(dir.path(), &[("old.py", "x = 1\n")]);
-        stage_paths(&repo, &["old.py"]);
-        let c1 = commit_index(&repo, "c1", &now_sig(), &[]);
-        write_files(dir.path(), &[("new.py", "x = 1\n")]);
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("old.py", "x = 1\n")]);
+        ts::stage(dir.path(), &["old.py"]);
+        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
+        ts::write_files(dir.path(), &[("new.py", "x = 1\n")]);
         std::fs::remove_file(dir.path().join("old.py")).unwrap();
-        stage_paths(&repo, &["new.py"]);
-        remove_paths(&repo, &["old.py"]);
-        let c2 = commit_index(&repo, "rename", &now_sig(), &[&c1]);
+        ts::stage(dir.path(), &["new.py", "old.py"]);
+        let c2 = ts::commit_index(dir.path(), "HEAD", "rename", &[&c1]);
         let root = dir.path().to_str().unwrap();
         let plans = plan_ingest(root, "HEAD", None).unwrap();
         assert_eq!(plans.len(), 2);
-        assert_eq!(plans[1].sha, c2.id().to_string());
+        assert_eq!(plans[1].sha, c2);
         assert_eq!(plans[1].changed, vec![PathBuf::from("new.py")]);
         assert_eq!(plans[1].deleted, vec![PathBuf::from("old.py")]);
         assert_eq!(plans[1].tree, vec![PathBuf::from("new.py")]);
-        // P5b.7: the same diff, with detection on, states the pair and the
-        // only score this side can honestly claim (identical blobs).
         assert_eq!(
             plans[1].renamed,
             vec![RenameEntry {
@@ -1101,47 +1362,23 @@ mod ingest_plan_tests {
                 similarity: Some(100),
             }]
         );
-        // The first commit is a root: nothing was renamed into it.
         assert!(plans[0].renamed.is_empty());
     }
 
     #[test]
     fn a_content_changing_rename_records_no_score_it_cannot_measure() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_files(
-            dir.path(),
-            &[(
-                "old.py",
-                "x = 1
-y = 2
-z = 3
-w = 4
-",
-            )],
-        );
-        stage_paths(&repo, &["old.py"]);
-        let c1 = commit_index(&repo, "c1", &now_sig(), &[]);
-        // One line changes out of four: well inside git's 50 % default, so
-        // the pair is still a rename — and the score stays unclaimed.
-        write_files(
-            dir.path(),
-            &[(
-                "new.py",
-                "x = 1
-y = 2
-z = 3
-w = 5
-",
-            )],
-        );
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("old.py", "x = 1\ny = 2\nz = 3\nw = 4\n")]);
+        ts::stage(dir.path(), &["old.py"]);
+        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
+        ts::write_files(dir.path(), &[("new.py", "x = 1\ny = 2\nz = 3\nw = 5\n")]);
         std::fs::remove_file(dir.path().join("old.py")).unwrap();
-        stage_paths(&repo, &["new.py"]);
-        remove_paths(&repo, &["old.py"]);
-        let c2 = commit_index(&repo, "rename", &now_sig(), &[&c1]);
+        ts::stage(dir.path(), &["new.py", "old.py"]);
+        let c2 = ts::commit_index(dir.path(), "HEAD", "rename", &[&c1]);
         let root = dir.path().to_str().unwrap();
         let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans[1].sha, c2.id().to_string());
+        assert_eq!(plans[1].sha, c2);
         assert_eq!(plans[1].renamed.len(), 1, "{:?}", plans[1].renamed);
         assert_eq!(plans[1].renamed[0].old, PathBuf::from("old.py"));
         assert_eq!(plans[1].renamed[0].new, PathBuf::from("new.py"));
@@ -1151,62 +1388,41 @@ w = 5
     #[test]
     fn merge_without_first_parent_change_plans_empty_while_resolution_plans() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        stage_paths(&repo, &["a.py"]);
-        let base = commit_index(&repo, "base", &now_sig(), &[]);
-        write_files(dir.path(), &[("a.py", "x = 2\n")]);
-        stage_paths(&repo, &["a.py"]);
-        let main = commit_index(&repo, "main", &now_sig(), &[&base]);
-        // Side history off the first-parent chain: reset the index to base,
-        // add an unrelated file, and commit it directly to its own ref.
-        repo.index()
-            .unwrap()
-            .read_tree(&base.tree().unwrap())
-            .unwrap();
-        write_files(dir.path(), &[("side.py", "s = 1\n")]);
-        stage_paths(&repo, &["side.py"]);
-        let side = commit_index_to_ref(&repo, "refs/heads/side", "side", &now_sig(), &[&base]);
-        // Merge whose tree equals the first parent's tree: no delta to plan.
-        repo.index()
-            .unwrap()
-            .read_tree(&main.tree().unwrap())
-            .unwrap();
-        let merged = commit_index(&repo, "merge", &now_sig(), &[&main, &side]);
-        // Conflict-resolving merge: the tree differs from the first parent.
-        write_files(dir.path(), &[("resolved.py", "r = 1\n")]);
-        stage_paths(&repo, &["resolved.py"]);
-        let resolved = commit_index(&repo, "resolve", &now_sig(), &[&merged, &side]);
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let base = ts::commit_index(dir.path(), "HEAD", "base", &[]);
+        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let main = ts::commit_index(dir.path(), "HEAD", "main", &[&base]);
+        ts::read_tree(dir.path(), &ts::tree_id(dir.path(), &base));
+        ts::write_files(dir.path(), &[("side.py", "s = 1\n")]);
+        ts::stage(dir.path(), &["side.py"]);
+        let side = ts::commit_index(dir.path(), "refs/heads/side", "side", &[&base]);
+        ts::read_tree(dir.path(), &ts::tree_id(dir.path(), &main));
+        let merged = ts::commit_index(dir.path(), "HEAD", "merge", &[&main, &side]);
+        ts::write_files(dir.path(), &[("resolved.py", "r = 1\n")]);
+        ts::stage(dir.path(), &["resolved.py"]);
+        let resolved = ts::commit_index(dir.path(), "HEAD", "resolve", &[&merged, &side]);
         let root = dir.path().to_str().unwrap();
         let plans = plan_ingest(root, "HEAD", None).unwrap();
         let shas: Vec<String> = plans.iter().map(|plan| plan.sha.clone()).collect();
         assert_eq!(
             shas,
-            vec![
-                base.id().to_string(),
-                main.id().to_string(),
-                merged.id().to_string(),
-                resolved.id().to_string(),
-            ]
+            vec![base.clone(), main.clone(), merged.clone(), resolved.clone()]
         );
-        let empty_merge = plans
-            .iter()
-            .find(|plan| plan.sha == merged.id().to_string())
-            .unwrap();
+        let empty_merge = plans.iter().find(|p| p.sha == merged).unwrap();
         assert!(empty_merge.changed.is_empty());
         assert!(empty_merge.deleted.is_empty());
         assert_eq!(empty_merge.tree, vec![PathBuf::from("a.py")]);
-        let resolution = plans
-            .iter()
-            .find(|plan| plan.sha == resolved.id().to_string())
-            .unwrap();
+        let resolution = plans.iter().find(|p| p.sha == resolved).unwrap();
         assert_eq!(resolution.changed, vec![PathBuf::from("resolved.py")]);
         assert_eq!(
             resolution.tree,
             vec![PathBuf::from("a.py"), PathBuf::from("resolved.py")]
         );
         assert!(matches!(
-            plan_ingest(root, "HEAD", Some(&side.id().to_string())),
+            plan_ingest(root, "HEAD", Some(&side)),
             Err(GitError::NotAncestor(_))
         ));
     }
@@ -1214,14 +1430,14 @@ w = 5
     #[test]
     fn tied_stamps_reach_the_caller_unnudged() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let sig = fixed_sig(1_700_000_000);
-        write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        stage_paths(&repo, &["a.py"]);
-        let c1 = commit_index(&repo, "c1", &sig, &[]);
-        write_files(dir.path(), &[("a.py", "x = 2\n")]);
-        stage_paths(&repo, &["a.py"]);
-        let _c2 = commit_index(&repo, "c2", &sig, &[&c1]);
+        ts::init(dir.path());
+        let date = "1700000000 +0000";
+        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let c1 = ts::commit_index_at(dir.path(), "HEAD", "c1", &[], date);
+        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let _c2 = ts::commit_index_at(dir.path(), "HEAD", "c2", &[&c1], date);
         let root = dir.path().to_str().unwrap();
         let plans = plan_ingest(root, "HEAD", None).unwrap();
         assert_eq!(plans.len(), 2);
@@ -1232,13 +1448,13 @@ w = 5
     #[test]
     fn secret_shaped_paths_stay_in_tree_but_leave_changed() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        write_files(
+        ts::init(dir.path());
+        ts::write_files(
             dir.path(),
             &[("a.py", "x = 1\n"), ("my_secret_helper.py", "token = 1\n")],
         );
-        stage_paths(&repo, &["a.py", "my_secret_helper.py"]);
-        commit_index(&repo, "c1", &now_sig(), &[]);
+        ts::stage(dir.path(), &["a.py", "my_secret_helper.py"]);
+        ts::commit_index(dir.path(), "HEAD", "c1", &[]);
         let root = dir.path().to_str().unwrap();
         let plans = plan_ingest(root, "HEAD", None).unwrap();
         assert_eq!(plans.len(), 1);
@@ -1253,80 +1469,32 @@ w = 5
 #[cfg(test)]
 mod fork_point_tests {
     use super::*;
+    use crate::fs::git_test_support as ts;
 
-    fn write_files_local(dir: &Path, files: &[(&str, &str)]) {
-        for (name, contents) in files {
-            let path = dir.join(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(path, contents).unwrap();
-        }
-    }
-
-    fn stage_paths_local(repo: &git2::Repository, paths: &[&str]) {
-        let mut index = repo.index().unwrap();
-        for path in paths {
-            index.add_path(Path::new(path)).unwrap();
-        }
-        index.write().unwrap();
-    }
-
-    // NOTE: the ingest_plan_tests helpers are private to that module; this
-    // module re-declares the two it needs rather than widening visibility.
-    fn now_sig_local() -> git2::Signature<'static> {
-        git2::Signature::now("t", "t@t.t").unwrap()
-    }
-
-    fn commit_to<'a>(
-        repo: &'a git2::Repository,
-        reference: &str,
-        message: &str,
-        parents: &[&git2::Commit<'_>],
-    ) -> git2::Commit<'a> {
-        let mut index = repo.index().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = now_sig_local();
-        let oid = repo
-            .commit(Some(reference), &sig, &sig, message, &tree, parents)
-            .unwrap();
-        repo.find_commit(oid).unwrap()
-    }
-
-    /// main: m1 - m2 (- m3); feature branched at m2, one commit f1.
     fn forked_repo() -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let root = dir.path();
-        write_files_local(root, &[("a.py", "x = 1\n")]);
-        stage_paths_local(&repo, &["a.py"]);
-        let m1 = commit_to(&repo, "refs/heads/main", "m1", &[]);
-        write_files_local(root, &[("a.py", "x = 2\n")]);
-        stage_paths_local(&repo, &["a.py"]);
-        let m2 = commit_to(&repo, "refs/heads/main", "m2", &[&m1]);
-        write_files_local(root, &[("b.py", "y = 1\n")]);
-        stage_paths_local(&repo, &["b.py"]);
-        let f1 = commit_to(&repo, "refs/heads/feature", "f1", &[&m2]);
-        write_files_local(root, &[("a.py", "x = 3\n")]);
-        stage_paths_local(&repo, &["a.py"]);
-        let m3 = commit_to(&repo, "refs/heads/main", "m3", &[&m2]);
-        let _ = (f1, m3);
-        (dir, m2.id().to_string(), String::new())
+        ts::init(dir.path());
+        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let m1 = ts::commit_index(dir.path(), "refs/heads/main", "m1", &[]);
+        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let m2 = ts::commit_index(dir.path(), "refs/heads/main", "m2", &[&m1]);
+        ts::write_files(dir.path(), &[("b.py", "y = 1\n")]);
+        ts::stage(dir.path(), &["b.py"]);
+        ts::commit_index(dir.path(), "refs/heads/feature", "f1", &[&m2]);
+        ts::write_files(dir.path(), &[("a.py", "x = 3\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let m3 = ts::commit_index(dir.path(), "refs/heads/main", "m3", &[&m2]);
+        (dir, m2, m3)
     }
 
     #[test]
     fn branch_plan_separates_merged_names_from_own_commits() {
-        // main m1..m3, feature f1 off m2, plus a merged name at m2:
-        // D-6 c's two classes, from git's side.
-        let (dir, m2, _) = forked_repo();
+        let (dir, m2, _m3) = forked_repo();
         let root = dir.path().to_str().unwrap();
-        let repo = git2::Repository::open(dir.path()).unwrap();
-        let oid = git2::Oid::from_str(&m2).unwrap();
-        repo.branch("merged", &repo.find_commit(oid).unwrap(), false)
-            .unwrap();
-        repo.branch("tip", &repo.find_commit(oid).unwrap(), false)
-            .unwrap();
+        ts::branch(dir.path(), "merged", &m2);
+        ts::branch(dir.path(), "tip", &m2);
         let plan = branch_plan(root, "main").unwrap();
         let by_name = |name: &str| plan.iter().find(|e| e.name == name).unwrap().clone();
         assert!(
@@ -1335,7 +1503,6 @@ mod fork_point_tests {
         );
         assert!(!by_name("feature").merged, "f1 has commits of its own");
         assert!(by_name("main").merged);
-        // Sorted by name, and no remote names in a repo with no remotes.
         assert_eq!(
             plan.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["feature", "main", "merged", "tip"]
@@ -1344,51 +1511,29 @@ mod fork_point_tests {
 
     #[test]
     fn parent_drift_counts_the_parent_commits_past_the_fork() {
-        let (dir, _m2, _) = forked_repo();
+        let (dir, _m2, _m3) = forked_repo();
         let root = dir.path().to_str().unwrap();
-        // feature forked at m2; main has m3 after it.
         assert_eq!(parent_drift_count(root, "feature", "main").unwrap(), 1);
-        // The trunk is its own parent: nothing after its tip.
         assert_eq!(parent_drift_count(root, "main", "main").unwrap(), 0);
-        // A declared branch sitting on the trunk's tip has no drift either.
-        let repo = git2::Repository::open(dir.path()).unwrap();
-        let m3 = repo
-            .revparse_single("main")
-            .unwrap()
-            .peel_to_commit()
-            .unwrap();
-        repo.branch("same-as-main", &m3, false).unwrap();
+        let m3 = ts::rev_parse(dir.path(), "main");
+        ts::branch(dir.path(), "same-as-main", &m3);
         assert_eq!(parent_drift_count(root, "same-as-main", "main").unwrap(), 0);
     }
 
     #[test]
     fn fork_point_is_the_branch_point_despite_later_main() {
-        let (dir, m2, _) = forked_repo();
+        let (dir, m2, _m3) = forked_repo();
         let root = dir.path().to_str().unwrap();
-        // main has advanced past the fork (m3); the fork stays at m2.
         assert_eq!(fork_point(root, "feature", "main").unwrap(), m2);
     }
 
     #[test]
     fn fork_point_survives_a_trunk_merge_into_the_branch() {
-        let (dir, m2, _) = forked_repo();
+        let (dir, m2, _m3) = forked_repo();
         let root = dir.path().to_str().unwrap();
-        let repo = git2::Repository::open(dir.path()).unwrap();
-        // feature merges main (second parent): the merge commit is not
-        // main-reachable, so the fork stays at m2 and the resolution
-        // commit itself is ingested (P5-D7).
-        let f1 = repo
-            .revparse_single("feature")
-            .unwrap()
-            .peel_to_commit()
-            .unwrap();
-        let m3 = repo
-            .revparse_single("main")
-            .unwrap()
-            .peel_to_commit()
-            .unwrap();
-        repo.index().unwrap().write_tree().unwrap();
-        commit_to(&repo, "refs/heads/feature", "merge main", &[&f1, &m3]);
+        let f1 = ts::rev_parse(dir.path(), "feature");
+        let m3 = ts::rev_parse(dir.path(), "main");
+        ts::commit_index(dir.path(), "refs/heads/feature", "merge main", &[&f1, &m3]);
         assert_eq!(fork_point(root, "feature", "main").unwrap(), m2);
         let plan = plan_ingest(root, "feature", Some(&m2)).unwrap();
         assert_eq!(plan.len(), 2, "merge resolution + branch tip: {plan:?}");
@@ -1396,7 +1541,7 @@ mod fork_point_tests {
 
     #[test]
     fn fork_point_unknown_names_and_orphans_refuse() {
-        let (dir, _, _) = forked_repo();
+        let (dir, _m2, _m3) = forked_repo();
         let root = dir.path().to_str().unwrap();
         assert!(matches!(
             fork_point(root, "nope", "main"),
@@ -1406,14 +1551,7 @@ mod fork_point_tests {
             fork_point(root, "feature", "nope"),
             Err(GitError::UnknownRevision(_))
         ));
-        // An orphan root shares nothing with main: almost certainly a
-        // wrong ref, so refusing beats ingesting an unrelated tree.
-        let repo = git2::Repository::open(dir.path()).unwrap();
-        let sig = now_sig_local();
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        repo.commit(Some("refs/heads/orphan"), &sig, &sig, "o1", &tree, &[])
-            .unwrap();
+        ts::commit_index(dir.path(), "refs/heads/orphan", "o1", &[]);
         assert!(matches!(
             fork_point(root, "orphan", "main"),
             Err(GitError::NoCommonHistory { .. })
@@ -1424,25 +1562,15 @@ mod fork_point_tests {
 #[cfg(test)]
 mod list_branches_tests {
     use super::*;
+    use crate::fs::git_test_support as ts;
 
     #[test]
     fn list_branches_names_every_local_branch_sorted() {
-        // main + two branches: the migration's default set, sorted, with
-        // no ref prefixes — including the checked-out branch (HEAD is not
-        // a branch entry, so there is nothing to exclude).
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let sig = git2::Signature::now("t", "t@t.t").unwrap();
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let m1 = repo
-            .commit(Some("refs/heads/main"), &sig, &sig, "m1", &tree, &[])
-            .unwrap();
-        let m1 = repo.find_commit(m1).unwrap();
-        repo.commit(Some("refs/heads/zebra"), &sig, &sig, "z1", &tree, &[&m1])
-            .unwrap();
-        repo.commit(Some("refs/heads/apple"), &sig, &sig, "a1", &tree, &[&m1])
-            .unwrap();
+        ts::init(dir.path());
+        let m1 = ts::commit_index(dir.path(), "refs/heads/main", "m1", &[]);
+        ts::commit_index(dir.path(), "refs/heads/zebra", "z1", &[&m1]);
+        ts::commit_index(dir.path(), "refs/heads/apple", "a1", &[&m1]);
         let root = dir.path().to_str().unwrap();
         assert_eq!(
             list_branches(root).unwrap(),

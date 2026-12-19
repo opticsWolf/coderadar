@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Wrapper around Vec<f64> that defaults to empty.
 /// Embedding vector with content-hash for deduplication.
 /// Hash is xxHash64 hex of entity body; empty = no embedding stored.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EmbeddingVec {
     pub vec: Vec<f64>,
     pub hash: String,
@@ -111,7 +111,7 @@ impl TypeAliasKey {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum SymbolId {
     Module(EntityId),
     Class(EntityId),
@@ -175,7 +175,7 @@ pub enum SpanError {
 
 // ── Language Enum (§3.3) ─────────────────────────────────────────────────────
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, PartialOrd, Ord)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Language {
     Python,
     TypeScript,
@@ -617,7 +617,7 @@ pub fn is_literal_receiver(kind: &str) -> bool {
 
 // ── Quality / FileType / SourceType (§4.5, §4.5a) ──────────────────────────
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum ParseQuality {
     Clean,
     Partial,
@@ -625,7 +625,7 @@ pub enum ParseQuality {
     Deferred, // v3.6 §4.5a: routed to recovery extractor
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum FileType {
     Impl,
     Stub,
@@ -676,7 +676,7 @@ pub enum FunctionKind {
 
 // ── EffectiveClass (§3.3) ───────────────────────────────────────────────────
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum EffectiveClass {
     Plain,
     Dataclass { frozen: bool, eq: bool, order: bool },
@@ -687,7 +687,7 @@ pub enum EffectiveClass {
     Abstract,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum EnumVariant {
     Plain,
     IntEnum,
@@ -698,7 +698,7 @@ pub enum EnumVariant {
 
 // ── MroNode ─────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum MroNode {
     Class(EntityId),
     External { name: String },
@@ -738,14 +738,14 @@ pub struct Field {
 
 // ── Export ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct Export {
     pub name: String,
     pub source: ExportSource,
     pub file_type: FileType,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum ExportSource {
     Local,
     ReExport {
@@ -756,7 +756,7 @@ pub enum ExportSource {
 
 // ── Import Types (§3.3) ─────────────────────────────────────────────────────
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum ImportKind {
     ModuleImport {
         module: String,
@@ -779,7 +779,7 @@ pub enum ImportKind {
     },
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum ImportResolution {
     Unresolved,
     Module(EntityId),
@@ -842,7 +842,7 @@ pub struct CallSiteSpan {
 /// Evidence for the type of a name inside one function: `m = Manager()`,
 /// `self.ser: Serializer = ...`, `x = make()`. Flow-insensitive; the resolver
 /// turns `rhs` / `annotation` into a class when it needs a receiver's type.
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct Binding {
     /// `["m"]` for a local, `["self", "ser"]` for an instance attribute.
     pub target: Vec<String>,
@@ -892,7 +892,7 @@ pub enum UnresolvedReason {
 
 // ── Core Entities (§3.2) — EntityId-based identity ──────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Module {
     pub id: EntityId,
     pub name: String,
@@ -921,7 +921,7 @@ pub struct Module {
     pub embedding: EmbeddingVec,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Class {
     pub id: EntityId,
     pub name: String,
@@ -976,7 +976,7 @@ pub struct FunctionMetrics {
     pub return_count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Function {
     pub id: EntityId,
     pub name: String,
@@ -1019,7 +1019,7 @@ pub struct Function {
     pub embedding: EmbeddingVec, // cached embedding vector (empty if not computed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Import {
     pub id: EntityId,
     pub raw: String,
@@ -1031,7 +1031,7 @@ pub struct Import {
     pub embedding: EmbeddingVec,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Constant {
     pub id: EntityId,
     pub name: String,
@@ -1043,7 +1043,7 @@ pub struct Constant {
     pub embedding: EmbeddingVec,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypeAlias {
     pub id: EntityId,
     pub name: String,
@@ -1061,7 +1061,7 @@ pub struct TypeAlias {
 /// survive the ledger and cold start restores them. Ids are file-prefixed
 /// (`{rel_path}::{resolver}:route:{pattern}`) so `file_path_of`,
 /// canonical lookup and per-file retirement work by construction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub id: EntityId,
     /// The URL pattern as written (`/users/<id>`).
@@ -1482,14 +1482,14 @@ pub struct WalkContext<'a> {
 /// candidates matched after language-family filtering (2.1b). Surfaced via
 /// `index_edge_stats` so the MCP status path can warn instead of silently
 /// dropping the inheritance edge.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AmbiguousBase {
     pub class_name: String,
     pub base_name: String,
     pub candidates: Vec<EntityId>,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum ReceiverEvidence {
     /// Constructor binding in the same scope: `m = Manager()` (§1.2).
     ConstructorLocal,
@@ -1538,7 +1538,7 @@ pub enum CallTarget {
     Ctor(EntityId),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectedGraph {
     pub modules: HashMap<EntityId, Arc<Module>>,
     pub classes: HashMap<EntityId, Arc<Class>>,
