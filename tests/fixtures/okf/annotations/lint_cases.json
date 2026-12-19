@@ -1,0 +1,253 @@
+{
+  "schema": "coderadar.okf.annotation_lint_fixture.v1",
+  "source": "core_indexer/src/annotations.rs lint_tests and tests/test_annotations.py",
+  "note": "Cases are verbatim or directly derived from the production linter's pinned tests. Expected bodies, open counts, repair flags, and refusal messages were recorded from the Rust boundary.",
+  "cases": [
+    {
+      "name": "plain_bullets_pass_unrepaired",
+      "kind": "annotation",
+      "input": "- alpha\n- beta\n",
+      "expect": {
+        "ok": true,
+        "body": "- alpha\n- beta\n",
+        "open": 0,
+        "repaired": false
+      }
+    },
+    {
+      "name": "task_counts_and_toggle_shape",
+      "kind": "annotation",
+      "input": "- [ ] one\n- [x] two\n- [ ] three\n",
+      "expect": {
+        "ok": true,
+        "body": "- [ ] one\n- [x] two\n- [ ] three\n",
+        "open": 2,
+        "repaired": false
+      }
+    },
+    {
+      "name": "marker_canonicalization_repairs",
+      "kind": "annotation",
+      "input": "* alpha\n+beta\n1) gamma\n2)delta\n",
+      "expect": {
+        "ok": true,
+        "body": "- alpha\n- beta\n\n1. gamma\n2. delta\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "repair_marker_spacing_from_python_suite",
+      "kind": "annotation",
+      "input": "* sloppy\n+spacing\n",
+      "expect": {
+        "ok": true,
+        "body": "- sloppy\n- spacing\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "trailing_whitespace_and_tabs_repair",
+      "kind": "annotation",
+      "input": "- alpha   \n- b\tc\n",
+      "expect": {
+        "ok": true,
+        "body": "- alpha\n- b c\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "unclosed_fence_closes",
+      "kind": "comment",
+      "input": "note\n```rust\nlet x = 1;\n",
+      "expect": {
+        "ok": true,
+        "body": "note\n\n```rust\nlet x = 1;\n```\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "fence_contents_are_opaque_to_repairs",
+      "kind": "comment",
+      "input": "```\n\t-x\n```\n",
+      "expect": {
+        "ok": true,
+        "body": "```\n\t-x\n```\n",
+        "open": 0,
+        "repaired": false
+      }
+    },
+    {
+      "name": "ordered_list_after_text_comment",
+      "kind": "comment",
+      "input": "intro\n1. first\n2. second\n",
+      "expect": {
+        "ok": true,
+        "body": "intro\n\n1. first\n2. second\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "ordered_list_after_text_annotation_refuses",
+      "kind": "annotation",
+      "input": "intro\n1. first\n2. second\n",
+      "expect": {
+        "ok": false,
+        "fault": "not_a_list",
+        "line": 1,
+        "snippet": "intro",
+        "message": "annotation body must be a markdown list (bullets, numbered, and/or checkable items) — line 1 is not a list item: \"intro\""
+      }
+    },
+    {
+      "name": "crlf_normalizes",
+      "kind": "annotation",
+      "input": "- a\r\n- b\r\n",
+      "expect": {
+        "ok": true,
+        "body": "- a\n- b\n",
+        "open": 0,
+        "repaired": true
+      }
+    },
+    {
+      "name": "grammar_refuses_prose_with_line_and_snippet",
+      "kind": "annotation",
+      "input": "- ok\n\njust a paragraph\n",
+      "expect": {
+        "ok": false,
+        "fault": "not_a_list",
+        "line": 3,
+        "snippet": "just a paragraph",
+        "message": "annotation body must be a markdown list (bullets, numbered, and/or checkable items) — line 3 is not a list item: \"just a paragraph\""
+      }
+    },
+    {
+      "name": "grammar_refuses_headings",
+      "kind": "annotation",
+      "input": "- ok\n# heading\n",
+      "expect": {
+        "ok": false,
+        "fault": "not_a_list",
+        "line": 3,
+        "snippet": "# heading",
+        "message": "annotation body must be a markdown list (bullets, numbered, and/or checkable items) — line 3 is not a list item: \"# heading\""
+      }
+    },
+    {
+      "name": "grammar_refuses_code_blocks",
+      "kind": "annotation",
+      "input": "- ok\n```\nx\n```\n",
+      "expect": {
+        "ok": false,
+        "fault": "not_a_list",
+        "line": 3,
+        "snippet": "```",
+        "message": "annotation body must be a markdown list (bullets, numbered, and/or checkable items) — line 3 is not a list item: \"```\""
+      }
+    },
+    {
+      "name": "grammar_refuses_nested_lists",
+      "kind": "annotation",
+      "input": "- outer\n  - inner\n",
+      "expect": {
+        "ok": false,
+        "fault": "nested_list",
+        "line": 2,
+        "snippet": "- inner",
+        "message": "annotation lists are flat in v1 (nesting deferred) — line 2 nests a list: \"- inner\""
+      }
+    },
+    {
+      "name": "quoted_list_is_not_nesting",
+      "kind": "annotation",
+      "input": "> - quoted\n",
+      "expect": {
+        "ok": false,
+        "fault": "not_a_list",
+        "line": 1,
+        "snippet": "> - quoted",
+        "message": "annotation body must be a markdown list (bullets, numbered, and/or checkable items) — line 1 is not a list item: \"> - quoted\""
+      }
+    },
+    {
+      "name": "comments_take_prose_code_and_headings",
+      "kind": "comment",
+      "input": "# Why\n\nBecause reasons.\n\n```py\nx = 1\n```\n",
+      "expect": {
+        "ok": true,
+        "body": "# Why\n\nBecause reasons.\n\n```py\nx = 1\n```\n",
+        "open": 0,
+        "repaired": false
+      }
+    },
+    {
+      "name": "comments_take_tables",
+      "kind": "comment",
+      "input": "| a | b |\n|---|---|\n| 1 | 2 |\n",
+      "expect": {
+        "ok": true,
+        "body": "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+        "open": 0,
+        "repaired": false
+      }
+    },
+    {
+      "name": "empty_refuses_annotation",
+      "kind": "annotation",
+      "input": "   \n  \n",
+      "expect": {
+        "ok": false,
+        "fault": "empty",
+        "message": "nothing storable: the body is empty"
+      }
+    },
+    {
+      "name": "empty_refuses_comment",
+      "kind": "comment",
+      "input": "",
+      "expect": {
+        "ok": false,
+        "fault": "empty",
+        "message": "nothing storable: the body is empty"
+      }
+    },
+    {
+      "name": "task_item_with_inline_markdown",
+      "kind": "annotation",
+      "input": "- [ ] do `code` and *emph* and **strong**\n- [x] done\n",
+      "expect": {
+        "ok": true,
+        "body": "- [ ] do `code` and *emph* and **strong**\n- [x] done\n",
+        "open": 1,
+        "repaired": false
+      }
+    },
+    {
+      "name": "escaped_markers_in_task_item",
+      "kind": "annotation",
+      "input": "- [ ] \\- escaped dash, \\# hash, \\[ bracket\n",
+      "expect": {
+        "ok": true,
+        "body": "- [ ] \\- escaped dash, # hash, [ bracket\n",
+        "open": 1,
+        "repaired": false
+      }
+    },
+    {
+      "name": "html_entity_rendering",
+      "kind": "annotation",
+      "input": "- a <b>tag</b> &amp; entity\n",
+      "expect": {
+        "ok": true,
+        "body": "- a <b>tag</b> & entity\n",
+        "open": 0,
+        "repaired": false
+      }
+    }
+  ]
+}

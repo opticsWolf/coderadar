@@ -1,0 +1,108 @@
+{
+  "format": "coderadar.annotations.v1",
+  "exported_at": "2026-02-04T00:00:00.000000Z",
+  "rows": [
+    {
+      "id": "annotation:a.py::C.m:1",
+      "kind": "annotation",
+      "about": "a.py::C.m",
+      "n": 1,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "- [ ] three\n",
+          "valid_from": "2026-02-01T10:00:00.000000Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false
+        }
+      ]
+    },
+    {
+      "id": "annotation:a.py::f:1",
+      "kind": "annotation",
+      "about": "a.py::f",
+      "n": 1,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "- [ ] one\n- [x] two\n",
+          "valid_from": "2026-02-01T10:01:00.000000Z",
+          "valid_to": "2026-02-02T09:00:00.000000Z",
+          "retired": false
+        },
+        {
+          "body": "- [x] one\n- [ ] four\n",
+          "valid_from": "2026-02-02T09:00:00.000000Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false
+        }
+      ]
+    },
+    {
+      "id": "annotation:a.py::f:2",
+      "kind": "annotation",
+      "about": "a.py::f",
+      "n": 2,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "- [ ] retire me\n",
+          "valid_from": "2026-02-03T11:00:00.000000Z",
+          "valid_to": "2026-02-03T11:05:00.000000Z",
+          "retired": true
+        }
+      ]
+    },
+    {
+      "id": "annotation:a.pyx::z:1",
+      "kind": "annotation",
+      "about": "a.pyx::z",
+      "n": 1,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "- [ ] lookalike\n",
+          "valid_from": "2026-02-01T10:02:00.000000Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false
+        }
+      ]
+    },
+    {
+      "id": "comment:a.py:1",
+      "kind": "comment",
+      "about": "a.py",
+      "n": 1,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "first rationale\n",
+          "valid_from": "2026-02-01T10:03:00.000000Z",
+          "valid_to": "2026-02-02T10:00:00.000000Z",
+          "retired": false
+        },
+        {
+          "body": "# Why\n\nBecause reasons.\n",
+          "valid_from": "2026-02-02T10:00:00.000000Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false
+        }
+      ]
+    },
+    {
+      "id": "comment:a.py::f:1",
+      "kind": "comment",
+      "about": "a.py::f",
+      "n": 1,
+      "branch": "main",
+      "versions": [
+        {
+          "body": "# Why\n\n- [ ] prose is not an item\n",
+          "valid_from": "2026-02-01T10:04:00.000000Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false
+        }
+      ]
+    }
+  ]
+}

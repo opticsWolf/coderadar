@@ -1,0 +1,155 @@
+{
+  "schema": "coderadar.okf.hash_contract_fixture.v1",
+  "target_model": "google/embeddinggemma-2",
+  "target_dimension": 512,
+  "target_precision": "int8",
+  "target_device": "cpu",
+  "target_preprocess_version": 2,
+  "domains": {
+    "embed_body": "coderadar.embed_body.v1",
+    "cache_config": "coderadar.cache.v1",
+    "file_state": "coderadar.file.v1"
+  },
+  "note": "Expected digests are BLAKE3 derive_key(domain, bytes), 32 bytes, lowercase 64-char hex. Target dedup keys are {model}#pp2#{blake3_hex}. Production still uses EMBED_PREPROCESS_VERSION=1 and xxh3 until Phase 3; these fixtures pin the target contract and must not be used to silently mix old keys.",
+  "embed_body_cases": [
+    {
+      "name": "function_signature_docstring",
+      "entity": {
+        "signature": "def alpha():",
+        "name": "alpha",
+        "docstring": "Compute the alpha."
+      },
+      "kind": "function",
+      "embed_text": "def alpha():\nCompute the alpha."
+    },
+    {
+      "name": "function_name_only",
+      "entity": {
+        "signature": "",
+        "name": "beta",
+        "docstring": ""
+      },
+      "kind": "function",
+      "embed_text": "beta"
+    },
+    {
+      "name": "module_docstring",
+      "entity": {
+        "signature": "class CodeGraph:",
+        "name": "CodeGraph",
+        "docstring": "An indexed, queryable view of one repository."
+      },
+      "kind": "module",
+      "embed_text": "class CodeGraph:\nAn indexed, queryable view of one repository."
+    },
+    {
+      "name": "constant_ignores_docstring",
+      "entity": {
+        "signature": "MAX_SIZE = 10",
+        "name": "MAX_SIZE",
+        "docstring": "ignored"
+      },
+      "kind": "constant",
+      "embed_text": "MAX_SIZE = 10"
+    },
+    {
+      "name": "unicode_text",
+      "entity": {
+        "signature": "",
+        "name": "评分是余弦相似度，向量按模型归一化。",
+        "docstring": ""
+      },
+      "kind": "function",
+      "embed_text": "评分是余弦相似度，向量按模型归一化。"
+    },
+    {
+      "name": "empty_body",
+      "entity": {},
+      "kind": "function",
+      "embed_text": ""
+    }
+  ],
+  "embedding_hash_cases": [
+    {
+      "name": "function_signature_docstring",
+      "embed_text": "def alpha():\nCompute the alpha.",
+      "blake3_hex": "7e967e29d68c769cd09d2cdff5c42d58883253663fb63fa150bd27eb1f7cdbcf",
+      "dedup_key": "google/embeddinggemma-2#pp2#7e967e29d68c769cd09d2cdff5c42d58883253663fb63fa150bd27eb1f7cdbcf"
+    },
+    {
+      "name": "function_name_only",
+      "embed_text": "beta",
+      "blake3_hex": "5d3a81bddf0a7930ede0549d6b971a9d08cdd0eadd62e5a9bb0c7df41325bbbc",
+      "dedup_key": "google/embeddinggemma-2#pp2#5d3a81bddf0a7930ede0549d6b971a9d08cdd0eadd62e5a9bb0c7df41325bbbc"
+    },
+    {
+      "name": "module_docstring",
+      "embed_text": "class CodeGraph:\nAn indexed, queryable view of one repository.",
+      "blake3_hex": "dce0f60c3520a8c68a762849fe5a14b85dff8d9fd70ee560a6c0d115e188c2f4",
+      "dedup_key": "google/embeddinggemma-2#pp2#dce0f60c3520a8c68a762849fe5a14b85dff8d9fd70ee560a6c0d115e188c2f4"
+    },
+    {
+      "name": "constant_ignores_docstring",
+      "embed_text": "MAX_SIZE = 10",
+      "blake3_hex": "6fc48869793c0e9b90f3c2c72a48c7b69c0691be85bb12dfb191f9f3b9a3410c",
+      "dedup_key": "google/embeddinggemma-2#pp2#6fc48869793c0e9b90f3c2c72a48c7b69c0691be85bb12dfb191f9f3b9a3410c"
+    },
+    {
+      "name": "unicode_text",
+      "embed_text": "评分是余弦相似度，向量按模型归一化。",
+      "blake3_hex": "84ff84bbd20a791c822730aa6fbd0c6fc9325d20816ca45ee393027bb9f32b1b",
+      "dedup_key": "google/embeddinggemma-2#pp2#84ff84bbd20a791c822730aa6fbd0c6fc9325d20816ca45ee393027bb9f32b1b"
+    },
+    {
+      "name": "empty_body",
+      "embed_text": "",
+      "blake3_hex": "d17f0c197c4fafdf069c858d7d7c3db432f3359c4306823678c6d745298d99bd",
+      "dedup_key": "google/embeddinggemma-2#pp2#d17f0c197c4fafdf069c858d7d7c3db432f3359c4306823678c6d745298d99bd"
+    }
+  ],
+  "file_hash_cases": [
+    {
+      "name": "empty",
+      "input_utf8": "",
+      "blake3_hex": "e1c3ef017982957e7c0329cd40ca6a5f4b9c6d54e3772193763f94d167a7af97"
+    },
+    {
+      "name": "lf_python",
+      "input_utf8": "def alpha():\n    return 1\n",
+      "blake3_hex": "46d48fd350a309bbe3292b8e4c7ab3045017e23027771acf960c8dbf2dbbffd9"
+    },
+    {
+      "name": "crlf_python",
+      "input_utf8": "def legacy():\r\n    return 1\r\n",
+      "blake3_hex": "92e7d8be659688ca3029b9a251d7f4c80e8d516201e3037dc2aa0169fb805000"
+    },
+    {
+      "name": "binary_bytes",
+      "input_hex": "000102ff",
+      "blake3_hex": "0cc963a8cb9d53930f7a4ff6e2966054e57045f33810723e596d1c1fccceea86"
+    }
+  ],
+  "config_fingerprint_cases": [
+    {
+      "name": "empty_config",
+      "canonical_bytes_utf8": "",
+      "blake3_hex": "1ce2141437173b25b57732c1c7f0e510d65cca4ab9478e36df9d5ef16701aada"
+    },
+    {
+      "name": "minimal_json",
+      "canonical_bytes_utf8": "{\"exclude\":[],\"roots\":[]}",
+      "blake3_hex": "043d9b47412d29e25b78681f86df706262bc8568a42f751a21c78e7b0d2bf887"
+    },
+    {
+      "name": "project_config",
+      "canonical_bytes_utf8": "{\"embedding\":{\"dimension\":512,\"model\":\"google/embeddinggemma-2\"},\"exclude\":[\"**/__pycache__/**\"],\"roots\":[\"src\",\"tests\"]}",
+      "blake3_hex": "34a66dbe41446a43afffa346f64b4f2dccf2832de338e1285a69ed0001d518cf"
+    }
+  ],
+  "rules": {
+    "digest_bytes": 32,
+    "digest_encoding": "lowercase hex, exactly 64 characters",
+    "dedup_key_format": "{model}#pp{preprocess_version}#{blake3_hex}",
+    "old_pp1_keys_must_miss_and_reembed": true
+  }
+}

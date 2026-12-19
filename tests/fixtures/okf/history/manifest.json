@@ -1,0 +1,155 @@
+{
+  "schema": "coderadar.okf.history_fixture.v1",
+  "description": "Deterministic Git history fixture for CodeRadar OKFgraph migration Phase 0. Plain source snapshots live under files/; scripts/okf/build_history_fixtures.py materializes repositories because nested .git directories are not committed.",
+  "identity": {
+    "name": "OKF Fixture",
+    "email": "okf-fixture@example.test"
+  },
+  "repo": "history_repo",
+  "initial_branch": "main",
+  "steps": [
+    {
+      "action": "commit",
+      "id": "c1",
+      "message": "c1: initial tree with old symbol and CRLF file",
+      "date": "2026-01-01T10:00:00+00:00",
+      "files": {
+        ".gitignore": {"file": "files/c1/.gitignore"},
+        "app.py": {"file": "files/c1/app.py"},
+        "legacy_crlf.py": {"file": "files/c1/legacy_crlf.py", "newline": "crlf"},
+        "obsolete.py": {"file": "files/c1/obsolete.py"}
+      }
+    },
+    {
+      "action": "commit",
+      "id": "c2",
+      "message": "c2: modify app and CRLF file, delete obsolete, add added",
+      "date": "2026-01-02T10:00:00+00:00",
+      "files": {
+        "app.py": {"file": "files/c2/app.py"},
+        "legacy_crlf.py": {"file": "files/c2/legacy_crlf.py", "newline": "crlf"},
+        "added.py": {"file": "files/c2/added.py"}
+      },
+      "deletes": ["obsolete.py"]
+    },
+    {
+      "action": "commit",
+      "id": "c3",
+      "message": "c3: rename app.py into pkg/app.py",
+      "date": "2026-01-03T10:00:00+00:00",
+      "moves": [
+        {"from": "app.py", "to": "pkg/app.py"}
+      ],
+      "files": {
+        "pkg/__init__.py": {"text": ""}
+      }
+    },
+    {
+      "action": "tag",
+      "name": "v1.0",
+      "kind": "annotated",
+      "at": "HEAD",
+      "message": "fixture release 1.0",
+      "date": "2026-01-03T10:05:00+00:00"
+    },
+    {
+      "action": "branch",
+      "name": "feature",
+      "at": "HEAD"
+    },
+    {
+      "action": "checkout",
+      "ref": "feature"
+    },
+    {
+      "action": "commit",
+      "id": "f1",
+      "message": "f1: feature branch adds feature.py",
+      "date": "2026-01-04T10:00:00+00:00",
+      "files": {
+        "feature.py": {"file": "files/f1/feature.py"}
+      }
+    },
+    {
+      "action": "checkout",
+      "ref": "main"
+    },
+    {
+      "action": "commit",
+      "id": "c4",
+      "message": "c4: main adds main_only.py",
+      "date": "2026-01-05T10:00:00+00:00",
+      "files": {
+        "main_only.py": {"file": "files/c4/main_only.py"}
+      }
+    },
+    {
+      "action": "merge",
+      "id": "m1",
+      "from": "feature",
+      "into": "main",
+      "message": "m1: merge feature into main",
+      "date": "2026-01-06T10:00:00+00:00",
+      "no_ff": true
+    },
+    {
+      "action": "tag",
+      "name": "v1.1",
+      "kind": "lightweight",
+      "at": "HEAD"
+    }
+  ],
+  "extra_dirs": {
+    "unborn_repo": {
+      "kind": "git_unborn",
+      "branch": "main",
+      "files": {
+        "draft.py": {"file": "files/unborn/draft.py"}
+      }
+    },
+    "plain_project": {
+      "kind": "non_git",
+      "files": {
+        "plain.py": {"file": "files/plain/plain.py"},
+        "README.md": {"file": "files/plain/README.md"}
+      }
+    }
+  },
+  "expected": {
+    "branches": ["feature", "main"],
+    "tags": {
+      "v1.0": {"kind": "annotated", "target": "c3"},
+      "v1.1": {"kind": "lightweight", "target": "m1"}
+    },
+    "commit_ids": {
+      "c1": "c1: initial tree with old symbol and CRLF file",
+      "c2": "c2: modify app and CRLF file, delete obsolete, add added",
+      "c3": "c3: rename app.py into pkg/app.py",
+      "f1": "f1: feature branch adds feature.py",
+      "c4": "c4: main adds main_only.py",
+      "m1": "m1: merge feature into main"
+    },
+    "commit_shas": {
+      "c1": "a4542daccaac7cc0e21cfded2e6784dc6d3b9b4b",
+      "c2": "55d95c3cefce7b064f80d9a11aefe9269c55fdfb",
+      "c3": "393f573a0ca41dc901d261698da9c056be8c84fe",
+      "f1": "1c43ac549a58617f7d8b8eb2d0393b0f3dc86f6b",
+      "c4": "34009a750c65527dc1bbdbe7a7cae2f7686c6dcc",
+      "m1": "1e8bd9a4c6ca33d96101297302d0ea3d2bae84d4"
+    },
+    "merged_parents": {
+      "m1": ["c4", "f1"]
+    },
+    "lines": {
+      "old_symbol": {"commit": "c1", "path": "app.py", "text": "def old_symbol():"},
+      "new_symbol": {"commit": "c2", "path": "app.py", "text": "def new_symbol():"},
+      "renamed_new_symbol": {"commit": "c3", "path": "pkg/app.py", "text": "def new_symbol():"}
+    },
+    "deleted_paths": ["obsolete.py"],
+    "added_paths": ["added.py", "pkg/app.py", "feature.py", "main_only.py"],
+    "renamed_paths": [{"from": "app.py", "to": "pkg/app.py", "commit": "c3"}],
+    "crlf_path": "legacy_crlf.py",
+    "unborn_branch": "main",
+    "non_git_files": ["README.md", "plain.py"]
+  }
+}

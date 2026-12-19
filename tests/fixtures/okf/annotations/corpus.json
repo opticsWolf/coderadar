@@ -1,0 +1,92 @@
+{
+  "schema": "coderadar.okf.annotation_corpus.v1",
+  "source": "core_indexer/src/annotations.rs store_tests and tests/test_annotations.py",
+  "note": "Behavioral annotation/comment corpus: task lists, revisions, retired rows, and exact prefix-scope semantics. Expected item text lists are ordered by (about, n, line), matching open_items.",
+  "scenarios": [
+    {
+      "name": "prefix_scopes_live_revise_retire",
+      "annotations": [
+        {"about": "a.py::f", "body": "- [ ] one\n- [x] two\n"},
+        {"about": "a.py::C.m", "body": "- [ ] three\n"},
+        {"about": "a.pyx::z", "body": "- [ ] lookalike\n"}
+      ],
+      "comments": [
+        {"about": "a.py::f", "body": "- [ ] prose is not an item\n"}
+      ],
+      "initial_open_items": ["three", "one", "lookalike"],
+      "initial_count_by_about": {"a.py::f": 1, "a.py::C.m": 1, "a.pyx::z": 1},
+      "scopes": {
+        "a.py": ["three", "one"],
+        "a.py::C": ["three"],
+        "a.py::f": ["one"],
+        "a.pyx": ["lookalike"],
+        "a.py/": []
+      },
+      "revise": {
+        "about": "a.py::f",
+        "body": "- [x] one\n- [ ] four\n",
+        "expect_revised": true,
+        "expect_open": 1
+      },
+      "open_items_after_revise": {
+        "a.py::f": ["four"],
+        "a.py": ["three", "four"]
+      },
+      "retire_about": "a.py::f",
+      "open_items_after_retire": {
+        "a.py::f": [],
+        "a.py": ["three"],
+        "a.pyx": ["lookalike"]
+      }
+    },
+    {
+      "name": "retired_ids_never_reused",
+      "annotations": [
+        {"about": "a.py::g", "body": "- one\n", "expect_id": "annotation:a.py::g:1", "expect_n": 1}
+      ],
+      "retire_about": "a.py::g",
+      "reannotate": {
+        "about": "a.py::g",
+        "body": "- [ ] two\n",
+        "expect_id": "annotation:a.py::g:2",
+        "expect_n": 2
+      },
+      "expect_history_first_retired": true,
+      "open_items_after": {"a.py::g": ["two"]}
+    },
+    {
+      "name": "toggle_revision_comment_identity_retire",
+      "annotations": [
+        {"about": "a.py::g", "body": "- [ ] task\n", "expect_open": 1}
+      ],
+      "revise": {
+        "about": "a.py::g",
+        "body": "- [x] task\n",
+        "expect_revised": true,
+        "expect_open": 0,
+        "expect_versions": 2
+      },
+      "comments": [
+        {"about": "a.py::g", "body": "rationale\n"}
+      ],
+      "comment_revise_identical": {
+        "about": "a.py::g",
+        "body": "rationale\n",
+        "expect_revised": false,
+        "expect_versions": 1
+      },
+      "comment_retire": {
+        "about": "a.py::g",
+        "expect_first_retired": true,
+        "expect_second_retired": false
+      }
+    },
+    {
+      "name": "about_validation_and_dangling_targets",
+      "annotations": [
+        {"about": "ghost.py::missing", "body": "- [ ] backfill me\n", "expect_id": "annotation:ghost.py::missing:1"}
+      ],
+      "invalid_abouts": ["", "   ", "annotation:a.py::g:1", "comment:a.py::g:1", "bad\nabout"]
+    }
+  ]
+}

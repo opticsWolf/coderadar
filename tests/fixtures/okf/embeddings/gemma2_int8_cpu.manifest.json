@@ -1,0 +1,32 @@
+{
+  "schema": "coderadar.okf.embedding_golden_manifest.v1",
+  "status": "pending-capture",
+  "model": "google/embeddinggemma-2",
+  "dimension": 512,
+  "precision": "int8",
+  "device": "cpu",
+  "preprocess_version": 2,
+  "texts": [
+    "def save(self, path: str) -> None: Persist the graph to disk.",
+    "class CodeGraph: An indexed, queryable view of one repository.",
+    "func (s *Server) Handle(w http.ResponseWriter, r *http.Request) {}",
+    "SELECT id, name FROM entities WHERE kind = 'function'",
+    "Callers of a function are resolved through the reverse call index.",
+    "Embeddings deduplicate work: the cache key is model + body hash.",
+    "A temporal query reconstructs the graph as of a commit instant.",
+    "resolve_calls walks imports first, then heuristics, then LSP.",
+    "The MCP server answers tool calls from the projected graph.",
+    "fn main() { let args = std::env::args().collect::<Vec<_>>(); }",
+    "Mutation plans are dry runs unless the caller asks to apply them.",
+    "评分是余弦相似度，向量按模型归一化。"
+  ],
+  "vectors_file": null,
+  "capture_script": "scripts/okf/capture_gemma2_vectors.py",
+  "capture_protocol": {
+    "input": "JSON on stdin: {model, dimension, precision, device, preprocess_version, texts}",
+    "output": "JSON on stdout: {model, dimension, precision, device, preprocess_version, runtime, vectors: [[512 floats], ...]}",
+    "default_output": "target/okf-fixtures/embeddings/gemma2_int8_cpu.vectors.json",
+    "commit_policy": "Capture output is written under target/ (gitignored). Only commit a reviewed, deterministic capture explicitly after a maintainer validates model/runtime pins; never commit model binaries or caches."
+  },
+  "note": "Vectors are intentionally absent in Phase 0: no google/embeddinggemma-2 INT8 CPU runtime/model cache is available in this checkout, and undeterministic captures must not be checked in. Deterministic hash/domain/dedup contract tests live in hash_contract.json and require no network or model."
+}
