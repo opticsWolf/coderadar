@@ -1,6 +1,6 @@
 # CodeRadar → OKFgraph Migration Plan (v0.17+)
 
-**Status:** Phases 0–4 implemented on `dev_okf`; release gated on OKFgraph 0.19.0 publication (crates.io)
+**Status:** Phases 0–4 implemented on `dev_okf`; OKFgraph 0.19.0 is published on crates.io and the committed `Cargo.lock` resolves it from the registry
 **Baseline:** CodeRadar `621ea6b` (`dev_okf`, v0.16.0) and OKFgraph **0.18.3** (Rust core, schema v10)  
 **Target:** CodeRadar **v0.17.0**, OKFgraph **0.19.0** (schema v11), `okf-ops/1` additive ops  
 **Companions:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`mutation-rollback-design.md`](mutation-rollback-design.md),
@@ -14,7 +14,7 @@
 | # | Decision | Consequence |
 |---|---|---|
 | 1 | **OKFgraph is the only durable database** | CodeRadar keeps no SQLite/Macrame store, no blob directory, no archive DB. It runs from an in-memory `ProjectedGraph` plus a disposable cache. |
-| 2 | **OKFgraph version floor:** prepare on **0.18.3** (`SCHEMA_VERSION = 10`), release the changes as **0.19.0** (`SCHEMA_VERSION = 11`) | CodeRadar pins `okfgraph = "=0.19.0"` with `default-features = false, features = ["client-blocking"]`; during integration a local `[patch.crates-io]` may point at the worker branch, never committed. |
+| 2 | **OKFgraph version floor:** prepare on **0.18.3** (`SCHEMA_VERSION = 10`), release the changes as **0.19.0** (`SCHEMA_VERSION = 11`) | CodeRadar pins `okfgraph = "=0.19.0"` with `default-features = false, features = ["client-blocking"]`; 0.19.0 is published on crates.io and the committed `Cargo.lock` resolves the registry package (a local `[patch.crates-io]` during integration was never committed). |
 | 3 | **One Git stack: `gix`** | Migrate all of `core_indexer/src/fs/git.rs` from `git2` to `gix`, and build `git_history.rs` on `gix`. Remove `git2` from `Cargo.toml`/`Cargo.lock`. Do not ship both. |
 | 4 | **Git owns history and bytes** | Committed trees, blobs, branches, tags, diffs and path history come from `.git` through `gix`. Delete the CodeRadar blob store, archive and history-ingest ledger. |
 | 5 | **Graph cache is a disposable file** | `.coderadar/cache/graph.bin` (`postcard`), never nodes/rows in OKFgraph and never a backup target. Missing, corrupt, or stale cache rebuilds cleanly. |
@@ -340,7 +340,7 @@ Port the existing CodeRadar contracts into `okfgraph` write boundary, using the 
 
 **Work**
 
-- Add dependency `okfgraph = { version = "=0.19.0", default-features = false, features = ["client-blocking"] }` (temporary local `[patch.crates-io]` while worker branch is unpublished; never commit the patch). Wrap it in a small module `core_indexer/src/okf/` exposing:
+- Add dependency `okfgraph = { version = "=0.19.0", default-features = false, features = ["client-blocking"] }` (now published on crates.io; the committed lock resolves the registry package and no `[patch.crates-io]` is committed). Wrap it in a small module `core_indexer/src/okf/` exposing:
   - discovery from `[okfgraph]` config (`db_path`/`url`, optional token file via OKFgraph client);
   - methods for every §5.3 op; typed error mapping (`OKF_UNAVAILABLE`, `BAD_VALUE`, …);
   - never opens/links the OKFgraph store.
@@ -497,7 +497,7 @@ Targeted Python tests during migration: `PYTHONUTF8=1 PYTHONPATH="D:/User/Docume
 
 | Risk | Mitigation |
 |---|---|
-| OKFgraph 0.19.0 unavailable while CodeRadar PR waits | Develop against local `[patch.crates-io]`; keep CodeRadar client calls behind `okf` module; merge OKFgraph release first, then pin exact crate. |
+| OKFgraph 0.19.0 unavailable while CodeRadar PR waits | Resolved: OKFgraph 0.19.0 is published on crates.io and the committed `Cargo.lock` resolves the registry package; no local `[patch.crates-io]` is committed. |
 | OKFgraph schema migration breaks existing v10 DBs | Transactional `migrate_v10_to_v11`, read-only refusal with remedy, fixture v10 DB test, backup instruction. |
 | `gix` feature/behavior gaps vs `git2` (blame, status, renames, unborn HEAD, SHA-256 repos) | Fixture parity tests before removing `git2`; keep explicit error mapping; remove `git2` only in final commit of Phase 2. |
 | Embedding runtime mismatch (`ort` rc.13 vs rc.15, tokenizers/C++ CRT, model download/offline) | Align versions with `embroider 0.17.1`; lockfile check; opt-in model test plus deterministic stub tests; CI cache/prefetch policy; CPU INT8 verified in tests. |
@@ -522,7 +522,7 @@ Targeted Python tests during migration: `PYTHONUTF8=1 PYTHONPATH="D:/User/Docume
 4. **CodeRadar Phase 2:** gix migration of `fs/git.rs` + `git_history.rs` + `postcard` cache; switch history reads off Macrame.
 5. **CodeRadar Phase 3:** port annotations/storage/graph persistence off `libsql`/`macrame-db`; switch embeddings to `embroider`/Gemma 2 INT8/512d/BLAKE3; delete removed deps.
 6. **CodeRadar Phase 4:** surface cleanup, docs, release/version bump, full gates and packaging.
-7. **Release:** OKFgraph 0.19.0 published first; CodeRadar v0.17.0 pins it exactly; verify `okf serve` + installed CodeRadar binary end-to-end on a fresh fixture and on this repository.
+7. **Release:** OKFgraph 0.19.0 published first (done); CodeRadar v0.17.0 pins it exactly with a registry-sourced lock; verify `okf serve` + installed CodeRadar binary end-to-end on a fresh fixture and on this repository.
 
 ---
 

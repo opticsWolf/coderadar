@@ -70,9 +70,9 @@ legacy store must be loaded.
   and restores foreign installs on `--force`/`--uninstall`, and refuses
   foreign files without `--force`.
 - **Release note.** The workspace pins `okfgraph = "=0.19.0"` with only the
-  `client-blocking` feature. Publication of OKFgraph 0.19.0 on crates.io
-  remains the external release prerequisite for regenerating a clean
-  registry-sourced `Cargo.lock`.
+  `client-blocking` feature. OKFgraph 0.19.0 is published on crates.io, and
+  the committed `Cargo.lock` resolves the registry package (source +
+  checksum) with no local path patch or `[patch.crates-io]` override.
 
 ## 0.16.0 (2026-11-14)
 

@@ -170,8 +170,9 @@ report in the worker message):
    mismatches as blockers rather than editing the OKFgraph repository.
 4. Only after the final exchange passes: Phase 1 may add
    `okfgraph = "=0.19.0"` with `default-features = false,
-   features = ["client-blocking"]` and a temporary local patch during
-   development (never committed). Phase 0 itself stays dependency-free.
+   features = ["client-blocking"]` (now published on crates.io and resolved
+   from the registry in `Cargo.lock`; no local patch is committed). Phase 0
+   itself stays dependency-free.
 
 ## Optional Gemma-2 INT8 CPU vector capture
 

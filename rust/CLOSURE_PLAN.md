@@ -100,9 +100,10 @@ No closure work remains.
   open-items, enrichment, provenance and vectors.
 
 Release note: OKFgraph 0.19.0 (`okfgraph = "=0.19.0"` with
-`default-features = false, features = ["client-blocking"]`) must be published
-to crates.io before the committed lock can be regenerated against the
-registry. Never commit a temporary `[patch.crates-io]` path override.
+`default-features = false, features = ["client-blocking"]`) is published on
+crates.io and the committed `Cargo.lock` resolves the registry package
+(source + checksum). Never commit a temporary `[patch.crates-io]` path
+override.
 
 ---
 
