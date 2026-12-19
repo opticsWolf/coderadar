@@ -527,6 +527,9 @@ pub struct MigrationReport {
     pub verified: usize,
     pub exported: usize,
     pub verified_bodies: usize,
+    /// Always `None`: migration reads the JSON export in place and never
+    /// renames, moves, or deletes the input. Legacy SQLite backups are a
+    /// manual pre-upgrade step documented in `docs/INSTALL.md`.
     pub backup: Option<std::path::PathBuf>,
     pub okfgraph_db: std::path::PathBuf,
     pub repo_id: String,
@@ -549,56 +552,18 @@ impl MigrationReport {
     }
 }
 
-/// Timestamp suffix safe for file names (`YYYYMMDDTHHMMSSffffffZ`).
-fn backup_stamp() -> String {
-    let now = crate::storage::now_iso8601();
-    now.chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect()
-}
-
-/// Move the old Macrame store aside to `<name>.pre-okf-<UTC>`, retaining it as
-/// a backup (never deleting it). Returns the backup path, or `None` when the
-/// source path did not exist.
-pub fn backup_old_store(old_store: &Path) -> Result<Option<std::path::PathBuf>, String> {
-    if !old_store.exists() {
-        return Ok(None);
-    }
-    let name = old_store
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("coderadar.db");
-    let stamp = backup_stamp();
-    let mut backup = old_store.with_file_name(format!("{name}.pre-okf-{stamp}"));
-    let mut suffix = 1u32;
-    while backup.exists() {
-        suffix += 1;
-        backup = old_store.with_file_name(format!("{name}.pre-okf-{stamp}-{suffix}"));
-    }
-    std::fs::rename(old_store, &backup)
-        .map_err(|error| format!("cannot move {} aside: {error}", old_store.display()))?;
-    // Move sidecars the same way if present so the old store stays usable as
-    // a backup.
-    for sidecar in ["-wal", "-shm"] {
-        let side = old_store.with_file_name(format!("{name}{sidecar}"));
-        if side.exists() {
-            let target = backup.with_file_name(format!(
-                "{}{sidecar}",
-                backup
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("coderadar.db")
-            ));
-            let _ = std::fs::rename(side, target);
-        }
-    }
-    Ok(Some(backup))
-}
+const LEGACY_SQLITE_REMEDY: &str =
+    "EngineError: annotation migration source {path} is a legacy SQLite store; \
+CodeRadar no longer opens old stores. In the previous v0.16 install, export annotations with \
+`coderadar export-annotations --out annotations.json` (and keep a backup copy of the old \
+`.coderadar/store/coderadar.db` plus its -wal/-shm sidecars if desired), then re-run \
+`coderadar migrate annotations --export annotations.json --okfgraph <db>`";
 
 /// One-time migration: read a pre-exported `coderadar.annotations.v1` JSON
-/// document (or the existing `coderadar.annotations.v1` export returned by
-/// OKFgraph/CodeRadar), import it into OKFgraph, verify read-back counts and
-/// bodies, and retain a legacy SQLite store beside it as a timestamped backup.
+/// document, import it into OKFgraph, verify read-back counts, bodies,
+/// intervals and identities. The JSON source is read in place and is never
+/// renamed, moved, or modified; legacy SQLite stores are refused explicitly
+/// (back them up manually before upgrading, per `docs/INSTALL.md`).
 ///
 /// `on_conflict` is `"skip"` (default for repeat runs) or `"replace"`.
 pub fn migrate_annotations(
@@ -611,21 +576,33 @@ pub fn migrate_annotations(
     }
     if !source.is_file() {
         return Err(format!(
-            "EngineError: annotation migration source {} does not exist",
+            "EngineError: annotation export source {} does not exist (expected a pre-exported coderadar.annotations.v1 JSON document)",
             source.display()
         ));
     }
-    let text = std::fs::read_to_string(source).map_err(|error| {
+    let bytes = std::fs::read(source).map_err(|error| {
         format!(
             "EngineError: cannot read annotation export {}: {error}",
             source.display()
         )
     })?;
-    let document: ann::ExportFile = serde_json::from_str(&text).map_err(|error| {
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return Err(LEGACY_SQLITE_REMEDY.replace("{path}", &source.display().to_string()));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
         format!(
             "EngineError: annotation migration {} must be a pre-exported \
-             coderadar.annotations.v1 JSON document (old SQLite stores are no longer \
-             opened by the runtime): {error}",
+             coderadar.annotations.v1 JSON document (legacy SQLite stores are no \
+             longer opened by the runtime)",
+            source.display()
+        )
+    })?;
+    let document: ann::ExportFile = serde_json::from_str(text).map_err(|error| {
+        format!(
+            "EngineError: annotation migration {} must be a pre-exported \
+             coderadar.annotations.v1 JSON document (legacy SQLite stores are no longer \
+             opened by the runtime; export from a v0.16 install with `coderadar \
+             export-annotations --out annotations.json`): {error}",
             source.display()
         )
     })?;
@@ -713,15 +690,6 @@ pub fn migrate_annotations(
             report.verified, report.imported
         ));
     }
-    let backup = if source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".json"))
-    {
-        None
-    } else {
-        backup_old_store(source)?
-    };
     Ok(MigrationReport {
         rows: report.rows,
         versions: report.versions,
@@ -730,7 +698,8 @@ pub fn migrate_annotations(
         verified: report.verified,
         exported,
         verified_bodies,
-        backup,
+        // Input is read in place: never renamed, moved, or deleted.
+        backup: None,
         okfgraph_db: bridge.db_path().map(Path::to_path_buf).unwrap_or_default(),
         repo_id: bridge.repo().to_string(),
     })
@@ -950,12 +919,66 @@ mod tests {
             other => panic!("unexpected {other}"),
         });
         let bridge = bridge_with_stub("repo-1", transport).with_db_path("/tmp/okfgraph.db");
+        let original = std::fs::read(&export_path).unwrap();
         let report = migrate_annotations(&export_path, &bridge, "skip").unwrap();
         assert_eq!(report.rows, 1);
         assert_eq!(report.imported, 1);
         assert_eq!(report.verified_bodies, 1);
+        assert_eq!(report.backup, None);
         assert_eq!(report.okfgraph_db.to_string_lossy(), "/tmp/okfgraph.db");
         assert_eq!(report.repo_id, "repo-1");
+        // The JSON export is read in place and never renamed or moved.
+        assert_eq!(std::fs::read(&export_path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "migration must not leave backup files or move the export"
+        );
+    }
+
+    #[test]
+    fn migration_keeps_non_json_named_export_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let export_path = dir.path().join("annotations.export");
+        let document = json!({
+            "format": "coderadar.annotations.v1",
+            "exported_at": "2026-02-04T00:00:00.000000Z",
+            "rows": []
+        });
+        std::fs::write(&export_path, serde_json::to_string(&document).unwrap()).unwrap();
+        let transport = StubTransport::new(move |op, _params| match op {
+            "annotations_import" => {
+                Ok(json!({"rows": 0, "versions": 0, "imported": 0, "skipped": [], "verified": 0}))
+            }
+            "annotations_export" => Ok(document.clone()),
+            other => panic!("unexpected {other}"),
+        });
+        let bridge = bridge_with_stub("repo-1", transport);
+        let report = migrate_annotations(&export_path, &bridge, "skip").unwrap();
+        assert_eq!(report.backup, None);
+        assert!(
+            export_path.exists(),
+            "source must not be renamed as a backup"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn migration_refuses_legacy_sqlite_with_export_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("coderadar.db");
+        std::fs::write(&old_path, b"SQLite format 3\0fixture").unwrap();
+        let transport = StubTransport::new(|_op, _params| Ok(Value::Null));
+        let bridge = bridge_with_stub("repo-1", transport);
+        let error = migrate_annotations(&old_path, &bridge, "skip").unwrap_err();
+        assert!(error.contains("legacy SQLite store"), "{error}");
+        assert!(
+            error.contains("export-annotations --out annotations.json"),
+            "{error}"
+        );
+        assert!(error.contains("backup copy"), "{error}");
+        assert!(error.contains("--export annotations.json"), "{error}");
+        assert!(old_path.exists());
     }
 
     #[test]
@@ -967,6 +990,7 @@ mod tests {
         let bridge = bridge_with_stub("repo-1", transport);
         let error = migrate_annotations(&old_path, &bridge, "skip").unwrap_err();
         assert!(error.contains("JSON document"), "{error}");
+        assert!(error.contains("export-annotations"), "{error}");
         assert!(old_path.exists());
     }
 }

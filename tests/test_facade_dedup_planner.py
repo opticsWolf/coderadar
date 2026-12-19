@@ -16,11 +16,11 @@ def module(name: str):
 
 
 def test_content_hash_matches_the_blake3_embed_body_rule() -> None:
-    from coderadar.embedding._blake3 import derive_key_hex
+    from coderadar.embedding._blake3 import _derive_key_hex
 
     dedup = module("embedding.dedup")
     data = b"def greet():\n    return 1\n"
-    expected = derive_key_hex("coderadar.embed_body.v1", data)
+    expected = _derive_key_hex("coderadar.embed_body.v1", data)
     assert len(expected) == 64
     assert dedup.compute_content_hash(data) == expected
 

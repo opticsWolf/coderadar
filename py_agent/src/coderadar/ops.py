@@ -24,67 +24,63 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
-    "OPERATIONS",
-    "SEARCH_KINDS",
-    "TRAVERSE_DIRECTIONS",
-    "ContentUnavailable",
-    "EngineError",
-    "InvalidRequest",
-    "MissingDependency",
-    "MutationFailed",
-    "NoEmbeddings",
-    "NoExtension",
-    "NoIndex",
-    "NotFound",
-    "OpError",
-    "affected",
-    "archive",
-    "as_of",
-    "backfill_commit_index",
-    "backfill_commit_messages",
-    "blob_get",
-    "branches",
-    "callees",
-    "callers",
-    "canonical_entity_id",
-    "canonical_file_path",
-    "changes_between",
-    "compute_embeddings",
-    "create_entity",
-    "dead_code",
-    "diagnose",
-    "display_file",
-    "explore",
-    "find_clones",
-    "find_entity",
-    "find_scaffolding",
-    "friendly_entity_id",
-    "get_smells",
-    "history_of",
-    "ingest_status",
-    "module_children",
-    "node",
-    "normalize_query_spelling",
-    "open_items",
-    "parse_names",
-    "query",
-    "read_source",
-    "reindex",
-    "rename",
-    "render_entity_code",
-    "replace_body",
-    "resolve",
-    "resolve_names",
-    "search",
-    "search_similar",
-    "search_symbols",
-    "stale_files",
-    "status",
-    "suggest_entities",
-    "traverse",
-    "update_file",
-    "update_signature",
-    "verify_history",
+    'OPERATIONS',
+    'SEARCH_KINDS',
+    'TRAVERSE_DIRECTIONS',
+    'ContentUnavailable',
+    'EngineError',
+    'InvalidRequest',
+    'MissingDependency',
+    'MutationFailed',
+    'NoEmbeddings',
+    'NoExtension',
+    'NoIndex',
+    'NotFound',
+    'OpError',
+    'affected',
+    'as_of',
+    'blob_get',
+    'branches',
+    'callees',
+    'callers',
+    'canonical_entity_id',
+    'canonical_file_path',
+    'changes_between',
+    'compute_embeddings',
+    'create_entity',
+    'dead_code',
+    'diagnose',
+    'display_file',
+    'explore',
+    'find_clones',
+    'find_entity',
+    'find_scaffolding',
+    'friendly_entity_id',
+    'get_smells',
+    'history_of',
+    'module_children',
+    'node',
+    'normalize_query_spelling',
+    'open_items',
+    'parse_names',
+    'query',
+    'read_source',
+    'reingest_merged_commits',
+    'reindex',
+    'rename',
+    'render_entity_code',
+    'replace_body',
+    'resolve',
+    'resolve_names',
+    'search',
+    'search_similar',
+    'search_symbols',
+    'stale_files',
+    'status',
+    'suggest_entities',
+    'traverse',
+    'update_file',
+    'update_signature',
 ]
 
 #: Every shared operation, by its one name. The MCP tool is
@@ -93,17 +89,39 @@ __all__ = [
 #: server switches projects, the CLI takes ``-C``, and a `CodeGraph` is
 #: bound to the project it was loaded for.
 OPERATIONS = (
-    "explore", "node", "search", "affected", "resolve", "query",
-    "search_similar", "search_hybrid", "compute_embeddings", "module_children", "as_of",
-    "verify_history",
-    "ingest_status",
-    "changes_between",
-    "annotations_on", "comments_on", "annotation_history", "comment_history",
-    "open_items",
-    "traverse", "get_smells", "dead_code", "find_clones", "find_scaffolding",
-    "replace_body", "update_signature", "rename", "create_entity",
-    "reindex", "update_file", "status", "set_project",
-    "callers", "callees", "diagnose",
+    'explore',
+    'node',
+    'search',
+    'affected',
+    'resolve',
+    'query',
+    'search_similar',
+    'search_hybrid',
+    'compute_embeddings',
+    'module_children',
+    'as_of',
+    'changes_between',
+    'annotations_on',
+    'comments_on',
+    'annotation_history',
+    'comment_history',
+    'open_items',
+    'traverse',
+    'get_smells',
+    'dead_code',
+    'find_clones',
+    'find_scaffolding',
+    'replace_body',
+    'update_signature',
+    'rename',
+    'create_entity',
+    'reindex',
+    'update_file',
+    'status',
+    'set_project',
+    'callers',
+    'callees',
+    'diagnose',
 )
 
 
@@ -637,57 +655,6 @@ def blob_get(digest: str) -> bytes | None:
             raise InvalidRequest(str(e)) from None
         raise EngineError(str(e)) from None
     return None if raw is None else bytes(raw)
-
-
-def archive(cutoff: str | None = None) -> dict:
-    """One archive session (§3.4, DR-25): move cold blobs + old ledger rows.
-
-    `cutoff` is a Macrame canonical UTC stamp: blobs last put before it
-    and named by no hot log entry move to `cold.blobs` (the
-    `<store-stem>_archive.db` sibling). Omitted → the file-based default
-    `[retention] archive_after_days` from `./.coderadar.toml` (cwd is the
-    project root in every entered flow). No TOML value → `InvalidRequest`;
-    garbage → `InvalidRequest`.
-
-    Returns `{links_archived, concepts_archived, log_entries_archived,
-    horizon, blobs_archived, blobs_restored, blob_scan_bytes, cutoff}`.
-    Reads never break: `blob_get` falls back to cold, and hot entries
-    naming cold-only blobs copy them back (`blobs_restored`). Backup is
-    the hot+cold pair — see `docs/store-and-retention.md`.
-    """
-    if cutoff is None:
-        cutoff = _retention_cutoff()
-    try:
-        from coderadar._core import archive as _archive
-        report = _archive(cutoff)
-    except ImportError as e:
-        raise NoExtension(str(e)) from None
-    except ValueError as e:  # garbage cutoff
-        raise InvalidRequest(str(e)) from None
-    except RuntimeError as e:
-        if "stored graph" in str(e):
-            raise InvalidRequest(str(e)) from None
-        raise EngineError(str(e)) from None
-    return dict(report)
-
-
-def _retention_cutoff() -> str:
-    """Cutoff stamp from `[retention] archive_after_days`, or raise."""
-    from datetime import datetime, timedelta, timezone
-    try:
-        from coderadar.config import load_config
-        days = load_config(Path.cwd()).retention.archive_after_days
-    except Exception as e:  # noqa: BLE001 - broken TOML is InvalidRequest
-        raise InvalidRequest(f"cannot read [retention] from .coderadar.toml: {e}") from None
-    if days is None:
-        raise InvalidRequest(
-            "no archive cutoff: pass cutoff=... or set "
-            "[retention] archive_after_days in .coderadar.toml"
-        )
-    if days < 0:
-        raise InvalidRequest(f"[retention] archive_after_days is negative: {days}")
-    stamp = datetime.now(timezone.utc) - timedelta(days=days)
-    return stamp.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def read_source(entity: dict) -> str | None:
@@ -1334,168 +1301,6 @@ def as_of(timestamp: str, query: str = "", symbols: Sequence[str] | None = None,
     }
 
 
-def _sample_generations(stamps: list[str], n: int) -> list[str]:
-    """`n` stamps spread evenly across `stamps`, both ends always included.
-
-    A reader will conclude coverage is uniform when it is a step function
-    (it is a step function on real stores), so a sample that drops an end
-    is a lie by omission. Port of the `verify_history` prototype's rule.
-    """
-    if n <= 0 or len(stamps) <= n:
-        return list(stamps)
-    if n == 1:
-        return [stamps[-1]]
-    step = (len(stamps) - 1) / (n - 1)
-    picked = {round(i * step) for i in range(n)} | {0, len(stamps) - 1}
-    return [stamps[i] for i in sorted(picked)]
-
-
-def verify_history(from_ts: str | None = None, to_ts: str | None = None,
-                   generations: int = 25, all: bool = False,
-                   branch: str = "main", offenders: int = 10,
-                   max_generations: int | None = None,
-                   *, graph: Any = None) -> dict:
-    """Per-generation byte coverage of the ledger (P1, DR-36).
-
-    For every sampled recorded generation: what fraction of the files the
-    ledger describes at T can actually have their bytes reconstructed.
-    Returns the prototype's report shape as the contract (see
-    `scripts/verify_history.py`): ``{"store", "root", "branch",
-    "window", "total_generations", "sampled", "offenders_per_outcome",
-    "generations": [{timestamp, modules, counts, offenders}], "totals",
-    "byte_coverage_pct", "distinct_digests", "offender_sample",
-    "offender_distinct"}``. One fetch-and-re-hash per *distinct* digest,
-    not per occurrence: the address is the identity.
-
-    Outcomes per (generation, module): ``ok`` (bytes resolve, SHA-256
-    matches), ``no_digest`` (described at T, no blob — skipped, excluded,
-    oversize, disabled, or a pre-blob generation), ``unresolvable`` (bytes
-    gone), ``digest_mismatch`` (corruption), ``digest_malformed`` (not 64
-    lowercase hex: invisible to the archive's reference scan, so the bytes
-    were reclaimable — a different incident from bytes gone missing).
-
-    `branch` scopes listings AND folds (P4, DR-40): generations, the
-    ever-universe, and every per-generation batch fold on the lineage, so a
-    branch sweep sees the lineage's own divergent bytes.
-    `generations` samples evenly with both window ends always included;
-    `all` sweeps every generation in the window. `max_generations` caps the
-    sweep (the MCP tool passes one — a blind agent must not be handed a
-    6,442-fold bill; Q-4). A window with no recorded generations is an
-    `InvalidRequest`, as is a garbage stamp or an inverted window.
-    """
-    _require_index()
-    if generations is True or generations is False or not isinstance(generations, int) \
-            or generations < 1:
-        raise InvalidRequest(
-            f"generations must be a positive integer, got {generations!r}.")
-    if not isinstance(offenders, int) or isinstance(offenders, bool) or offenders < 0:
-        raise InvalidRequest(f"offenders must be a non-negative integer, got {offenders!r}.")
-    try:
-        from coderadar._core import normalize_timestamp as _normalize_ts
-        from coderadar._core import recorded_generations as _generations
-        from coderadar._core import source_refs_at as _refs_at
-        from coderadar._core import visible_module_concept_ids as _ever_ids
-        lo = _normalize_ts(from_ts) if from_ts else None
-        hi = _normalize_ts(to_ts) if to_ts else None
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    if lo is not None and hi is not None and lo > hi:
-        raise InvalidRequest(
-            f"empty window: from {from_ts!r} sorts after to {to_ts!r} once normalized.")
-    try:
-        stamps = _generations(lo, hi, branch)
-        ever = _ever_ids(branch)
-    except ValueError as e:  # unknown lineage (ancestry lookup refuses)
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    if not stamps:
-        raise InvalidRequest(
-            "no recorded generations in that window"
-            + (f" for branch {branch!r}" if branch != "main" else "")
-            + "; the ledger has nothing to verify there.")
-    picked = list(stamps) if all else _sample_generations(stamps, generations)
-    if max_generations is not None and len(picked) > max_generations:
-        raise InvalidRequest(
-            f"{len(picked)} generations exceed max_generations={max_generations}; "
-            "sample with a smaller generations count or a narrower window.")
-    g = graph or _graph()
-    root = getattr(g, "_root", None) or os.getcwd()
-    db_path = getattr(g, "_db_path", None) or ".coderadar/cache/graph.bin"
-    db = Path(db_path)
-    store = str((Path(root) / db).resolve() if not db.is_absolute() else db.resolve())
-    verdicts: dict[str, str] = {}
-
-    def check_digest(digest: str) -> str:
-        cached = verdicts.get(digest)
-        if cached is not None:
-            return cached
-        try:
-            raw = blob_get(digest)
-        except InvalidRequest:
-            verdict = "digest_malformed"
-        else:
-            if raw is None:
-                verdict = "unresolvable"
-            elif hashlib.sha256(raw).hexdigest() != digest:
-                verdict = "digest_mismatch"
-            else:
-                verdict = "ok"
-        verdicts[digest] = verdict
-        return verdict
-
-    gens = []
-    offender_all: dict[str, set[str]] = {}
-    for ts in picked:
-        try:
-            batch = _refs_at(ever, ts, branch)
-        except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-            raise EngineError(str(e)) from None
-        described = {
-            entity_id: ref.get("digest") or None
-            for entity_id, ref in batch["refs"].items()
-        }
-        counts: dict[str, int] = {}
-        full: dict[str, list[str]] = {}
-        for entity_id, digest in described.items():
-            outcome = "no_digest" if not digest else check_digest(digest)
-            counts[outcome] = counts.get(outcome, 0) + 1
-            if outcome != "ok":
-                full.setdefault(outcome, []).append(entity_id)
-                offender_all.setdefault(outcome, set()).add(entity_id)
-        # The counts above come from the full lists first; the cap below
-        # never changes a number — only how many examples travel with it.
-        gens.append({
-            "timestamp": ts,
-            "modules": len(described),
-            "counts": counts,
-            "offenders": {k: v[:offenders] for k, v in full.items()},
-        })
-    totals: dict[str, int] = {}
-    for gen in gens:
-        for outcome, n in gen["counts"].items():
-            totals[outcome] = totals.get(outcome, 0) + n
-    covered = totals.get("ok", 0)
-    total_files = sum(totals.values())
-    return {
-        "store": store,
-        "root": str(Path(root).resolve()),
-        "branch": branch,
-        "window": [stamps[0], stamps[-1]],
-        "total_generations": len(stamps),
-        "sampled": len(picked),
-        "offenders_per_outcome": offenders,
-        "generations": gens,
-        "totals": totals,
-        "byte_coverage_pct": round(covered / total_files * 100, 2) if total_files else 0.0,
-        "distinct_digests": len(verdicts),
-        "offender_sample": {k: sorted(v)[:offenders] for k, v in offender_all.items()},
-        "offender_distinct": {k: len(v) for k, v in offender_all.items()},
-    }
-
-
 HISTORY_OF_CONTRACT_KEYS = ("file", "versions", "count")
 HISTORY_OF_VERSION_KEYS = (
     "digest", "valid_from", "valid_to", "open",
@@ -2031,122 +1836,6 @@ def import_annotations(source: str | Path | dict, *,
     return report
 
 
-def ingest_history(repo: str | Path, branch: str = "main",
-                   from_sha: str | None = None, dry_run: bool = False,
-                   lineage: str | None = None, parent_ref: str = "main",
-                   *, to_sha: str | None = None,
-                   store_path: str | Path | None = None,
-                   graph: Any = None) -> dict:
-    """Commit-driven history ingest into the trunk or a branch lineage
-    (P5a.3/P5a.4, DR-41).
-
-    Per commit, in topological order: blob puts for the changed files,
-    one stamped flush (entity concepts + entity cuts + spine + the commit
-    concept), scoped edge persistence on the trunk (branches persist no
-    edges - cross-lineage relations are deferred, not smuggled), and a
-    lineage-scoped sweep, then the ``kv`` cursor advance that makes an
-    interrupted ingest resumable. Returns the report as the contract::
-    ``{"branch", "lineage", "fork_point", "from", "head",
-    "dry_run", "commits_ingested", "commits_skipped":
-    [{"sha", "reason"}], "files_parsed",
-    "files_failed": [{"sha", "path", "reason"}], "files_excluded",
-    "blobs_stored", "blobs_deduped", "stamps_nudged",
-    "adoptions": [{"sha", "path", "reason"}],
-    "commits_adopted_concepts", "inherited_cuts",
-    "ghost_commits", "generation", "superseded", "trunk_synced",
-    "elapsed_secs"}``. ``fork_point`` is the branch lineage's fork commit
-    (``None`` on the trunk).
-
-    Two shapes of moved history (P5b.6): a branch whose cursor left its
-    history — a rebase, a force-push, a rewritten commit — takes a new
-    lineage generation (``{branch}#{n}``), reported as ``generation`` +
-    ``superseded`` and resolved by name from then on; the old generation
-    stays readable, its shas included. A rewritten *trunk* refuses with
-    ``TrunkRewritten`` (no generation repairs it — rebuild the store from
-    git), and a branch whose tip has moved onto the trunk's own chain
-    refuses with ``BranchNowMerged`` (D-6 c: that name is an address now,
-    and an empty generation would answer nothing).
-
-    ``lineage`` defaults to the git branch name: ``branch="main"``
-    ingests the trunk, any other branch forks (or resumes) its own
-    lineage. Only an explicit ``lineage="main"`` with a non-main git
-    branch is refused — branch content is not trunk history.
-    ``parent_ref`` (default ``"main"``) is the trunk ref the fork point
-    is computed against.
-
-    The store is ``store_path``, else the given graph's database.
-    There is deliberately no cwd default: the op creates a commit-time
-    store when the path is missing, and creating one by accident is the
-    mistake this signature refuses to make. A store file that already
-    exists without the commit-time flag is refused (INV-12, legacy
-    index-now) — ingest into a fresh path instead. ``from_sha`` is an
-    exclusive window start (``None`` resumes from the cursor; a
-    ``from_sha`` that is not the cursor is refused (INV-10); a first
-    branch run starts at the fork, never mid-branch). ``dry_run``
-    plans without writing anything, including no store creation and no
-    fork.
-
-    ``to_sha`` turns the run into a **backfill window** (P5b.5,
-    INV-10'): every commit after ``from_sha`` and strictly before
-    ``to_sha``, walked forward and written as closed intervals that abut
-    the belief already recorded from ``to_sha`` on. ``to_sha`` must be
-    this lineage's belief start (``report["belief_start"]``) — windows
-    are newest-first contiguous chunks, so the next chunk's ``to_sha`` is
-    this chunk's first commit, and ``from_sha=None`` reaches the root. A
-    window moves no cursor, stamp, tip or horizon, writes no edges and
-    runs no sweep; it reports ``window: {"from", "to", "commits",
-    "edges_skipped"}`` and updates ``belief_start`` to the window's first
-    commit. The whole point is the pair of assertions Doctrine VIII
-    states: a history ingested as contiguous chunks newest-first answers
-    every commit's **valid axis** identically to one in-order ingest,
-    with the recorded axis differing exactly where the chunk order
-    differed.
-
-    ``adoptions`` (macrame-db 0.22.0, D-315): a merge file whose
-    module id was minted on the merging lineage is an ADOPTED first
-    version - the trunk mints its own from the merge's bytes,
-    auditable here instead of a failure; ``commits_adopted_concepts``
-    counts the ids so minted, and ``inherited_cuts`` counts the
-    branch's own module cuts of inherited files it deleted
-    (entities retire in the sweep; only the module cut rides the
-    commit's bulk).
-
-    No MCP tool in the first release: a long, writing, migration-grade
-    op an agent must not call without knowing that.
-    """
-    if not repo or not str(repo).strip():
-        raise InvalidRequest("Please provide a repository path.")
-    if not branch or not str(branch).strip():
-        raise InvalidRequest("Please provide a git branch (e.g. 'main').")
-    if not parent_ref or not str(parent_ref).strip():
-        raise InvalidRequest("Please provide a parent ref (default 'main').")
-    if store_path is None and graph is not None:
-        store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "ingest_history needs a store_path (or a graph carrying one): "
-            "it creates a commit-time store when the path is missing.")
-    try:
-        from coderadar._core import ingest_history as _ingest
-        raw = _ingest(str(store_path), str(repo), str(branch),
-                      str(from_sha) if from_sha is not None else None,
-                      bool(dry_run),
-                      str(lineage) if lineage is not None else None,
-                      str(parent_ref),
-                      str(to_sha) if to_sha is not None else None)
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    try:
-        import json as _json
-        return dict(_json.loads(raw))
-    except Exception as e:  # noqa: BLE001 - a corrupt report is an engine bug
-        raise EngineError(f"ingest_history returned unparseable JSON: {e}") from None
-
-
 def sync_git(repo: str | Path, *, store_path: str | Path | None = None,
              graph: Any = None, parent_ref: str = "main",
              catch_up: bool = True, source: str = "watch") -> dict:
@@ -2266,26 +1955,16 @@ def sync_git(repo: str | Path, *, store_path: str | Path | None = None,
         _write_marks(str(store_path), None, None, "{}")
         return report
 
-    # 1. Commit sync. Trunk first: every branch's fork point is computed
-    # against it, and a branch's own ingest reads the trunk's rows.
-    trunk_tip = next(
-        (b["tip"] for b in branches if b["name"] == parent_ref), head["sha"])
-
-    def _ingest(name: str) -> dict | None:
-        try:
-            done = ingest_history(repo_s, name, parent_ref=str(parent_ref),
-                                  store_path=store_path)
-        except (InvalidRequest, EngineError) as e:
-            report["refusals"].append({"branch": name, "reason": str(e)})
-            return None
-        if done.get("commits_ingested"):
-            report["ingested"].append({
-                "branch": name,
-                "lineage": done.get("lineage"),
-                "commits_ingested": done["commits_ingested"],
-                "generation": done.get("generation"),
-            })
-        return done
+    def _ingest(name: str):
+        report["refusals"].append({
+            "branch": name,
+            "reason": (
+                "ingest_history is unavailable: the Macrame commit-time "
+                "ledger was removed in Phase 3; Git history reads are "
+                "served by the Git-backed history path"
+            ),
+        })
+        return None
 
     _ingest(str(parent_ref))
     # D-6 c: a branch with commits of its own is a lineage; local names win
@@ -2518,219 +2197,16 @@ def reingest_merged_commits(repo: str | Path, branch: str = "main",
         raise EngineError(f"reingest_merged_commits returned unparseable JSON: {e}") from None
 
 
-def backfill_commit_index(branch: str = "main",
-                            *, store_path: str | Path | None = None,
-                            graph: Any = None) -> dict:
-    """Rebuild one lineage's horizon + commit index from the ledger (P5b.3a).
-
-    The pre-phase store's repair, and the first import's inline finish:
-    every commit's completion instant (``coderadar.commit_done.{lineage}.{sha}``),
-    the horizon (``coderadar.horizon.{lineage}``), and the D-7 format flag —
-    all recomputed from the ``commit:{sha}`` rows and the ledger's recorded
-    stamps. Returns the auditable ``{"lineage", "horizon",
-    "commits_indexed"}``. ``branch`` routes like ``ingest_history``
-    (anything but ``"main"`` is its own lineage). The store is
-    ``store_path``, else the given graph's database.
-
-    No MCP tool in the first release: a writing, migration-grade op an
-    agent must not call without knowing that.
-    """
-    if not branch or not str(branch).strip():
-        raise InvalidRequest("Please provide a lineage branch (e.g. 'main').")
-    if store_path is None and graph is not None:
-        store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "backfill_commit_index needs a store_path (or a graph carrying one).")
-    try:
-        from coderadar._core import backfill_commit_index as _backfill
-        raw = _backfill(str(store_path), str(branch))
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    try:
-        import json as _json
-        return dict(_json.loads(raw))
-    except Exception as e:  # noqa: BLE001 - a corrupt report is an engine bug
-        raise EngineError(f"backfill_commit_index returned unparseable JSON: {e}") from None
-
-
-def ingest_status(*, store_path: str | Path | None = None,
-                  graph: Any = None) -> dict:
-    """What the store records about its own ingest (P9, Q-10).
-
-    The read-only half of the ingest report, and the answer to Q-10 ("the
-    report, never the write"): per name and per lineage, the cursor
-    (`ingest.head`), the stamp, the horizon, the tip the name points at, the
-    generation, how many commit concepts the lineage holds and how many
-    completion marks exist. ``completions < commits`` means an interrupted
-    run or a pre-horizon store — ``backfill_commit_index`` is the repair.
-    ``address_only`` marks a name that only ever pointed at a commit another
-    lineage holds (D-6 c).
-
-    Deliberately absent: ghost commits (a fact about one run, not about the
-    store) and coverage (``verify_history``'s question, asked per
-    generation). ``format`` is the store's declared stamping mode and is
-    ``None`` on an analyze-only store. The store is ``store_path``, else the
-    given graph's database.
-    """
-    if store_path is None and graph is not None:
-        store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "ingest_status needs a store_path (or a graph carrying one).")
-    # A read must not create a store: the engine's open does, so check first.
-    if not Path(store_path).exists():
-        raise InvalidRequest(
-            f"no store at {store_path} — ingest a branch's history first.")
-    try:
-        from coderadar._core import store_status as _status
-        raw = _status(str(store_path))
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    try:
-        import json as _json
-        return dict(_json.loads(raw))
-    except Exception as e:  # noqa: BLE001 - a corrupt report is an engine bug
-        raise EngineError(f"ingest_status returned unparseable JSON: {e}") from None
-
-
-def _lineage_plan(repo_s: str, branches: list[str] | None,
-                  parent_ref: str) -> tuple[list[str], dict[str, str]]:
-    """The lineages a full history build ingests, and the names that are
-    only addresses (D-6 c, P5b.6).
-
-    One lineage per distinct tip the trunk's first-parent chain does not
-    already hold; every other name is an address whose tip some lineage
-    holds. An explicit list is honored as given, except the trunk is
-    prepended when present and missing. Shared by the migration and the
-    rebuild so the selection law lives in one place.
-    """
-    try:
-        from coderadar._core import branch_plan as _branch_plan
-        from coderadar._core import list_branches as _list_branches
-        listed = list(_list_branches(repo_s))
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    # The plan needs a resolvable trunk; a repository without one refuses
-    # below with a message that says what to do, not a git error.
-    plan: list[dict] = []
-    if "main" in listed:
-        try:
-            plan = list(_branch_plan(repo_s, parent_ref))
-        except ValueError as e:
-            raise InvalidRequest(str(e)) from None
-        except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-            raise EngineError(str(e)) from None
-    addresses: dict[str, str] = {}
-    if branches is None:
-        if "main" not in listed:
-            raise InvalidRequest(
-                "repository has no 'main' branch: pass branches=[...] explicitly "
-                f"(local branches: {listed or ['(none)']}).")
-        # D-6 c: one lineage per distinct tip that the trunk's chain does
-        # not already hold; every other name is an address. Local spelling
-        # wins a tie (a remote-tracking name is the same branch seen from
-        # elsewhere, and two lineages for one tip would trip
-        # cross-lineage-id).
-        chosen: dict[str, str] = {}
-        for entry in sorted(plan, key=lambda e: (e["name"].count("/"), e["name"])):
-            if entry["name"] == "main":
-                continue
-            if entry["merged"] or entry["tip"] in chosen:
-                addresses[entry["name"]] = entry["tip"]
-                continue
-            chosen[entry["tip"]] = entry["name"]
-        ordered = ["main", *chosen.values()]
-    else:
-        ordered = list(branches)
-        if not ordered:
-            raise InvalidRequest("branches=[...] is empty: nothing to build.")
-        if "main" in listed and "main" not in ordered:
-            ordered.insert(0, "main")
-        wanted = set(ordered)
-        for entry in plan:
-            if entry["name"] not in wanted:
-                addresses[entry["name"]] = entry["tip"]
-    return ordered, addresses
-
-
 def migrate_to_commit_time(repo: str | Path, store: str | Path,
                             branches: list[str] | None = None,
                             parent_ref: str = "main",
                             embed: bool = True, verify: bool = True) -> dict:
-    """Build a commit-time store from a repository's git history (P5a.5, DR-41).
+    """Legacy commit-time migration; unavailable after the OKFgraph cutover.
 
-    A *new* store (P5-D4): the pre-migration store is left untouched and
-    stays the only record of what CodeRadar believed before the migration.
-    Per branch, oldest first: the trunk (``main``) through
-    ``ingest_history``, then each branch onto its own lineage — then one
-    ``compute_embeddings`` pass over the final state (H-19: embedding
-    every historical generation would dominate the project and buy a
-    vector index over text nobody searches), and a ``verify_history``
-    sweep per branch when asked.
-
-    ``branches`` defaults to the D-6 c selection (P5b.6): the trunk first,
-    then every local or remote-tracking branch whose tip is *not* already on
-    an ingested lineage's first-parent chain — one lineage per tip, local
-    spelling preferred. Every other name is an **address** (its tip is a
-    commit some lineage holds): it gets no lineage, no fork, and no
-    `cross-lineage-id`, and `report["addresses"]` names its tip so reads can
-    resolve it through the commit index. An explicit list is honored as
-    explicit list is honored as given, except the trunk is prepended when
-    the repository has one and it is missing — forks compute against the
-    parent ref and branch reads fall back to trunk rows, so a migration
-    without trunk data is hollow by construction. A repository with no
-    trunk refuses (pass an explicit list — but without a parent ref the
-    forks cannot compute, so say what you mean). Explicit names that are
-    addresses are ingested as lineages when asked for: an explicit list is
-    a statement about what the caller wants, not a selection guess.
-
-    The op is idempotent per branch: every branch ingest resumes from its
-    ``kv`` cursor, so re-running a migration finishes it (completed
-    branches no-op, the embeddings pass and the verification run again).
-    A failed embeddings pass therefore fails the migration *after* the
-    history is safely ingested — fix the backend and re-run. Pass
-    ``embed=False`` to skip the vector pass (branch-unique content then
-    stays unembedded: the one pass covers the trunk-tip final state) and
-    ``verify=False`` to skip the coverage sweep.
-
-    After the branches, the merge-commit heal runs once over the trunk
-    (K8) and its report comes back under ``merge_heal`` — every merge
-    commit the in-store walk can name, adopted for ids the trunk spine
-    never claimed. It is a re-walk, not new history: its numbers are
-    not folded into the migration totals.
-
-    Returns the report as the contract:: ``{"repo", "store",
-    "parent_ref", "branches", "branch_reports": {branch: report},
-    "commits_ingested", "commits_skipped", "files_failed",
-    "addresses": {name: tip}, "addresses_recorded",
-    "merge_heal": report | None, "embeddings",
-    "verify": {branch: coverage} | None,
-    "elapsed_secs"}``. As a side effect the migrated store is loaded as
-    the process-global graph (the embeddings pass and the verification
-    need it) — a library caller holding another graph should reload
-    afterwards.
-
-    No MCP tool: like ``ingest_history``, a long, writing, migration-grade
-    op an agent must not call without knowing that (the H-13 shape).
-    Refusals (bad repository, unknown branch, legacy store, out-of-order
-    history) are ``InvalidRequest``; infrastructure failures are
-    ``EngineError``.
+    The commit-time Macrame ledger was removed in Phase 3: history and bytes
+    are read from Git through gix and the in-memory ProjectedGraph cache, so
+    the old destination-store migration has nothing left to build.
     """
-    import time as _time
-
     if not repo or not str(repo).strip():
         raise InvalidRequest("Please provide a git repository path.")
     if not store or not str(store).strip():
@@ -2738,313 +2214,11 @@ def migrate_to_commit_time(repo: str | Path, store: str | Path,
                              "(a new file; the old store is never touched).")
     if not parent_ref or not str(parent_ref).strip():
         raise InvalidRequest("Please provide a parent ref (default 'main').")
-    repo_s, store_s = str(repo), str(store)
-    parent = Path(store_s).parent
-    if str(parent) and not parent.exists():
-        try:
-            parent.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            raise InvalidRequest(f"cannot create store directory {parent}: {e}") from None
-    ordered, addresses = _lineage_plan(repo_s, branches, parent_ref)
-    started = _time.perf_counter()
-    branch_reports: dict[str, dict] = {}
-    for branch in ordered:
-        branch_reports[branch] = ingest_history(
-            repo_s, branch, store_path=store_s, parent_ref=parent_ref)
-    # D-6 c's other half: the names that are only addresses get their tip
-    # recorded once, so a read resolves them through the commit index
-    # without asking git. Recorded after the lineages: the tip must be
-    # held by one of them, or the name would resolve nowhere.
-    addresses_recorded = 0
-    if addresses:
-        try:
-            from coderadar._core import record_branch_addresses as _record_addresses
-            addresses_recorded = _record_addresses(store_s, sorted(addresses.items()))
-        except ImportError as e:
-            raise EngineError(f"native extension unavailable: {e}") from None
-        except ValueError as e:
-            raise InvalidRequest(str(e)) from None
-        except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-            raise EngineError(str(e)) from None
-    # The merge-commit heal (K8, Amendment 2 §10 item 4), once after all
-    # branches: the vintage shape it serves is a pre-0.22 store whose
-    # trunk walk met a merge hollow (spine and bytes, no adoption); a
-    # fresh migration of this shape adopts inline, so the pass usually
-    # names nothing — run anyway, as the one path a rebuilt-from-vintage
-    # ledger has for its merge-day gaps. Its counts stay separate: the
-    # heal RE-walks commits the trunk ingest already counted.
-    merge_heal = reingest_merged_commits(repo_s, store_path=store_s)
-    commits_ingested = sum(r["commits_ingested"] for r in branch_reports.values())
-    commits_skipped = sum(len(r["commits_skipped"]) for r in branch_reports.values())
-    files_failed = sum(len(r["files_failed"]) for r in branch_reports.values())
-    # The final state, loaded globally: the embeddings pass and the
-    # verification sweep both read the loaded projection.
-    from coderadar import load as _cold_load
-    graph = _cold_load(store_s, root=repo_s)
-    embeddings: dict = {"embedded": False}
-    if embed:
-        embeddings = {"embedded": True, **compute_embeddings()}
-    coverage: dict | None = None
-    if verify:
-        coverage = {}
-        for branch in ordered:
-            verdict = graph.verify_history(all_generations=True, branch=branch)
-            coverage[branch] = {
-                "byte_coverage_pct": verdict["byte_coverage_pct"],
-                "totals": verdict["totals"],
-                "total_generations": verdict["total_generations"],
-            }
-    return {
-        "repo": repo_s,
-        "store": store_s,
-        "parent_ref": parent_ref,
-        "branches": ordered,
-        "branch_reports": branch_reports,
-        "addresses": dict(sorted(addresses.items())),
-        "addresses_recorded": addresses_recorded,
-        "commits_ingested": commits_ingested,
-        "commits_skipped": commits_skipped,
-        "files_failed": files_failed,
-        "merge_heal": merge_heal,
-        "embeddings": embeddings,
-        "verify": coverage,
-        "elapsed_secs": round(_time.perf_counter() - started, 3),
-    }
-
-
-def rebuild(repo: str | Path, *, store_path: str | Path | None = None,
-            branches: list[str] | None = None, parent_ref: str = "main",
-            export_path: str | Path | None = None,
-            on_conflict: str = "error", embed: bool = False) -> dict:
-    """Rebuild a store from git plus the annotations it exported (P8,
-    A-9/INV-18).
-
-    A-9 splits the store in two: everything but annotations and comments
-    is derived from git; those two kinds are the store's own data. A
-    rebuild is therefore mechanical — export the user data, move the old
-    store aside, re-ingest the history, import the export — and it is the
-    answer to a rewritten history (H-16's scrubbed secret) as well as to
-    any future store change, which becomes a rebuild rather than a
-    migration.
-
-    The old store is **moved, never deleted**: it lands beside the new one
-    as ``coderadar.db.pre-rebuild-<stamp>`` and the report names it. The
-    export lands at ``coderadar.db.annotations.json`` unless ``export_path``
-    names another file; it is the human-readable copy of the same rows, and
-    it is written *after* the move (from the backup — same bytes).
-
-    One rebuild per process: the engine keeps a store file locked once
-    anything has opened it, so this op needs a process that has not touched
-    the store yet. A loaded graph refuses up front; any other holder makes
-    the move itself refuse, naming what to stop. That is also why the CLI
-    command runs the op in its own invocation, and why nothing is loaded
-    here afterwards.
-
-    ``branches`` defaults to the D-6 c selection (see
-    ``migrate_to_commit_time``); ``on_conflict`` is passed to the import
-    (``"error"`` or ``"skip"``). ``embed=False`` leaves the vector index
-    empty — recompute it after a rebuild with ``compute_embeddings`` when
-    search needs it (H-19: vectors are a final-state pass, not history).
-
-    A failure after the move leaves the canonical path empty but the
-    backup and the export on disk, and the message names both.
-
-    Returns ``{"repo", "store", "backup", "export", "parent_ref",
-    "branches", "branch_reports", "addresses", "addresses_recorded",
-    "commits_ingested", "commits_skipped", "files_failed", "merge_heal",
-    "imported", "verified", "embeddings", "elapsed_secs"}``.
-    """
-    import os as _os
-    import time as _time
-    from pathlib import Path as _Path
-
-    if not repo or not str(repo).strip():
-        raise InvalidRequest("Please provide a git repository path.")
-    # A loaded graph holds the very file this op moves. Refusing beats the
-    # two failures it would otherwise have: an OS error on Windows, or (on
-    # POSIX) a moved store the loaded graph keeps reading while the new one
-    # takes its place.
-    try:
-        from coderadar._core import graph_is_loaded as _loaded
-        if _loaded():
-            raise InvalidRequest(
-                "a graph is loaded in this process, and it holds the store this "
-                "rebuild moves; run the rebuild in a fresh process (the CLI "
-                "command does), or drop the graph first")
-    except ImportError:  # pragma: no cover - extension always built in CI
-        pass
-    repo_s = str(repo)
-    store = (_Path(store_path) if store_path is not None
-             else _Path(repo_s) / ".coderadar" / "store" / "coderadar.db")
-    store_s = str(store)
-    if not store.parent.exists():
-        try:
-            store.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            raise InvalidRequest(f"cannot create {store.parent}: {e}") from None
-    started = _time.perf_counter()
-
-    # The registry would otherwise hand the *ingest* below the engine that
-    # already points at the file this call is about to move: on Windows the
-    # move succeeds only because nothing holds it, and on POSIX it succeeds
-    # outright — and then the ingest would keep writing through a descriptor
-    # aimed at the backup. Forgetting the path first makes the opens after
-    # the move mint an engine for the new file. (The old engine's handle is
-    # not released; the engine cannot be shut down mid-process, which is why
-    # this op refuses a loaded graph instead of closing one.)
-    try:
-        from coderadar._core import forget_store as _forget
-        _forget(store_s)
-    except ImportError:  # pragma: no cover - extension always built in CI
-        pass
-
-    # 1. The old store moves aside, first: the engine keeps a store file
-    # locked for the life of the process once anything has opened it, so
-    # the move must precede this process's own first open. Nothing is
-    # deleted — the backup is the migration's "old store untouched" law.
-    backup: str | None = None
-    if store.exists():
-        stamp = _time.strftime("%Y%m%dT%H%M%SZ", _time.gmtime())
-        candidate = store.with_name(f"{store.name}.pre-rebuild-{stamp}")
-        n = 1
-        while candidate.exists():
-            n += 1
-            candidate = store.with_name(f"{store.name}.pre-rebuild-{stamp}-{n}")
-        try:
-            _os.replace(store, candidate)
-            for suffix in ("-wal", "-shm"):
-                side = store.with_name(store.name + suffix)
-                if side.exists():
-                    _os.replace(side, candidate.with_name(candidate.name + suffix))
-        except OSError as e:
-            raise InvalidRequest(
-                f"cannot move {store_s} aside ({e}): a process holds it open. "
-                "A rebuild is one-shot per process and needs a process that has "
-                "not opened the store yet — the daemon, or any earlier ingest or "
-                "load here. Run it in a fresh process (the CLI does).") from None
-        backup = str(candidate)
-
-    # 2. The user data, out of the backup (the same bytes, now unlocked).
-    export: dict | None = None
-    if backup is not None:
-        out = (_Path(export_path) if export_path is not None
-               else store.with_name(store.name + ".annotations.json"))
-        export = export_annotations(out, store_path=backup)
-
-    # 3. Git again, with the same selection law as the migration. A
-    #    failure here leaves the canonical path empty but the backup and
-    #    the export on disk — the message says where they are.
-    try:
-        ordered, addresses = _lineage_plan(repo_s, branches, parent_ref)
-        branch_reports: dict[str, dict] = {}
-        for branch in ordered:
-            branch_reports[branch] = ingest_history(
-                repo_s, branch, store_path=store_s, parent_ref=parent_ref)
-    except (InvalidRequest, EngineError) as e:
-        raise type(e)(
-            f"{e} — the old store is at {backup!r}"
-            + (f" and the export at {export.get('path')!r}" if export else "")) from None
-    addresses_recorded = 0
-    if addresses:
-        try:
-            from coderadar._core import record_branch_addresses as _record_addresses
-            addresses_recorded = int(_record_addresses(store_s, sorted(addresses.items())))
-        except ImportError as e:
-            raise EngineError(f"native extension unavailable: {e}") from None
-        except ValueError as e:
-            raise InvalidRequest(str(e)) from None
-        except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-            raise EngineError(str(e)) from None
-    merge_heal = reingest_merged_commits(repo_s, store_path=store_s)
-
-    # 4. The user data back in — the chains replay oldest-first and every
-    #    row is read back and compared before this op reports success.
-    imported: dict | None = None
-    if export is not None and export.get("path"):
-        imported = import_annotations(
-            export["path"], store_path=store_s, on_conflict=on_conflict)
-    verified = bool(imported) and imported["verified"] == imported["imported"]
-    if imported is not None and not verified:
-        raise EngineError(
-            "the import did not verify its own rows "
-            f"(verified {imported['verified']} of {imported['imported']}): "
-            "the rebuilt store is incomplete; the old store is at "
-            f"{backup!r} and the export at {export.get('path')!r}")
-
-    # 5. Vectors are a final-state pass, off by default (H-19).
-    embeddings: dict = {"embedded": False}
-    commits_ingested = sum(r["commits_ingested"] for r in branch_reports.values())
-    commits_skipped = sum(len(r["commits_skipped"]) for r in branch_reports.values())
-    files_failed = sum(len(r["files_failed"]) for r in branch_reports.values())
-    if embed:
-        from coderadar import load as _cold_load
-        _cold_load(store_s, root=repo_s)
-        embeddings = {"embedded": True, **compute_embeddings()}
-    return {
-        "repo": repo_s,
-        "store": store_s,
-        "backup": backup,
-        "export": export,
-        "parent_ref": parent_ref,
-        "branches": ordered,
-        "branch_reports": branch_reports,
-        "addresses": dict(sorted(addresses.items())),
-        "addresses_recorded": addresses_recorded,
-        "commits_ingested": commits_ingested,
-        "commits_skipped": commits_skipped,
-        "files_failed": files_failed,
-        "merge_heal": merge_heal,
-        "imported": imported,
-        "verified": verified,
-        "embeddings": embeddings,
-        "elapsed_secs": round(_time.perf_counter() - started, 3),
-    }
-
-
-def backfill_commit_messages(repo: str | Path,
-                              store_path: str | Path | None = None,
-                              *, graph: Any = None) -> dict:
-    """Message bodies for commit rows minted before the body field existed
-    (P6c slice, DR-45).
-
-    New ingests carry `body` in `commit_concept` already; this heals the
-    subject-only rows (e.g. every P5a-era ingest, including the scratch
-    migration) from `git log` — restated on each row's own mint lineage,
-    idempotent (healed rows never re-qualify, so re-runs heal zero).
-    Unknown shas (shallow clones, gc'd objects) and body-less commits skip
-    auditable, never error. Explicit-op only: never automatic, never lazy
-    on read — the repo must be present, and mixed-version resumes are why
-    it exists as an op rather than a migrate step.
-
-    Returns the report as the contract:: ``{"store", "repo",
-    "commits_healed", "commits_skipped": [{"sha", "reason"}],
-    "elapsed_secs"}``. Refusals (bad repo, index-now store) are
-    ``InvalidRequest``; infrastructure failures are ``EngineError``.
-
-    No MCP tool: a writing, migration-grade op an agent must not call
-    without knowing that (the H-13 shape).
-    """
-    if not repo or not str(repo).strip():
-        raise InvalidRequest("Please provide a git repository path.")
-    if store_path is None and graph is not None:
-        store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "backfill_commit_messages needs a store_path (or a graph carrying one).")
-    try:
-        from coderadar._core import backfill_commit_messages as _backfill
-        raw = _backfill(str(store_path), str(repo))
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    try:
-        import json as _json
-        return dict(_json.loads(raw))
-    except Exception as e:  # noqa: BLE001 - a corrupt report is an engine bug
-        raise EngineError(f"backfill_commit_messages returned unparseable JSON: {e}") from None
+    _ = (branches, embed, verify)
+    raise InvalidRequest(
+        "migrate_to_commit_time is unavailable — the Macrame commit-time "
+        "ledger was removed in Phase 3; Git history reads are served by "
+        "the Git-backed history path")
 
 
 def changes_between(t1: str, t2: str, scope: str | None = None,
@@ -3368,43 +2542,6 @@ def diagnose(unresolved: bool = True, low_confidence: bool = True) -> dict:
         stats = index_edge_stats()
         out["ambiguous_bases"] = list(stats.get("ambiguous_base_details") or [])
         out["ambiguous_base_count"] = int(stats.get("ambiguous_bases", 0))
-    return out
-
-
-def store_repair(db_path: str | Path | None = None, delete: bool = False) -> dict:
-    """Report load-blocking rows and retire what is safely retireable.
-
-    The shared seam behind CLI `store-repair` (which also owns `--delete`).
-    Deliberately NOT an MCP tool: re-analyze already retires v1 leftovers
-    automatically, so an agent with an unloadable store should reindex, not
-    hand-repair ledger rows — and `--delete` removes the whole store, a
-    local-admin act no agent surface gets. Returns `{"v1_found",
-    "v1_retired", "edges_retired", "unreadable_live", "legacy_ids"}`
-    or `{"deleted": path}` / `{"missing": path}`.
-    """
-    from pathlib import Path as _Path
-
-    p = _Path(db_path) if db_path else _Path(".coderadar/cache/graph.bin")
-    if not p.exists():
-        return {"missing": str(p)}
-    if delete:
-        p.unlink()
-        return {"deleted": str(p)}
-    try:
-        from coderadar._core import store_repair as _repair
-    except ImportError as e:
-        raise NoExtension(str(e)) from None
-    try:
-        rep = _repair(str(p))
-    except Exception as e:  # noqa: BLE001 - _core errors surface as EngineError
-        raise EngineError(str(e)) from None
-    out = {
-        "v1_found": rep.get("v1_found", 0),
-        "v1_retired": rep.get("v1_retired", 0),
-        "edges_retired": rep.get("edges_retired", 0),
-        "unreadable_live": rep.get("unreadable_live", 0),
-        "legacy_ids": rep.get("legacy_ids", 0),
-    }
     return out
 
 

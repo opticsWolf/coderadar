@@ -277,41 +277,6 @@ def diagnose(result: dict) -> str:
     return "\n".join(lines)
 
 
-def store_repair(db_path: str, result: dict) -> str:
-    """Store-repair report (CLI `store-repair`; no MCP tool by design)."""
-    if "missing" in result:
-        return f"No store at {result['missing']} — nothing to repair."
-    if "deleted" in result:
-        return f"OK  Deleted {result['deleted']}; next analyze rebuilds from scratch."
-    lines = [
-        f"Store repair: {db_path}",
-        f"  v1 leftovers found:   {result.get('v1_found', 0)}",
-        f"  v1 leftovers retired: {result.get('v1_retired', 0)}",
-        f"  edges retired:        {result.get('edges_retired', 0)}",
-        f"  unreadable rows:      {result.get('unreadable_live', 0)}",
-    ]
-    legacy = result.get("legacy_ids", 0)
-    if legacy:
-        lines.append(f"  pre-0.10 id spellings: {legacy}")
-    if result.get("unreadable_live", 0):
-        lines.append(
-            "Unreadable rows cannot be retired — if cold load still fails, "
-            "re-run with --delete."
-        )
-    elif legacy:
-        lines.append(
-            f"{legacy} concept id(s) predate the 0.10 canonical form "
-            "(forward slashes, no './' prefix) — the store will not load until "
-            "re-analyzed. Run `coderadar reindex --full` (or let cold start do it) "
-            "to re-key them."
-        )
-    elif not result.get("v1_found", 0):
-        lines.append("OK  Store is clean — nothing to retire.")
-    else:
-        lines.append("OK  Next cold load should succeed.")
-    return "\n".join(lines)
-
-
 def dead_code(findings: list[dict], min_confidence: float) -> str:
     if not findings:
         return (
@@ -883,107 +848,6 @@ def as_of(result: dict, *,
     return "\n".join(lines)
 
 
-def ingest_status(result: dict) -> str:
-    """The store's own ingest state, one line per name (P9, Q-10).
-
-    Counts before addresses: a reader looking for "is this store whole?"
-    reads ``commits/completions`` and stops. An address-only name is
-    marked as such (it has a tip and no history of its own), and every
-    short lineage names the repair rather than leaving the count to speak
-    for itself.
-    """
-    fmt = result.get("format")
-    out = [
-        "## Ingest state",
-        "",
-        f"format           {'commit-time (P5b.1+)' if fmt else 'analyze-only'}",
-        "",
-    ]
-    rows = result.get("lineages") or []
-    if not rows:
-        out.append("No lineage is recorded: ingest a branch's history first.")
-        return chr(10).join(out)
-    for row in rows:
-        commits = row.get("commits", 0)
-        completions = row.get("completions", 0)
-        head = (
-            f"{row.get('name', '?')}"
-            f"  gen {row.get('generation', 1)}"
-            f"  commits {commits}/{completions}"
-        )
-        if row.get("address_only"):
-            head += f"  address -> {(row.get('tip') or '?')[:12]}"
-        else:
-            if row.get("cursor"):
-                head += f"  cursor {(row['cursor'])[:12]}"
-            if row.get("horizon"):
-                head += f"  horizon {row['horizon']}"
-        if row.get("lineage") and row["lineage"] != row.get("name"):
-            head += f"  (lineage {row['lineage']})"
-        out.append(head)
-        if not row.get("address_only") and completions < commits:
-            out.append(
-                f"  incomplete: {commits - completions} commit(s) lack a "
-                f"completion mark - run backfill_commit_index for "
-                f"{row.get('lineage', row.get('name'))}")
-    return chr(10).join(out)
-
-
-def verify_history(result: dict, *, offenders: int = 10) -> str:
-    """Per-generation byte coverage as legible text (P1, DR-36).
-
-    The table shape is the prototype's (`scripts/verify_history.py`): one
-    row per generation, file-generation totals, coverage, and the capped
-    offender sample beside its exact distinct count.
-    """
-    def coverage(counts: dict) -> float:
-        total = sum(counts.values())
-        return (counts.get("ok", 0) / total * 100.0) if total else 0.0
-
-    out = [
-        f"store            {result['store']}  (branch {result['branch']})",
-        f"window           {result['window'][0]} .. {result['window'][1]}",
-        (
-            f"generations      {result['sampled']} sampled of "
-            f"{result['total_generations']}"
-        ),
-        "",
-        (
-            f"{'generation':28} {'files':>6} {'ok':>6} {'no_digest':>10} "
-            f"{'unresolv':>9} {'mismatch':>9} {'cov%':>7}"
-        ),
-    ]
-    for gen in result["generations"]:
-        c = gen["counts"]
-        out.append(
-            f"{gen['timestamp'][:28]:28} {gen['modules']:>6} {c.get('ok', 0):>6} "
-            f"{c.get('no_digest', 0):>10} {c.get('unresolvable', 0):>9} "
-            f"{c.get('digest_mismatch', 0):>9} {coverage(c):>6.1f}%"
-        )
-    t = result["totals"]
-    out += [
-        "",
-        (
-            f"totals (file-generations)  ok={t.get('ok', 0)}  "
-            f"no_digest={t.get('no_digest', 0)}  "
-            f"unresolvable={t.get('unresolvable', 0)}  "
-            f"mismatch={t.get('digest_mismatch', 0)}  "
-            f"malformed={t.get('digest_malformed', 0)}"
-        ),
-        f"byte coverage              {result['byte_coverage_pct']:.1f}%",
-        f"distinct digests checked   {result['distinct_digests']}",
-    ]
-    if offenders:
-        for outcome, paths in sorted(result["offender_sample"].items()):
-            total = result["offender_distinct"][outcome]
-            shown = paths[:offenders]
-            out.append(f"\n{outcome} ({total} distinct files):")
-            out += [f"  {p}" for p in shown]
-            if total > len(shown):
-                out.append(f"  ... and {total - len(shown)} more")
-    return "\n".join(out)
-
-
 def history_of(result: dict) -> str:
     """A file's content chain as legible text (P3, DR-38).
 
@@ -1042,41 +906,6 @@ def import_annotations(result: dict) -> str:
     out.append(f"skipped          {len(skipped)}")
     for id in skipped:
         out.append(f"  {id}")
-    return "\n".join(out)
-
-
-def rebuild(result: dict) -> str:
-    """Store rebuild report as legible text (P8, A-9/INV-18).
-
-    The three facts a rebuild must state: where the old store went, what
-    the export carried, and whether every row verified on the way back in.
-    """
-    out = [
-        f"rebuilt          {result['repo']}",
-        f"store            {result['store']}",
-        f"backup           {result.get('backup') or '(no store to keep)'}",
-        (
-            f"commits          ingested={result['commits_ingested']}  "
-            f"skipped={result['commits_skipped']}  "
-            f"failed_files={result['files_failed']}  "
-            f"elapsed={result['elapsed_secs']}s"
-        ),
-        f"branches         {', '.join(result['branches'])}",
-    ]
-    export = result.get("export")
-    if export:
-        out.append(
-            f"export           {export['rows']} row(s) / "
-            f"{export['versions']} version(s) -> {export['path']}")
-    imported = result.get("imported")
-    if imported:
-        out.append(
-            f"imported         {imported['imported']} row(s), "
-            f"verified {imported['verified']}, "
-            f"skipped {len(imported.get('skipped') or [])}")
-    embeddings = result.get("embeddings") or {}
-    if not embeddings.get("embedded"):
-        out.append("embeddings       skipped (run compute-embeddings to restore vectors)")
     return "\n".join(out)
 
 
@@ -1154,58 +983,6 @@ def annotation_stored(result: dict) -> str:
     if result.get("repaired"):
         lines.append("repaired         input repaired by the linter (stored canonically)")
     return "\n".join(lines)
-
-
-def ingest_history(result: dict) -> str:
-    """Commit-driven ingest report as legible text (P5a.3, DR-41).
-
-    Counts first, then the two auditable lists: skipped commits with
-    reasons, failed files with reasons. The JSON report is complete;
-    this render shows every skip and failure uncapped (they are the
-    signal, not the noise).
-    """
-    head = [
-        f"branch           {result['branch']}  (lineage {result['lineage']})",
-        f"from             {result['from'] or '(root)'}",
-        f"fork             {result.get('fork_point') or '(trunk)'}",
-        f"head             {result['head'] or '(unchanged)'}",
-        f"belief           {result.get('belief_start') or '(none)'}",
-        (
-            f"commits          ingested={result['commits_ingested']}  "
-            f"skipped={len(result['commits_skipped'])}  "
-            f"ghosts={result['ghost_commits']}"
-            f"{'  DRY RUN' if result['dry_run'] else ''}"
-        ),
-        (
-            f"files            parsed={result['files_parsed']}  "
-            f"failed={len(result['files_failed'])}  "
-            f"excluded={result['files_excluded']}"
-        ),
-        (
-            f"blobs            stored={result['blobs_stored']}  "
-            f"deduped={result['blobs_deduped']}  "
-            f"stamps_nudged={result['stamps_nudged']}"
-        ),
-        f"elapsed          {result['elapsed_secs']:.1f}s",
-    ]
-    out = head
-    window = result.get("window")
-    if window:
-        out.append("")
-        out.append(
-            f"backfill window  ({window['from'] or '(root)'}, {window['to']})  "
-            f"commits={window['commits']}  edges_skipped={window['edges_skipped']}"
-        )
-    if result["commits_skipped"]:
-        out.append("\nskipped commits:")
-        out += [f"  {s['sha'][:12]}  {s['reason']}" for s in result["commits_skipped"]]
-    if result["files_failed"]:
-        out.append("\nfailed files:")
-        out += [
-            f"  {f['sha'][:12]}  {f['path']}  {f['reason']}"
-            for f in result["files_failed"]
-        ]
-    return "\n".join(out)
 
 
 def migrate_to_commit_time(result: dict) -> str:

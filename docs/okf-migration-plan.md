@@ -1,6 +1,6 @@
 # CodeRadar → OKFgraph Migration Plan (v0.17+)
 
-**Status:** Implementation plan — decisions locked  
+**Status:** Phases 0–4 implemented on `dev_okf`; release gated on OKFgraph 0.19.0 publication (crates.io)
 **Baseline:** CodeRadar `621ea6b` (`dev_okf`, v0.16.0) and OKFgraph **0.18.3** (Rust core, schema v10)  
 **Target:** CodeRadar **v0.17.0**, OKFgraph **0.19.0** (schema v11), `okf-ops/1` additive ops  
 **Companions:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`mutation-rollback-design.md`](mutation-rollback-design.md),
@@ -355,8 +355,8 @@ Port the existing CodeRadar contracts into `okfgraph` write boundary, using the 
   - `ProvenanceWriter` batching: collect all events for one logical operation/tool call and submit one `provenance_record_edit` request; flush synchronously before the command/tool returns. Record HTTP/lock latency in tests/fixture runs so a regression is visible before adding any async outbox.
 - Annotation migration:
   - Add an adapter that keeps CodeRadar CLI/MCP surface (`annotations_on`, `comments_on`, `open_items`, annotate/comment/revise/retire/history, export/import) and delegates to OKFgraph ops; response shapes/rendering unchanged.
-  - One-time migration command (`coderadar migrate annotations --store <old db> --okfgraph <db>` or integrated into `migrate`): read old Macrame store via existing `export_annotations` (`coderadar.annotations.v1`), call `annotations_import`, verify read-back counts and body equality; do not delete old store—rename/retain as backup.
-  - During migration, dual-read old vs OKFgraph and fail closed on mismatch; Macrame write fallback only behind an explicit migration flag, removed before Phase 3 gate.
+  - One-time migration command `coderadar migrate annotations --export annotations.json --okfgraph <db>` (`--store PATH` is a deprecated alias for `--export PATH`): accepts **only** a pre-exported `coderadar.annotations.v1` JSON document produced by the previous v0.16 install via `coderadar export-annotations --out annotations.json`, calls `annotations_import`, and verifies read-back counts, bodies, intervals and identities. It never reads SQLite, never renames/moves/deletes the JSON source, and reports `backup: null`; the user makes any legacy store backup manually before upgrading. Legacy SQLite input is refused with guidance.
+  - During migration there is no dual-read or write fallback; annotation reads and writes go only through the OKFgraph owner (or return `OKF_UNAVAILABLE`).
   - Enrichment integration: `search`/`explore` call `annotations_enrich` in one batch for returned symbols; attach annotations/open items/recent edits; skip with warning when OKFgraph unavailable.
 - Update `docs/INSTALL.md` and config docs for OKFgraph setup and ops.
 
@@ -442,7 +442,7 @@ impl GitHistory {
   - Bump `EMBED_PREPROCESS_VERSION` to `2`; change `embed_cache_key` to `{model}#pp{V}#{blake3_hex}` (`coderadar.embed_body.v1`); update `rust/coderadar/src/cli.rs` init template and `rust/coderadar/python/coderadar/config.py` defaults; update `rust/coderadar/src/port.rs`, `core_indexer/src/config_activation.rs`, and `rust/coderadar/python/coderadar/embedding/dedup.py`.
   - Update `rust/embedding_parity.py`/audit embedding check to Gemma 2 INT8 512d or replace with deterministic contract tests; never load PyTorch.
 - Remove dependencies: `macrame-db`, `libsql` from `core_indexer/Cargo.toml`; drop `git2`; drop `fastembed`; remove direct `bincode` if it only came from Macrame. Verify `cargo tree` contains none of `macrame`, `libsql`, `git2`, `fastembed`, `torch`.
-- Remove persisted CodeRadar database artifacts: `coderadar.db.blobs/`, `coderadar_archive.db` handling, `[database] path` legacy config (accept with deprecation warning/migrate to cache path). Old `.coderadar/store/coderadar.db` is only read by the migration command and retained as a timestamped backup.
+- Remove persisted CodeRadar database artifacts: `coderadar.db.blobs/`, `coderadar_archive.db` handling, and the legacy runtime SQLite store. `[database] path` is still accepted with a deprecation warning and mapped to the disposable cache/runtime; it is never opened as a database. An old `.coderadar/store/coderadar.db` is never opened by the runtime or by the migration command (which reads pre-exported JSON only).
 - Update tests/gate for removed Macrame assumptions; ensure Python shim/CLI (`_native`, console entry) works without Python runtime deps.
 
 **Exit gate:** `cargo tree` clean of removed deps; `python rust/audit.py` all checks green (with updated embedding/gate fixtures); `cargo test --workspace` / targeted Python suites pass; release wheel + sdist build and pass `scripts/verify_bundled_assets.py`; binary runs a fresh fixture end-to-end without Macrame/libsql and talks to OKFgraph 0.19.0 for annotations/provenance/embeddings.
@@ -467,10 +467,10 @@ impl GitHistory {
 | Formatting | every phase | `cargo fmt --all -- --check` |
 | Clippy | every phase | workspace clippy (see `rust/audit.py`) |
 | Rust tests | every phase | `cargo test --workspace` (or `python rust/audit.py` test check) |
-| Port gate | Phase 2/3/4 | `python rust/audit.py` (4447 recorded cases; regenerate only for intentional hash/model/surface changes) |
+| Port gate | Phase 2/3/4 | `python rust/audit.py` (4205 recorded cases; regenerate only for intentional hash/model/surface changes) |
 | CLI parity | Phase 1/2/4 | `python rust/cli_parity.py` / `python rust/audit.py` |
 | MCP conformance | Phase 4 | `python rust/mcp_conformance.py` |
-| Python surface | Phase 1/4 | `python rust/import_surface.py --check` (342/342 names unless deliberate removal) |
+| Python surface | Phase 1/4 | `python rust/import_surface.py --check` (324/324 names unless deliberate removal) |
 | Cutover fixture | every release | `python rust/cutover.py --verify` (4/4) |
 | Packaging | Phase 3/4 | `maturin build`/`maturin sdist` + `scripts/verify_bundled_assets.py` + wheel install smoke |
 | Clean-machine smoke | Phase 3/4 | `python rust/smoke.py` |
@@ -485,10 +485,10 @@ Targeted Python tests during migration: `PYTHONUTF8=1 PYTHONPATH="D:/User/Docume
 ## 8. Migration, rollout and rollback
 
 1. **Pre-flight:** run OKFgraph 0.19.0 `okf serve` for the project DB (schema migrates v10→v11 on first writable open); back up `okfgraph.db` by stopping the owner and copying the file.
-2. **Annotations:** run CodeRadar annotation migration command; it exports `coderadar.annotations.v1`, imports via `annotations_import`, verifies read-back counts/bodies, and keeps the old `.coderadar/store/coderadar.db` renamed to `coderadar.db.pre-okf-<UTC stamp>` (never auto-deleted).
+2. **Annotations:** in the previous v0.16 install run `coderadar export-annotations --out annotations.json` (optionally copying `.coderadar/store/coderadar.db` plus `-wal`/`-shm` as a manual backup). In v0.17 run `coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db`; it imports via `annotations_import` and verifies read-back counts, bodies, intervals and identities. The JSON source is read in place and is never renamed, moved or deleted; legacy SQLite stores are refused unless pre-exported to JSON.
 3. **Graph/history:** CodeRadar starts with empty/rebuildable `.coderadar/cache/graph.bin`; history is read directly from `.git`. No prior Macrame history state is migrated (old ledger is not authoritative once Git owns history).
 4. **Provenance:** enable mutation event recording after OKFgraph bridge health check; verify `provenance_verify_chain` returns `ok` on a fixture and on a real mutation; if OKFgraph is unavailable, mutations still apply but the CLI/MCP reports a warning/error record per policy.
-5. **Rollback:** before Phase 3 removal, CodeRadar can revert to Macrame for annotations via feature flag and old backup; after Phase 3, rollback means reinstalling the last v0.16 wheel/binary and restoring the backed-up `.coderadar/store` + pre-migration OKFgraph DB backup. Do not attempt dual-write back from OKFgraph into Macrame.
+5. **Rollback:** after Phase 3 there is no dual-read or fallback store. Rollback means reinstalling the last v0.16 wheel/binary and restoring your own backups of `.coderadar/store` and the pre-migration `okfgraph.db` taken while its owner was stopped. Do not attempt dual-write back from OKFgraph to the old store.
 6. **Artifacts:** docs updated in Phase 4; no new generated binary/model files committed; cache/backup/DB files remain gitignored.
 
 ---

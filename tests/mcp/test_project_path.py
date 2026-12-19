@@ -43,8 +43,8 @@ class TestTheSchema:
 
     def test_every_tool_offers_project_path(self):
         tools = server_mod.create_server(None)._tool_manager.list_tools()
-        # 35 tools since ingest_status joined the temporal reads (P9).
-        assert len(tools) == 35
+        # 33 tools after Phase 4 removed the legacy ledger tools.
+        assert len(tools) == 33
 
         without = [
             t.name for t in tools

@@ -1,8 +1,9 @@
-"""Project opener and git ingest through the Rust bridge (closure G5).
+"""Project opener through the Rust bridge (closure G5).
 
 `ops.open_project` walks to the marker, enters the root, activates the TOML
-and optionally ensures the index. `ops.ingest_history` drives the commit-time
-ingest. Both were absent from the facade; the engine already owned the work.
+and optionally ensures the index. The legacy Macrame history ingest was
+removed in Phase 4; Git history reads are covered by the Git-backed history
+tests.
 """
 
 from __future__ import annotations
@@ -126,52 +127,3 @@ print(json.dumps({"stats": sorted(report["stats"]), "source": report["source"]})
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert "file_count" in report["stats"]
     assert report["source"] == "project_path"
-
-
-def test_ingest_history_validates_its_arguments(tmp_path):
-    module = ops()
-    with pytest.raises(module.InvalidRequest, match="repository path"):
-        module.ingest_history("", "main", store_path=tmp_path / "x.db")
-    with pytest.raises(module.InvalidRequest, match="git branch"):
-        module.ingest_history(str(tmp_path), " ", store_path=tmp_path / "x.db")
-    with pytest.raises(module.InvalidRequest, match="parent ref"):
-        module.ingest_history(
-            str(tmp_path), "main", None, False, None, " ", store_path=tmp_path / "x.db"
-        )
-    with pytest.raises(module.InvalidRequest, match="needs a store_path"):
-        module.ingest_history(str(tmp_path), "main")
-
-
-def test_ingest_history_dry_run_is_explicitly_unavailable(tmp_path):
-    module = ops()
-    repo = git_repo(tmp_path / "repo")
-    store = tmp_path / "store" / "coderadar.db"
-    with pytest.raises(module.EngineError, match="Macrame commit-time ledger was removed"):
-        module.ingest_history(str(repo), "main", store_path=store, dry_run=True)
-    assert not store.exists()
-
-
-def test_ingest_history_walk_is_explicitly_unavailable(tmp_path):
-    module = ops()
-    repo = git_repo(tmp_path / "repo")
-    store = tmp_path / "store" / "coderadar.db"
-    with pytest.raises(module.EngineError, match="Macrame commit-time ledger was removed"):
-        module.ingest_history(str(repo), "main", store_path=store)
-    assert not store.exists()
-
-
-def git_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    run = lambda *args: subprocess.run(
-        ["git", *args], cwd=path, check=True, capture_output=True
-    )
-    run("init", "-q", "-b", "main")
-    run("config", "user.email", "a@b.c")
-    run("config", "user.name", "test")
-    (path / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
-    run("add", "-A")
-    run("commit", "-qm", "one")
-    (path / "b.py").write_text("def b():\n    return 2\n", encoding="utf-8")
-    run("add", "-A")
-    run("commit", "-qm", "two")
-    return path

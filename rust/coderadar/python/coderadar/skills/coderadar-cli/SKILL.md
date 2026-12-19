@@ -58,12 +58,9 @@ coderadar callees ENTITY_ID                  # one hop down
 coderadar affected ENTITY_ID [--max-depth 5] # transitive callers, the blast radius
 coderadar resolve '/users/:id' [--limit 5]   # routes, *Model / *View names
 coderadar as-of [TIMESTAMP] [SYMBOL]... [-q TEXT] [--at SHA|BRANCH|BRANCH#N] [--branch NAME] [--valid] [--strict]  # names at T or at an address (then TIMESTAMP is omitted), either axis
-coderadar verify-history [--from TS --to TS] [--generations 25 | --all]  # can the past be reconstructed
-coderadar ingest-status [--store PATH]   # the store's own ingest state: cursors, horizons, tips, commits vs completions
 coderadar changes-between --t1 TS --t2 TS [--scope FILE|PREFIX] [--valid]  # what changed, hash-based
 coderadar history FILE                   # every content FILE ever had, newest first
-coderadar ingest-history --repo PATH --store PATH [--branch main] [--lineage NAME] [--parent-ref main] [--from SHA] [--to SHA] [--dry-run]  # commit-driven history ingest (P5a.3/P5a.4); --to backfills a window
-coderadar migrate-to-commit-time --repo PATH --store NEW [--branches a,b] [--parent-ref main] [--no-embed] [--no-verify]  # new commit-time store: trunk, branches, one embedding pass, coverage (P5a.5)
+coderadar migrate-to-commit-time --repo PATH --store NEW [--branches a,b] [--parent-ref main] [--no-embed] [--no-verify]  # unavailable: commit-time ledger removed; Git history is read directly
 coderadar annotate ABOUT BODY  # mint an enforced-list annotation on a concept (BODY '-' reads stdin; P6a)
 coderadar comment ABOUT BODY   # mint a freeform comment on a concept (P6a)
 coderadar revise-annotation ID BODY  # supersede a row (toggle = one item flipped; BODY '-' reads stdin)
@@ -73,9 +70,8 @@ coderadar comments-on TARGET      # every comment version on a concept, newest f
 coderadar annotation-history ID   # every version of one annotation row
 coderadar comment-history ID      # every version of one comment row
 coderadar open-items [--scope PREFIX]   # every unchecked task item; PREFIX covers `a.py::f` and `a.py::C.m` (P6b)
-coderadar export-annotations [--out FILE] [--store PATH]  # the store's own rows as one JSON document (P8, A-9)
-coderadar import-annotations FILE [--on-conflict error|skip] [--store PATH]  # chains replayed and read back, all-or-nothing validation
-coderadar rebuild-store [--repo PATH] [--store PATH] [--branches a,b] [--export FILE] [--embed]  # fresh store from git + the export; the old one moves to .pre-rebuild-<stamp> (P8, INV-18)
+coderadar export-annotations [--out FILE] [--store PATH]  # every annotation/comment chain from OKFgraph as one JSON document (P8, A-9)
+coderadar import-annotations FILE [--on-conflict error|skip] [--store PATH]  # import coderadar.annotations.v1 JSON, replay and read back chains
 coderadar module-children MODULE_ID          # e.g. 'pkg/app.py::module'
 coderadar diagnose [--unresolved] [--low-confidence]
 ```
@@ -90,10 +86,7 @@ the way it is, not just that it exists. `open-items` is the same data
 aggregated: every item still unchecked, annotations only.
 
 `export-annotations` without `--out` prints the document and nothing else, so
-`coderadar export-annotations > a.json` is the plain form. `rebuild-store` is
-one-shot per process (it moves the store it reads, so the CLI's fresh
-invocation is the supported shape) and refuses when a graph is loaded; the old
-store is never deleted.
+`coderadar export-annotations > a.json` is the plain form.
 
 ### Quality and search
 
@@ -124,8 +117,7 @@ coderadar reindex [--full] [--exclude PATTERN]... [--with-embeddings]
 coderadar update-file FILE [--content TEXT|-]     # deleted file: dropped from graph
 coderadar exclude add|remove PATTERN              # writes [project] exclude
 coderadar exclude list                            # user patterns + baseline
-coderadar load-snapshot SNAPSHOT [--root PATH]
-coderadar store-repair [--db PATH] [--delete]
+coderadar load-snapshot SNAPSHOT [--root PATH]  # legacy cache load path
 coderadar watch [PATH]... [--debounce 100]
 ```
 
@@ -190,13 +182,14 @@ canonical commands and flags above.
 - MCP `coderadar_set_project` has no separate CLI command: use `-C/--project`
   (`coderadar -C ../other status`). One process serves one root.
 - Keep using normal file tools for raw reads; use the graph for structure.
-- Runtime state lives in the disposable `.coderadar/cache/graph.bin`; there is
-  no SQLite/Macrame store. Annotation commands require `[okfgraph] enabled = true`
-  and a live `okf --db-path <db> serve` owner.
-- Legacy ledger-only commands (`verify-history`, `ingest-status`, `rebuild-store`,
-  `store-repair`, `ingest-history`, `migrate-to-commit-time`) remain listed as
-  explicit unsupported surfaces until their Phase 4 removal.
-- History reads are CLI-first-class: `as-of` for names at T,
-  `verify-history` for whether the bytes exist at all, `changes-between`
-  for what changed between two instants. Retention
-  (`archive`) stays API/MCP-first.
+- Runtime state lives in the disposable `.coderadar/cache/graph.bin` projection
+  cache; history and bytes are read from `.git` through gix. Annotation commands
+  and `open-items` require `[okfgraph] enabled = true` and a live
+  `okf --db-path <db> serve` owner; without one they return `OKF_UNAVAILABLE`.
+- Migrate annotations from a previous v0.16 install with
+  `coderadar migrate annotations --export annotations.json --okfgraph <db>`
+  after exporting JSON in the old install; legacy SQLite stores are never opened.
+- `migrate-to-commit-time` is retained as an explicit unavailable refusal: the
+  commit-time ledger was removed and Git owns history now.
+- History reads are CLI-first-class: `as-of` for names at T and
+  `changes-between` for what changed between two instants.

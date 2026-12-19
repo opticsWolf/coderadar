@@ -707,14 +707,18 @@ class TestCodeRadarAPI:
         finally:
             core.set_config({})
 
-    def test_update_file_reports_failure(self):
+    def test_update_file_reports_failure(self, tmp_path):
         try:
             from coderadar import CodeGraph
             from coderadar._core import analyze
         except ImportError:
             pytest.skip("Rust _core extension not built")
+        import shutil
         from pathlib import Path
-        e2e = Path(__file__).parent / "fixtures" / "python" / "e2e_project"
+        e2e = tmp_path / "e2e_project"
+        shutil.copytree(
+            Path(__file__).parent / "fixtures" / "python" / "e2e_project", e2e
+        )
         analyze(str(e2e))
         graph = CodeGraph()
         report = graph.update_file(r".\__definitely_missing__.py")

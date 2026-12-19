@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ._blake3 import derive_key_hex
+from ._blake3 import _derive_key_hex
 
 try:
     from coderadar import _core as _native_core
@@ -66,7 +66,7 @@ def compute_content_hash(data: bytes) -> str:
             return _native_core.content_hash(raw)
         except Exception:  # noqa: BLE001 - pure-Python reference fallback
             pass
-    return derive_key_hex(EMBED_BODY_DOMAIN, raw)
+    return _derive_key_hex(EMBED_BODY_DOMAIN, raw)
 
 
 def _embed_documents(model_name: str, texts: list[str], batch_size: int, dimension: int) -> list[list[float]]:

@@ -73,7 +73,6 @@ PROBES: dict[str, list[str]] = {
     "get-smells": [],
     "find-clones": [],
     "find-scaffolding": [],
-    "archive": [],
     "stale-files": [],
     "read-source": ["app.py::Stock.add"],
     "as-of": ["--at", "HEAD"],
@@ -82,13 +81,13 @@ PROBES: dict[str, list[str]] = {
     "diagnose": [],
     "module-children": ["app.py::module"],
     "resolve": ["/health"],
+    "open-items": [],
 }
 
-# Phase 3 removed the Macrame commit-time ledger; `ingest-status` remains as
-# an explicit unsupported surface name until Phase 4 removes the command.
-# Annotation ops (`open-items`) require a live OKFgraph owner and are covered
-# by the live bridge E2E instead of this offline fixture harness.
-PHASE3_SKIPPED_PROBES = {"ingest-status", "open-items"}
+# Annotation commands are OKFgraph proxies. On the offline parity fixture
+# both CLIs must refuse with the same OKF_UNAVAILABLE diagnosis instead of
+# being skipped; live OKFgraph coverage lives in the annotation E2E tests.
+OFFLINE_OKF_PROBES = {"open-items"}
 
 #: Commands whose text output is compared too. `update-file` writes and
 #: `verify-history` needs a commit-time store, so they are covered by their
@@ -385,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             if "--format" not in py_help:
                 continue
             probe = PROBES.get(command)
-            if probe is None or command in PHASE3_SKIPPED_PROBES:
+            if probe is None:
                 continue
             side = Path(tempfile.mkdtemp(prefix=f"parity-{command}-"))
             rust_root = side / "rust"
@@ -403,6 +402,24 @@ def main(argv: list[str] | None = None) -> int:
                 skipped.append(command)
                 shutil.rmtree(side, ignore_errors=True)
                 continue
+            if command in OFFLINE_OKF_PROBES and rust_run.returncode != 0:
+                # The fixture has no live OKFgraph owner: both front doors must
+                # refuse the same proxy operation, not crash differently.
+                def refusal(proc: subprocess.CompletedProcess[str]) -> str:
+                    for line in (proc.stderr or "").splitlines():
+                        if "OKF_UNAVAILABLE" in line:
+                            return line.split(str(rust_root), 1)[0].split(str(py_root), 1)[0].strip()
+                    return (proc.stderr or "").strip()[:200]
+
+                if python_run.returncode == rust_run.returncode and refusal(rust_run) and refusal(rust_run) == refusal(python_run):
+                    compared += 1
+                    shutil.rmtree(side, ignore_errors=True)
+                    continue
+                format_gaps.append(
+                    f"{command}: offline refusal mismatch: rust rc={rust_run.returncode} {refusal(rust_run)[:100]} / python rc={python_run.returncode} {refusal(python_run)[:100]}"
+                )
+                shutil.rmtree(side, ignore_errors=True)
+                continue
             if rust_run.returncode != 0:
                 format_gaps.append(
                     f"{command}: exit {rust_run.returncode}: {rust_run.stderr.strip()[:120]}"
@@ -416,6 +433,9 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(side, ignore_errors=True)
                 continue
             if python_run.returncode != 0:
+                format_gaps.append(
+                    f"{command}: python exit {python_run.returncode}: {python_run.stderr.strip()[:120]}"
+                )
                 shutil.rmtree(side, ignore_errors=True)
                 continue
             try:

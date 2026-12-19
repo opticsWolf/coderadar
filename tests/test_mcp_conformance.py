@@ -28,5 +28,5 @@ def test_mcp_conformance() -> None:
     )
     report = json.loads(completed.stdout)
     assert report["ok"], report["problems"]
-    assert report["tools"] >= 49
+    assert report["tools"] >= 43
     assert report["resources"] >= 3

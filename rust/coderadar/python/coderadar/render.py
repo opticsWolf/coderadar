@@ -84,11 +84,6 @@ def diagnose(result: dict):
     return _render("diagnose", {"result": result})
 
 
-def store_repair(db_path: str, result: dict):
-    """Store-repair report (CLI `store-repair`; no MCP tool by design)."""
-    return _render("store_repair", {"db_path": db_path, "result": result})
-
-
 def dead_code(findings: list[dict], min_confidence: float):
     """"""
     return _render("dead_code", {"findings": findings, "min_confidence": min_confidence})
@@ -164,16 +159,6 @@ def as_of(result: dict, *, example: str | None=None, query: str='`coderadar_quer
     return _render("as_of", {"result": result, "example": example, "query": query, "search": search})
 
 
-def ingest_status(result: dict):
-    """The store's own ingest state, one line per name (P9, Q-10)."""
-    return _render("ingest_status", {"result": result})
-
-
-def verify_history(result: dict, *, offenders: int=10):
-    """Per-generation byte coverage as legible text (P1, DR-36)."""
-    return _render("verify_history", {"result": result, "offenders": offenders})
-
-
 def history_of(result: dict):
     """A file's content chain as legible text (P3, DR-38)."""
     return _render("history_of", {"result": result})
@@ -189,11 +174,6 @@ def import_annotations(result: dict):
     return _render("import_annotations", {"result": result})
 
 
-def rebuild(result: dict):
-    """Store rebuild report as legible text (P8, A-9/INV-18)."""
-    return _render("rebuild", {"result": result})
-
-
 def open_items(result: dict):
     """Open task items as a legible list (P6b)."""
     return _render("open_items", {"result": result})
@@ -207,11 +187,6 @@ def annotation_versions(result: dict):
 def annotation_stored(result: dict):
     """An annotation/comment write as legible text (P6a, DR-44)."""
     return _render("annotation_stored", {"result": result})
-
-
-def ingest_history(result: dict):
-    """Commit-driven ingest report as legible text (P5a.3, DR-41)."""
-    return _render("ingest_history", {"result": result})
 
 
 def migrate_to_commit_time(result: dict):
@@ -245,55 +220,50 @@ def status(result: dict):
 
 
 __all__ = [
-    "affected",
-    "annotation_stored",
-    "annotation_versions",
-    "apply_output_budget",
-    "as_of",
-    "callees",
-    "callers",
-    "changes_between",
-    "compute_embeddings",
-    "dead_code",
-    "diagnose",
-    "edit",
-    "explore",
-    "explore_miss",
-    "explore_usage",
-    "export_annotations",
-    "extract_path_from_header",
-    "fastembed_missing",
-    "find_clones",
-    "find_scaffolding",
-    "get_smells",
-    "history_of",
-    "import_annotations",
-    "ingest_history",
-    "ingest_status",
-    "migrate_to_commit_time",
-    "module_children",
-    "mutation_applied",
-    "mutation_error",
-    "mutation_plan",
-    "no_embeddings",
-    "node",
-    "not_found",
-    "open_items",
-    "query",
-    "query_usage",
-    "rebuild",
-    "reindex",
-    "render_entity_code",
-    "resolve",
-    "search",
-    "search_hybrid",
-    "search_miss",
-    "search_similar",
-    "stale_banner",
-    "status",
-    "store_repair",
-    "traverse",
-    "trim_to_char_budget",
-    "update_file",
-    "verify_history",
+    'affected',
+    'annotation_stored',
+    'annotation_versions',
+    'apply_output_budget',
+    'as_of',
+    'callees',
+    'callers',
+    'changes_between',
+    'compute_embeddings',
+    'dead_code',
+    'diagnose',
+    'edit',
+    'explore',
+    'explore_miss',
+    'explore_usage',
+    'export_annotations',
+    'extract_path_from_header',
+    'fastembed_missing',
+    'find_clones',
+    'find_scaffolding',
+    'get_smells',
+    'history_of',
+    'import_annotations',
+    'migrate_to_commit_time',
+    'module_children',
+    'mutation_applied',
+    'mutation_error',
+    'mutation_plan',
+    'no_embeddings',
+    'node',
+    'not_found',
+    'open_items',
+    'query',
+    'query_usage',
+    'reindex',
+    'render_entity_code',
+    'resolve',
+    'search',
+    'search_hybrid',
+    'search_miss',
+    'search_similar',
+    'stale_banner',
+    'status',
+    'traverse',
+    'trim_to_char_budget',
+    'update_file',
 ]

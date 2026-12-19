@@ -1,4 +1,4 @@
-# CodeRadar v0.16.0
+# CodeRadar v0.17.0
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -12,61 +12,73 @@
 
 **Live semantic graph of your codebase — incremental, queryable, LLM-writable.**
 
-CodeRadar maintains an incrementally updatable graph of your code's logical structure, enabling LLMs and developer tools to both **query** and **safely rewrite** code through a unified pipeline.
+CodeRadar maintains an incrementally updatable graph of your code's logical
+structure, enabling LLMs and developer tools to both **query** and **safely
+rewrite** code through a unified pipeline.
 
 ## Why CodeRadar
 
-CodeGraph pioneered the semantic code graph for agents — CodeRadar builds on that foundation with capabilities CodeGraph doesn't have:
+CodeGraph pioneered the semantic code graph for agents — CodeRadar builds on
+that foundation with capabilities CodeGraph doesn't have:
 
 | Capability | CodeGraph | CodeRadar |
 |-----------|-----------|-----------|
 | **Mutate code** | ❌ Read-only | ✅ AST-aware body replacement, indent preservation, WriteGuard safety |
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
-| **Temporal queries** | ❌ | ✅ Macrame bitemporal DB — query the graph as it existed at any point in time |
-| **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, automatic rollback on tainted updates |
-| **Semantic fallback resolution** | ❌ | ✅ L4 embedding-based resolution when structural resolution fails |
-| **Python-native embedding** | ❌ | ✅ Native Python integration for embeddings, GraphRAG, and ML pipelines |
-| **Zero runtime boot** | 1.4s Node.js startup | ✅ <50ms — Python process is already warm |
+| **History** | ❌ | ✅ Git history and bytes read directly through `gix` — `as-of`, `changes-between`, `history` |
+| **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.19 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
+| **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
+| **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
+| **Zero runtime boot** | 1.4s Node.js startup | ✅ <50ms — standalone Rust binary |
 | **LLM-driven refactoring** | ❌ | ✅ `replace_body()` — LLM proposes, CodeRadar validates, applies, and rolls back on error |
 
-**The key insight:** CodeGraph answers "what is this codebase?" — CodeRadar answers that **and** "what was it yesterday?" **and** "what would it look like if I changed X?" **and** "apply that change safely."
-
-## Performance
-
-Head-to-head benchmarks (N=5 median, lower is better):
-
-| Codebase | Files | Lang | CodeRadar | CodeGraph 1.5.0 | Ratio |
-|----------|-------|------|-----------|-----------------|-------|
-| CodeRadar self | 84 | Python+Rust | 554ms | 1,434ms | **0.39×** (faster) |
-| codegraph-main | 558 | TypeScript | 12,232ms | 6,970ms | 1.75× |
-
-CodeRadar wins on small-to-medium Python/Rust projects due to zero runtime boot overhead. On large TypeScript codebases, CodeGraph's hand-written per-language Rust walkers and flat-buffer emission are still faster than the generic `.scm`-query engine, but the gap narrowed from 2.77× to 1.75×. The optimization backlog lives in `docs/open-items.md` §2.8 (the old `performance-roadmap.md` was retired into the knowledge graph).
+**The key insight:** CodeGraph answers "what is this codebase?" — CodeRadar
+answers that **and** "what was it last week?" **and** "what would it look like
+if I changed X?" **and** "apply that change safely."
 
 ## Architecture
 
 > Full system design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ·
-> Operator cheat sheet: [`docs/QUICKREF.md`](docs/QUICKREF.md).
+> Operator cheat sheet: [`docs/QUICKREF.md`](docs/QUICKREF.md) ·
+> Migration plan: [`docs/okf-migration-plan.md`](docs/okf-migration-plan.md).
 
 ```
-Surfaces (Rust binary: CLI + MCP 49 tools; Python shim: CodeGraph)
+Surfaces (standalone Rust binary: CLI + MCP; Python shim: CodeGraph)
         │
-Rust coderadar facade/CLI/MCP (re-exports core_indexer)
+Rust workspace: rust/coderadar (facade/CLI/MCP/tests) + core_indexer
         │
-core_indexer (single-pass extraction, 41 grammars, resolve cascade L1-L4,
-              query engine, mutation plans, smells, clones, snapshots)
+core_indexer
+  Extract:  single-pass tree-sitter, 41 grammars
+  Resolve:  import → signature → framework → embedding cascade
+  Live:     in-memory ProjectedGraph, sub-ms queries, mutations, smells/clones
+  Cache:    disposable .coderadar/cache/graph.bin (postcard, BLAKE3 fingerprint)
+  History:  .git trees/blobs/diffs/path history via gix
+  Embed:    embroider 0.17.1 + ort 2.0.0-rc.13, Gemma-2 512d INT8 CPU
         │
-    Macrame 0.22 ledger (bitemporal facts) + SQLite hot store
-    + sha256 blobs + archive sibling + FTS5 + Phase-1 vector keys
+        │ okf-ops/1 HTTP via `okf serve` (OKFgraph 0.19.0)
+        ▼
+OKFgraph (schema v11): annotations/comments, open items, EditEvent provenance
+chains, Commit anchors, optional CodeEntity vectors (HNSW)
 ```
+
+CodeRadar keeps **no runtime SQLite database**. The live graph is an
+in-memory `ProjectedGraph` backed by a disposable `.coderadar/cache/graph.bin`
+that is rebuilt when missing, corrupt, or stale. Durable user data
+(annotations, comments, provenance events, optional code-entity vectors) lives
+only in OKFgraph and is reached through a single-writer `okf serve` owner over
+HTTP; CodeRadar never opens `okfgraph.db` and never links OKFgraph's store
+features. Git history and committed bytes come from `.git` through `gix`.
 
 | Metric | Value |
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
-| **Tests** | 1660 tests (503 Rust + 1157 Python) |
-| **Operations** | One name per graph operation on every surface that serves it: MCP tool `coderadar_<op>`, CLI command `coderadar <op>` (hyphenated), `CodeGraph.<op>()` — 27 ops (26 graph operations + `set_project` project switching, CLI: `-C`): explore, node, search, affected, resolve, query, search_similar, search_hybrid, compute_embeddings, module_children, callers, callees, diagnose, as_of, traverse, get_smells, dead_code, find_clones, find_scaffolding, replace_body, update_signature, rename, create_entity, reindex, update_file, status, set_project. `search_symbols` (keyword search) and `archive` (retention) are Python-API-only by design; `visualize`, `shell`, `git`, `exclude`, `watch`, `init`, `load-snapshot`, `store-repair` stay CLI-side (local-process concerns) — see the step-4 surface verdict in the v0.12 deviations log |
-| **Query surface** | Pest structural + Macrame agent traversals + vector search |
+| **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
+| **Surfaces** | CLI · MCP 43 tools (33 shared + 10 Rust-only helpers) · Python shim `coderadar` |
+| **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
-| **Agents** | MCP server over stdio — finds the project root, indexes in the background, and exits with its client |
+| **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
+| **Embeddings** | `google/embeddinggemma-2`, 512d, INT8 CPU (FP16 CUDA when configured), preprocessing `pp2` |
+| **Durable store** | OKFgraph 0.19.0 (`okf serve`, HTTP `okf-ops/1`) for annotations/comments/provenance/entity vectors |
 
 ## Quick Start
 
@@ -75,8 +87,13 @@ pip install coderadar-rs   # Rust-backed wheel shim (console CLI runs Rust in-pr
 # or install the standalone native binary:
 cargo install --path rust/coderadar
 
-# Write .coderadar.toml, create the store, run the first analysis
+# Write .coderadar.toml, create the disposable cache, run the first analysis
 coderadar init
+
+# Optional durable annotations/provenance/vectors: start the single writer and enable [okfgraph]
+# okf --db-path okfgraph.db serve
+# set `[okfgraph] enabled = true` in .coderadar.toml, then:
+coderadar status --format json
 
 # Every MCP tool `coderadar_<op>` is the command `coderadar <op>`
 # (underscores become hyphens), with the same arguments and the same text.
@@ -89,6 +106,18 @@ coderadar traverse "src/auth.py::validate_user" --direction upstream
 coderadar get-smells --rule-id god-class
 coderadar -C ../other-project status
 
+# Git history and bytes (no runtime database)
+coderadar as-of "2025-01-15T10:00:00Z" --valid
+coderadar as-of --at HEAD~5 --valid
+coderadar changes-between --t1 T1 --t2 T2 --valid
+coderadar history src/auth.py
+
+# Annotations, comments and open items (requires live OKFgraph owner)
+coderadar annotate "src/auth.py::validate_user" "- [ ] validate email domain"
+coderadar comment "src/auth.py::validate_user" "Called from every request path."
+coderadar annotations-on "src/auth.py::validate_user"
+coderadar open-items
+
 # Edits print a diff; --apply writes it
 coderadar rename "src/auth.py::validate_user" is_valid_user
 coderadar rename "src/auth.py::validate_user" is_valid_user --apply
@@ -96,7 +125,7 @@ coderadar rename "src/auth.py::validate_user" is_valid_user --apply
 # Scripts: --format json prints the data instead of the text
 coderadar dead-code --min-confidence 0.8 --format json
 
-# Keep the index current
+# Keep the cache current
 coderadar update-file src/auth.py     # one file (a deleted file is dropped)
 coderadar reindex                     # changed files; --full for everything
 coderadar watch src/ --debounce 50
@@ -114,17 +143,25 @@ coderadar skills install
 coderadar docs query-language
 ```
 
-> **0.13 removal.** The old CLI spellings (`analyze`, `rebuild`,
-> `update`, `stats`, `blame`, `git-clean`, `git-diff`) no longer exist.
-> Use `reindex`, `update-file`, `status`,
-> and `git blame` / `git is-clean` / `git diff`.
+> **0.13 removal.** The old CLI spellings (`analyze`, `rebuild`, `update`,
+> `stats`, `blame`, `git-clean`, `git-diff`) no longer exist. Use `reindex`,
+> `update-file`, `status`, and `git blame` / `git is-clean` / `git diff`.
+
+> **0.17 switchover.** Removed operations from the old ledger/store era:
+> `ingest_history` / `ingest-history`, `ingest_status` / `ingest-status`,
+> `verify_history` / `verify-history`, `backfill_commit_index`,
+> `backfill_commit_messages`, `archive`, `store-repair`, and `rebuild-store`.
+> `sync_git` and `migrate_to_commit_time` remain public entry points but return
+> explicit unavailable refusals naming the Phase 3 ledger removal. Annotation
+> operations remain proxies over OKFgraph; without a live owner they return
+> `OKF_UNAVAILABLE` naming `okf serve`.
 
 ## Python API
 
 ```python
 import coderadar
 
-# Index into memory. `coderadar init` is what creates the persistent store —
+# Index into memory. `coderadar init` is what creates the disposable cache —
 # analyze only writes to one that already exists, so a wrong path cannot
 # leave a `.coderadar/` behind for the next root lookup to find.
 graph = coderadar.analyze("src/")
@@ -165,24 +202,28 @@ smells = graph.get_smells(rule_id="god-class")
 dead = graph.dead_code(min_confidence=0.8)
 print(graph.status())
 
-# Temporal queries (Macrame bitemporal)
-past = graph.as_of("2026-08-01T00:00:00Z")
+# History reads from Git through gix
+past = graph.as_of("2026-08-01T00:00:00Z", valid=True)
+history = graph.history_of("src/auth.py")
+
+# Annotations/comments/open items are OKFgraph proxies (need [okfgraph] enabled + okf serve)
+note = graph.annotate("src/auth.py::validate_user", "- [ ] check domain rule\n")
+versions = graph.annotations_on("src/auth.py::validate_user")
+items = graph.open_items("src/auth.py")
+exported = graph.export_annotations("annotations.json")
 ```
 
 ### Entity IDs
 
 Stored ids are canonical root-relative form: `<relative-path>::<Qualified.name>`
 with forward slashes and no `./` prefix
-(`src/auth.py::validate_user`) — one spelling on every platform, so ids
-saved in a snapshot, baseline or CI artefact on one OS resolve on another.
-The form is minted at write time by every path (analyze, `update_file`, the
-store migration), so `analyze(".")` and `analyze(<abs-root>)` produce
-identical keys. Pasted variants (absolute paths, backslashes, a leading
-`./`) still resolve at every tool boundary, but prefer the canonical form in
-scripts. A store written before 0.10 spells ids the old way
-(`.\src\auth.py::validate_user`); `load` refuses it rather than serving a
-half-broken graph, and the next analyze re-keys it (`coderadar store-repair`
-reports the count).
+(`src/auth.py::validate_user`) — one spelling on every platform, so ids saved
+in a test, baseline or CI artefact on one OS resolve on another. The form is
+minted at write time by every path (`analyze`, `update_file`), so
+`analyze(".")` and `analyze(<abs-root>)` produce identical keys. Pasted
+variants (absolute paths, backslashes, a leading `./`) still resolve at every
+tool boundary, but prefer the canonical form in scripts. No legacy runtime
+database is opened; entity ids are always rebuilt from current files and Git.
 
 ## MCP Server
 
@@ -202,9 +243,16 @@ coderadar mcp serve --path .   # or say where it is
 }
 ```
 
-The server key is yours: `"cr"` works identically and keeps client
-configs short. Tool names keep the full `coderadar_` prefix either way —
-the key names the server, the prefix names the tools.
+The server key is yours: `"cr"` works identically and keeps client configs
+short. Tool names keep the full `coderadar_` prefix either way — the key names
+the server, the prefix names the tools.
+
+The Rust MCP server exposes 43 tools: the 33 shared `coderadar_*` tools plus
+10 Rust-only helpers (`blob_get`, `stale_files`, `read_source`, `history_of`,
+`branches`, `reingest_merged_commits`, `context`, `lsp_status`,
+`lsp_definition`, `lsp_override`). Bundled resources `skills://coderadar-mcp`,
+`skills://coderadar-cli` and `docs://query-language` ship in the wheel and the
+binary.
 
 MCP clients launch servers from wherever they happen to be, so the server does
 not assume the cwd is the project:
@@ -231,8 +279,8 @@ not assume the cwd is the project:
   loose` — anything else errors instead of returning empty.
 - **Same directory as the index.** The process moves onto the resolved root
   before indexing, because entity ids are canonical root-relative form
-  (`src/auth.py::validate_user`) and every read helper — Rust or Python
-  — resolves them against the recorded indexed root, never the cwd.
+  (`src/auth.py::validate_user`) and every read helper resolves them against
+  the recorded indexed root, never the cwd.
 - **Fast handshake.** Indexing runs on a background thread; a tool call that
   arrives early waits, then reports elapsed seconds rather than answering from
   a half-built graph. While waiting, heartbeats (`[coderadar] indexing … Ns
@@ -255,17 +303,15 @@ not assume the cwd is the project:
 - **Tool names are prefixed by the client.** Clients usually namespace tools
   as `<server>_<tool>`, so a server registered as `coderadar` shows them as
   `coderadar_coderadar_explore` and so on (or as `coderadar_explore` under a
-  gateway that merges servers). Call tools by the name the client
-  advertises, not the bare names used in this README
-  (CODERADAR_BUGS_QUIRKS.md #10).
-- **Default excludes.** The file walk skips a 15-directory build-output
-  baseline (`.venv/`, `node_modules/`, `target/`, `dist/`, `build/`,
-  `__pycache__/`, `.git/`, …) on top of `.gitignore` and `[project] exclude`,
-  and one shared matcher enforces it in every pass — walker, star exports,
-  framework extraction, watcher, and staleness — so generated artifacts never
-  pollute counts or smells. `coderadar exclude list|add|remove` edits the
-  config; `--exclude` narrows a single `reindex`; `coderadar status`
-  prints the effective stack.
+  gateway that merges servers). Call tools by the name the client advertises,
+  not the bare names used in this README.
+- **Default excludes.** The file walk skips a build-output baseline (`.venv/`,
+  `node_modules/`, `target/`, `dist/`, `build/`, `__pycache__/`, `.git/`, …) on
+  top of `.gitignore` and `[project] exclude`, and one shared matcher enforces
+  it in every pass — walker, star exports, framework extraction, watcher, and
+  staleness — so generated artifacts never pollute counts or smells.
+  `coderadar exclude list|add|remove` edits the config; `--exclude` narrows a
+  single `reindex`; `coderadar status` prints the effective stack.
 
 ## Language Support
 
@@ -285,13 +331,19 @@ not assume the cwd is the project:
 | L4 | Embedding (Python) | 0.20–0.39 | Python |
 | L5 | LSP Override | — | **Planned** — not wired into the cascade |
 
-> **L5 (LSP Override) is planned, not shipped.** `py_agent/src/coderadar/lsp/` holds a server pool and an override type, but no production path reaches them — the resolution cascade runs L1–L4 only. The row is kept here because the layer numbering is referenced throughout the specs; it will move to shipped when the override is wired behind its config flag.
+> **L5 (LSP Override) is planned, not shipped.** LSP helper surfaces exist, but
+> production resolution still runs L1–L4 only. The row is kept because the
+> layer numbering is referenced throughout the specs.
 
-> **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1 and its placeholder module has been removed.** CodeGraph ships 30+ languages at production scale with zero Stack Graphs crate dependency — compiler-grade scope disambiguation is not required for MCP agent use cases. `EdgeProvenance::StackGraph` and `ResolutionMethod::StackGraph` remain as stored vocabulary for legacy records.
+> **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1.** Compiler-grade
+> scope disambiguation is not required for MCP agent use cases.
+> `EdgeProvenance::StackGraph` and `ResolutionMethod::StackGraph` remain as
+> stored vocabulary for legacy records.
 
 ## Framework Resolvers
 
-CodeRadar detects and extracts framework-specific patterns that tree-sitter can't see:
+CodeRadar detects and extracts framework-specific patterns that tree-sitter
+can't see:
 
 | Framework | Language | Detection | Extracted Patterns |
 |-----------|----------|-----------|-------------------|
@@ -309,189 +361,119 @@ CodeRadar detects and extracts framework-specific patterns that tree-sitter can'
 | **Vue Router** | JS/TS | `package.json` | `createRouter` route objects, lazy `import()` component resolution, `addRoute` dynamic routes |
 | **React Router** | JSX/TSX | `package.json` | JSX `<Route>` declarations, v6 data router objects, `<Link>`/`<NavLink>` navigation tracking |
 
-Framework edges are registered in the Rust graph — agents can trace from URL patterns to handler functions via `callers()` / `callees()`.
+Framework edges are registered in the Rust graph — agents can trace from URL
+patterns to handler functions via `callers()` / `callees()`.
 
-## v0.12.0 Highlights — history becomes real
+## Current capabilities
 
-Source history, keyword search, framework routes, Rust resolution, and
-agent enablement — the full v0.12 plan per its release gate (see
-`CHANGELOG.md`).
+- **Extraction and live graph.** Single-pass tree-sitter extraction over 41
+  grammars feeds an in-memory `ProjectedGraph` with reverse call/import/
+  inheritance indexes. The disposable `.coderadar/cache/graph.bin` holds the
+  postcard-serialized extraction cache with a BLAKE3 `coderadar.cache.v1`
+  config fingerprint; missing, corrupt, stale, or mismatched caches are
+  discarded and rebuilt from source.
+- **History and bytes from Git.** `gix` reads commits, trees, blobs, branches,
+  tags, diffs, renames, path history and worktree status directly from `.git`.
+  `as_of`, `changes_between`, `history` and byte reads are honest about
+  before-history and unavailable-content cases; no history ledger is
+  persisted outside Git.
+- **Annotations, comments and open items.** All annotation operations are
+  proxies over OKFgraph 0.19.0 `okf-ops/1` (`annotations_*`, `comments_*`,
+  `open_items`). The deterministic markdown lint/repair boundary stays in
+  Rust. Without `[okfgraph] enabled = true` and a live `okf serve` owner they
+  fail with `OKF_UNAVAILABLE` naming the remedy.
+- **Provenance.** Successful and refused mutation attempts record `EditEvent`
+  batches in OKFgraph (`provenance_record_edit`, `provenance_record_commit`)
+  using BLAKE3 `coderadar.file.v1` pre/post hashes, unified diffs, session ids,
+  HEAD-aware `based_on`, and lazy `external_edit` detection. Chains verify via
+  `provenance_verify_chain` and `provenance_agent_blame`.
+- **Embeddings and vectors.** `embroider 0.17.1` with `ort 2.0.0-rc.13` runs
+  `google/embeddinggemma-2` at 512 dimensions, INT8 precision on CPU (FP16 on
+  CUDA when explicitly configured), preprocessing `pp2`. Dedup keys use
+  `{model}#pp2#{BLAKE3("coderadar.embed_body.v1", text)}`. The default
+  `embedding.store = "okfgraph"` persists vectors in CodeRadar's OKFgraph DB
+  via `code_entities_upsert_embeddings` / `code_entities_search`;
+  `embedding.store = "local"` writes a disposable BLAKE3-keyed
+  `.coderadar/cache/vectors.bin`. Mismatched model/dimension/precision pins are
+  refused; deterministic test vectors are opt-in.
+- **Analysis.** Smell rules with confidence tiers and strictness profiles;
+  deterministic token → MinHash → LSH → TED clone detection; entry-point-aware
+  dead code; CFG metrics; harmonic centrality; scaffolding/secrets scan.
+- **Mutations.** Plan-then-apply with byte-span verification, stale-write
+  rejection, parse verification, atomic write/restore, and six public outcomes
+  (`Applied`, `RolledBack`, `RejectedStale`, `RejectedPolicy`,
+  `ApplyIncomplete`, `RollbackIncomplete`).
+- **Surfaces.** 33 shared operations on MCP, CLI and Python, plus Rust-only
+  helper tools and local-process commands. Bundled skills and query reference
+  are drift-tested and packaged in both wheel and sdist.
 
-- **Source history in blobs (DR-25).** Every indexed generation puts its
-  bytes as SHA-256 content-addressed blobs (`macrame-db` 0.19); the digest
-  rides `extra.coderadar.source_blob`, diffs compute on read.
-  `Snapshot.read_bytes` serves exact bytes-at-T (CRLF included), `read_source`
-  the display form; missing blobs are `ContentUnavailable`, distinct from
-  absent-at-T. `[retention] archive_after_days` moves cold bytes to a
-  sibling archive file (hot+cold backup + restore tested); analyze never
-  auto-archives. Default-on-with-notice (DR-30): blob counts on every
-  report surface are the notice; kill-switch
-  `[database] store_source_blobs=false`.
-- **FTS5 keyword search (DR-34).** `search_symbols()` over
-  trigger-maintained `concepts_fts` — escaped-by-default, live-only,
-  single-digit milliseconds; Python-API-only by design.
-- **Framework routes (DR-10).** Routes are canonical `route` concepts with
-  persisted route→handler edges; `resolve /users/:id` follows them, with
-  zero tree walks at steady state.
-- **Rust cross-module resolution (DR-13).** `use` parsing (groups, globs,
-  aliases, `crate`/`super`/`self` roots) + `::` call chains; `Self::assoc`
-  and `Enum::Variant` resolve; self-corpus asserted edges 999 → 1320,
-  dead-code findings 100 → 57.
-- **Embeddings Phase 1 (DR-11).** Model id + preprocessing in the dedup key,
-  write/query dimension gates, `recompute` flag on every surface;
-  persistence stays 0.13.
-- **Agent enablement (P2).** `coderadar/skills/coderadar-mcp` +
-  `coderadar/skills/coderadar-cli` (source of truth, bundled in the wheel,
-  registry drift-tested); `coderadar skills install` copies both packs into
-  `~/.claude/skills` and `~/.config/opencode/skills` (`--dest`/`--project`
-  for other harnesses). Release-gate history proof (`as_of` → old/new names
-  *and* bytes), read-path discipline pinned.
-- **Upstream fix.** `macrame-db` 0.19.1 repairs the historical loader
-  (opticsWolf/Macrame#3) via the bitemporal composition; the rename-fixture
-  reproducer is green and un-ignored, production stays on the state fold by
-  decision.
+## Migration from v0.16
 
-## Feature highlights — v0.5 → v0.11
+CodeRadar 0.17 stores no runtime SQLite database and no longer reads the old
+`coderadar.db` store. To carry annotations and comments forward:
 
-Everything below shipped before v0.12 and still holds. Per-version detail
-lives in `CHANGELOG.md`; the numbers are CI-guarded (1660 tests and
-counting, clippy/ruff/fmt green and blocking, 100/100 resolution
-precision-recall on the benchmark corpus).
+```bash
+# 1. In the previous v0.16 install, export annotations/comments to JSON:
+coderadar export-annotations --out annotations.json
+# (Optionally copy .coderadar/store/coderadar.db plus -wal/-shm sidecars
+#  yourself before upgrading; the new runtime never opens them.)
 
-**Index & serve.** Single-pass tree-sitter extraction (41 grammars: 12
-Tier-1 with signature tests, 29 Tier-2), parallel pipeline, per-file
-incremental `update_file` plus a debounced file watcher. The MCP server and
-CLI cold-start from the Macrame ledger instead of re-indexing every session
-(`build_graph`: load + refresh changed files only); the last project per
-launch directory persists across restarts. Canonical forward-slash ids on
-every path, one shared exclude matcher, `store-repair` + auto-retirement for
-legacy rows, `-C/--project` with marker walk-up from any subdirectory.
+# 2. In v0.17, with an OKFgraph 0.19.0 owner serving the project DB:
+coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db
+```
 
-**Resolution.** `self` attribute calls, typed locals and constructor results
-resolve to real edges; relative imports, aliases, function-local imports,
-module initializers, and transitive re-export chains all produce edges.
-Thirteen framework resolvers (Django, Flask, FastAPI, Express, Rails,
-NestJS, Vue/React Router, …) register route → handler edges in the graph.
-Cross-file MRO with populated subclasses/importers/overrides indexes.
-Rename rewrites attribute call sites and cascades base/override renames;
-what the graph cannot resolve is reported as `unverified_sites`, never
-silently skipped.
-
-**Read.** A real query language (`functions where …`, generated reference,
-"did you mean" on unknown fields) next to multi-token `search_entities`,
-embedding `search_similar`, whole-graph `traverse` over all four asserted
-edge kinds with honest `unresolved` targets, temporal `as_of`, blast-radius
-`affected` (centrality-ranked), and `diagnose`. Misses say which tokens
-were tried and where to look next.
-
-**Analysis.** Twelve smell rules with confidence tiers and strictness
-profiles; deterministic token→MinHash→LSH→TED clone detection
-(byte-identical across processes); reachability dead code from an
-entry-point ladder (framework decorators, protocol members, public API,
-`pyproject` scripts, `__all__`) with evidence and distances — self-corpus
-findings fell 269 → 121 as resolution improved while recall held 99.97 %.
-CFG metrics, harmonic centrality, and a scaffolding/secrets scanner
-round it out.
-
-**Mutate.** Plan-then-apply with byte-span verification: every edit carries
-a content hash (stale writes rejected), the written file must parse
-(failures diagnose, never silently apply), docstrings survive body replace,
-and method renames cascade. Dry-run unless applied; the allow-list is
-root-anchored; the watcher's write guard skips the engine's own writes.
-
-**Surfaces.** 27 operations, one name each — `coderadar_<op>` (MCP),
-`coderadar <op>` (CLI), `CodeGraph.<op>()` — all calling one shared `ops`
-function, pinned by parity tests. CLI takes `--format json`, logs to
-stderr (exit 2 bad input, 1 otherwise), pipes UTF-8 everywhere; `status`
-reports project, config, store, and freshness.
-
-
-### Renamed in v0.11 (aliases removed in 0.13)
-
-Old CLI and Python names no longer exist.
-Update client allow-lists and scripts that call tools by name: the 17 `codegraph_*` tools are now `coderadar_*`, and `node`/`affected` take `entity_id`.
-
-| Old | New |
-|-----|-----|
-| `coderadar analyze PATH` / `rebuild PATH` | `coderadar -C PATH reindex --full` |
-| `coderadar update FILE` | `coderadar update-file FILE` |
-| `coderadar stats` | `coderadar status` |
-| `coderadar blame` / `git-clean` / `git-diff` | `coderadar git blame` / `git is-clean` / `git diff` |
-| `coderadar traverse --depth/--edges` | `--max-depth/--edge-kinds` |
-| `CodeGraph.find` | `CodeGraph.node` |
-| `CodeGraph.callers_of` / `callees_of` | `callers` / `callees` |
-| `CodeGraph.plan_body_replacement` / `plan_signature_update` | `plan_replace_body` / `plan_update_signature` |
-| `CodeGraph.explore(start_id=…, max_depth=…)` (call-graph walk) | `CodeGraph.traverse` |
-| `CodeGraph.traverse(edge_types=…)` | `edge_kinds=…` |
-
-> **Upgrading from 0.9.x:** old-spelling stores are refused with the migration hint;
-> `reindex` (or a cold start, which does it automatically) re-keys them.
+`migrate annotations` accepts only a pre-exported `coderadar.annotations.v1`
+JSON document. `--export PATH` is required (`--store PATH` is a deprecated
+alias); the JSON source is read in place and is never renamed, moved, or
+deleted, and the report's `backup` field is always `null`. Passing a legacy
+SQLite database is refused with guidance to export it from v0.16 first. The
+new install starts from an empty/rebuildable `.coderadar/cache/graph.bin` and
+reads history directly from `.git`; no old history state is migrated. See
+[`docs/INSTALL.md`](docs/INSTALL.md) for migration details.
 
 ## Project Structure
 
 ```
-core_indexer/              # Rust core
-  queries/                 # 41 .scm query files (one per Tier-1/2 language)
+core_indexer/               # Rust core library (PyO3 `coderadar._core` + rlib)
+  queries/                  # 41 tree-sitter .scm query files
   src/
-    extract/               # Tree-sitter: tagger (query cursor) + walker (hierarchy) + docstring + decorators
-    update/                # Incremental diff + patch + WAL
-    resolve/               # Resolution cascade (import_graph, orchestrator, signature, cache)
-    query/                 # Pest grammar + execution engine
-    mutation/              # AST-aware refactoring (rope, indent, unified diffs, WriteGuard)
-    fs/                    # File watcher (notify) + git integration
-    graph/                 # In-memory ProjectedGraph, parallel extraction, reverse indexes,
-                           #   call/import/inheritance resolution, traversal, persistence,
-                           #   dead-code reachability + RTA-lite (deadcode/, rta_lite.rs),
-                           #   structured CFG (cfg.rs), harmonic centrality (centrality.rs)
-    clones/                # Token-level clone detection: normalized tokens, MinHash + banded
-                           #   LSH, Type-1/2/3 funnel, Zhang–Shasha TED verification (apted.rs)
-    scaffold/              # AI-scaffolding detector tables + secrets scanner
-    smells/                # Native code-smell engine (metrics pass, 12 rules incl. dead-code /
-                           #   dead-branch / intra-dead-statements, engine, registry,
-                           #   strictness profiles, tri-state const evaluator)
-    storage.rs             # Macrame concept/edge persistence
-    lib.rs                 # PyO3 FFI bindings
+    extract/                # tree-sitter tagger/walker/docstrings/decorators
+    resolve/                # import graph, signature, framework, embedding cascade
+    graph/                  # ProjectedGraph, resolution, traversal, dead code, CFG, centrality
+    mutation/               # AST-aware plans, rope/spans, indent, verification, rollback
+    smells/ clones/ scaffold/
+    query/                  # Pest grammar, execution, schema
+    cache.rs                # disposable graph.bin (postcard + BLAKE3 fingerprint)
+    git_history.rs          # gix-backed Git history reads and byte lookup
+    okf/                    # OKFgraph HTTP bridge: annotations, enrich, provenance, hash, runtime
+    vector_store.rs         # OKFgraph vectors or disposable local vectors.bin
+    lexical.rs              # in-memory lexical index
+    fs/                     # gix + watcher backends
+    lib.rs                  # PyO3 bindings + high-level `_core` functions
 
-rust/coderadar/python/coderadar/
-    __init__.py             # installed Rust shim (delegates to _native)
-    cli.py                  # console entry point -> _native.cli_run
-    mcp/                    # Python MCP shim over the Rust engine
-    skills/ docs/           # bundled agent skills + query reference
+rust/coderadar/
+  src/                      # standalone binary (`coderadar`) + PyO3 facade (`_native`)
+  python/coderadar/         # installed wheel shim package, bundled skills/docs
 
-rust/coderadar/src/         # standalone binary + PyO3 facade/CLI/MCP
-  lib.rs cli.rs mcp.rs port.rs ...
 py_agent/src/coderadar/     # Python reference implementation (tests/diff only; not shipped)
-    resolvers/             # 13 framework resolvers: Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router
-    embedding/             # Content-addressed dedup
-    agent/                 # GraphRAG query pipeline
-    docs/                  # Bundled references (query-language.md)
-    lsp/                   # Persistent LSP warm pool
-    mutation/              # Tool router for LLM
-    mcp/                   # MCP server
-      server.py            #   35 tools + guidance
-      roots.py             #   project-root ladder and marker walk-up
-      startup.py           #   background index, ensure_ready()
-      lazy.py              #   roots/list retry on the first tool call
-      lifecycle.py         #   handshake timeout, parent watchdog, teardown
-    query/                 # Query planner + templates + cache
-    skills/                # Agent skill packs (SKILL.md), bundled in the wheel
-    visualizers/           # Mermaid + Graphviz (SCC cycle highlighting)
+  resolvers/                # 13 framework resolvers
+  embedding/                # dedup keys and embedding helpers
+  query/                    # query planner/client
+  mutation/                 # guarded mutation routing
+  mcp/server.py             # reference MCP server (33 shared tools)
+  skills/ docs/             # bundled agent skills + query reference
 
-docs/                      # Live doc set: ARCHITECTURE.md (system design),
-                           #   QUICKREF.md (operator cheat sheet), v0.12 trio +
-                           #   deviations, store-and-retention, smell reference,
-                           #   open-items, BUGS_QUIRKS. Retired docs live in
-                           #   OKFgraph. The generated query-language reference
-                           #   ships in the package (`coderadar docs`).
-tests/                     # 1157 Python tests (E2E incl. dead-code/clones/scaffold/CFG/
-                           #   centrality/dead-branch/RTA goldens, mutation E2E, MCP,
-                           #   framework resolvers, ingest parity, benchmarks)
-  mcp/                     # Root resolution, background init, lifecycle, project_path
+tests/                      # Python pytest suite (reference + facade + fixtures)
+scripts/                    # release/version/asset/fixture helpers
+docs/                       # live docs: ARCHITECTURE, INSTALL, QUICKREF, migration plan, specs
 ```
 
 ## Configuration
 
-`.coderadar.toml` at the project root is the only configuration file; `coderadar init` writes a starter one. Every key in it is read by something, and `coderadar reindex` prints a line naming any key it could not use, so a stale or misspelled setting says so instead of sitting silent.
+`.coderadar.toml` at the project root is the only configuration file;
+`coderadar init` writes a starter one. Every key is read by something, and
+`coderadar reindex` prints a line naming any key it could not use, so a stale
+or misspelled setting says so instead of sitting silent.
 
 ```toml
 # .coderadar.toml
@@ -501,25 +483,26 @@ tests/                     # 1157 Python tests (E2E incl. dead-code/clones/scaff
 # roots = ["src/", "tests/"]
 exclude = ["**/__pycache__/**", "**/.venv/**"]
 
-[database]
-path = ".coderadar/store/coderadar.db"
-# Source-blob write path (§1.9, default-on-with-notice per DR-30):
-# blob counts on every report surface are the notice; `false` is the
-# kill-switch. `blob_exclude` unions with the secret belt (*.env et al).
-store_source_blobs = true
-# blob_exclude = ["**/secrets/**"]
-
-[retention]
-# Days-hot cutoff (§3.4): archive blobs older than this on explicit
-# `CodeGraph.archive()` / `ops.archive()` only — analyze never
-# auto-archives. Unset (default) means no file default.
-# archive_after_days = 30
+# Legacy `[database] path` is accepted with a deprecation warning and mapped
+# to the disposable cache/runtime; it is never opened as a database.
 
 [embedding]
-# Indexing and search must name the same model: a dimension mismatch produces
-# confident nonsense rather than an error.
-model = "BAAI/bge-small-en-v1.5"
-dimension = 384
+# CodeRadar's explicit pins for its own OKFgraph DB. Mismatched spaces are
+# refused rather than silently falling back.
+model = "google/embeddinggemma-2"
+dimension = 512
+precision = "int8"
+device = "cpu"
+preprocess_version = 2
+store = "okfgraph"          # or "local" for disposable .coderadar/cache/vectors.bin
+
+[okfgraph]
+# Start the owner with `okf --db-path okfgraph.db serve`, then set enabled = true.
+enabled = false
+repo_id = "/absolute/project/root"   # canonical root with forward slashes
+db_path = "okfgraph.db"              # relative to project root unless absolute
+# url = "http://127.0.0.1:8765"      # optional explicit owner URL
+# token_file = "okfgraph.db.serve.token"
 
 [watch]
 debounce_ms = 100
@@ -533,12 +516,11 @@ deny = [".git/", ".coderadar/", "/migrations/", "/*.lock", "/generated/"]
 
 [resolution]
 min_confidence = 0.3
-
-[resolution.import_graph]
-max_import_depth = 3
 ```
 
-`[resolution.signature]` and `[query]` are accepted and stored but not yet read on any live path — they wait on the code that would consume them. `[resolution.lsp]` is accepted by the schema and deliberately absent from the starter file: the pool it configures is never constructed, so a value there would only be noise.
+`[resolution.signature]` and `[query]` are accepted and stored but not yet read
+on any live path. `[resolution.lsp]` configures optional language-server
+helpers and is deliberately absent from the starter file.
 
 ## License
 

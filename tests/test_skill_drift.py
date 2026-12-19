@@ -110,7 +110,10 @@ class TestCliSkillDrift:
         for cmd in re.findall(r"coderadar ([a-z][a-z-]+)", _skill("coderadar-cli")):
             if cmd in {"old", "new"}:  # prose in the Renamed section
                 continue
-            assert cmd in _main.commands or cmd in {"search-symbols"}, (
+            # `migrate annotations` is handled by the Rust CLI's external
+            # subcommand path (not a reference Click command), and
+            # `search-symbols` is API-only; both are documented deliberately.
+            assert cmd in _main.commands or cmd in {"search-symbols", "migrate"}, (
                 f"skill teaches phantom command: {cmd}")
 
     def test_search_symbols_marked_api_only(self):

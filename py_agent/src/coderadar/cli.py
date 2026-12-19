@@ -634,44 +634,6 @@ def as_of(timestamp: str, symbols: tuple, query_text: str, at: str | None,
             query="`coderadar query`", search="`coderadar search`"))
 
 
-@main.command(name="verify-history")
-@click.option("--from", "from_ts", default=None,
-              help="Window start (ISO 8601 UTC). Omit for the first generation.")
-@click.option("--to", "to_ts", default=None,
-              help="Window end (ISO 8601 UTC). Omit for the last generation.")
-@click.option("--generations", default=25, show_default=True, type=int,
-              help="How many generations to sample (both window ends always included).")
-@click.option("--all", "all_generations", is_flag=True,
-              help="Sweep every generation in the window instead of sampling.")
-@click.option("--branch", default="main", show_default=True,
-              help="Ledger branch to verify.")
-@click.option("--offenders", default=10, show_default=True, type=int,
-              help="Offending ids to list per outcome (0 hides the list).")
-@_format_option
-def verify_history(from_ts: str | None, to_ts: str | None, generations: int,
-                   all_generations: bool, branch: str, offenders: int, fmt: str):
-    """Report per-generation byte coverage (MCP coderadar_verify_history)."""
-    from . import ops, render
-    _enter_project()
-    _op(fmt, lambda: ops.verify_history(
-            from_ts, to_ts, generations, all_generations, branch, offenders),
-        lambda result: render.verify_history(result, offenders=offenders))
-
-
-@main.command(name="ingest-status")
-@click.option("--store", "store_path", default=None,
-              help="Store to read. Default: the loaded project's store.")
-@_format_option
-def ingest_status(store_path: str | None, fmt: str):
-    """Report the store's own ingest state (MCP coderadar_ingest_status)."""
-    from pathlib import Path as _Path
-
-    from . import ops, render
-    store = str(_Path(store_path).resolve()) if store_path else None
-    _enter_project()
-    _op(fmt, lambda: ops.ingest_status(store_path=store), render.ingest_status)
-
-
 @main.command(name="changes-between")
 @click.option("--t1", "t1", required=True,
               help="Window start (ISO 8601 UTC).")
@@ -904,92 +866,6 @@ def import_annotations(source: str, on_conflict: str,
     except ops.OpError as e:
         _fail(e)
     _emit(fmt, result, render.import_annotations)
-
-
-@main.command(name="rebuild-store")
-@click.option("--repo", default=".", show_default=True,
-              help="Git repository the history is read from.")
-@click.option("--store", "store_path", default=None,
-              help="Store file to rebuild (default: <repo>/.coderadar/store/coderadar.db).")
-@click.option("--branches", default=None,
-              help="Comma-separated branches (default: the D-6 c selection, trunk first).")
-@click.option("--parent-ref", default="main", show_default=True,
-              help="Trunk ref fork points are computed against.")
-@click.option("--export", "export_path", default=None,
-              help="Where the annotation export lands (default: beside the store).")
-@click.option("--on-conflict", "on_conflict", type=click.Choice(["error", "skip"]),
-              default="error", show_default=True,
-              help="An id that already exists refuses, or is skipped and reported.")
-@click.option("--embed", is_flag=True,
-              help="Recompute vectors after the rebuild (a final-state pass).")
-@_format_option
-def rebuild_store(repo: str, store_path: str | None, branches: str | None,
-                  parent_ref: str, export_path: str | None,
-                  on_conflict: str, embed: bool, fmt: str):
-    """Rebuild a store from git plus its exported annotations (P8, A-9/INV-18)."""
-    from pathlib import Path as _Path
-
-    from . import ops, render
-    # Absolute before _enter_project chdirs: --repo/--store name the
-    # caller's directory, not the marker project.
-    repo = str(_Path(repo).resolve())
-    store_path = str(_Path(store_path).resolve()) if store_path else None
-    export_path = str(_Path(export_path).resolve()) if export_path else None
-    branch_list = [b.strip() for b in branches.split(",")] if branches else None
-    if branch_list is not None and not all(branch_list):
-        raise click.BadParameter("--branches holds an empty name.")
-    _enter_project()
-    # No _op here: it loads the graph, and the rebuild needs a process
-    # that has not opened the store (the op's own precondition).
-    try:
-        result = ops.rebuild(repo, store_path=store_path, branches=branch_list,
-                             parent_ref=parent_ref, export_path=export_path,
-                             on_conflict=on_conflict, embed=embed)
-    except ops.OpError as e:
-        _fail(e)
-    _emit(fmt, result, render.rebuild)
-
-
-@main.command(name="ingest-history")
-@click.option("--repo", required=True,
-              help="Git repository to ingest (any path; history is read from git).")
-@click.option("--branch", default="main", show_default=True,
-              help="Git branch whose first-parent history to ingest.")
-@click.option("--lineage", default=None,
-              help="Lineage to write (default: the branch name; 'main' is the trunk). "
-              "An explicit 'main' lineage with a non-main branch is refused.")
-@click.option("--parent-ref", default="main", show_default=True,
-              help="Trunk ref the branch fork point is computed against.")
-@click.option("--from", "from_sha", default=None,
-              help="Exclusive window start (a sha). Omit to resume from the cursor "
-              "(or start at the root / fork). "
-              "A sha that is not the cursor is refused (INV-10).")
-@click.option("--to", "to_sha", default=None,
-              help="Backfill window end (a sha): write every commit after --from and "
-              "strictly before it, as closed intervals. Must be the lineage's belief "
-              "start (the report's belief_start) — windows are newest-first chunks.")
-@click.option("--dry-run", is_flag=True,
-              help="Plan without writing anything (no store creation, no fork, no cursor).")
-@click.option("--store", "store_path", required=True,
-              help="Store file to write (created as a commit-time store when missing). "
-              "A legacy index-now store is refused (INV-12).")
-@_format_option
-def ingest_history(repo: str, branch: str, lineage: str | None,
-                   parent_ref: str, from_sha: str | None, to_sha: str | None,
-                   dry_run: bool, store_path: str, fmt: str):
-    """Ingest a git branch's history onto the trunk or a branch lineage (P5a.3/P5a.4, DR-41)."""
-    from pathlib import Path as _Path
-
-    from . import ops, render
-    # Absolute before _enter_project chdirs: relative --repo/--store name
-    # the caller's directory, not the marker project.
-    repo = str(_Path(repo).resolve())
-    store_path = str(_Path(store_path).resolve())
-    _enter_project()
-    _op(fmt, lambda: ops.ingest_history(repo, branch, from_sha, dry_run,
-                                        lineage=lineage, parent_ref=parent_ref,
-                                        to_sha=to_sha, store_path=store_path),
-        lambda result: render.ingest_history(result))
 
 
 @main.command()
@@ -1445,36 +1321,6 @@ def load_snapshot(snapshot: str, root: str | None):
     except Exception as e:  # noqa: BLE001 - CLI boundary reports, then exits 1
         console.print(f"[yellow]load_snapshot failed:[/yellow] {e}")
         raise SystemExit(1)
-
-
-@main.command(name="store-repair")
-@click.option("--db", "db_path", default=None,
-              help="Path to the Macrame store file (default: the project's).")
-@click.option("--delete", is_flag=True,
-              help="Delete the store file outright instead of repairing "
-              "(last resort: unreadable rows cannot be retired, only dropped).")
-def store_repair(db_path: str | None, delete: bool):
-    """Report load-blocking rows and retire what is safely retireable.
-
-    Prints live v1-leftover and unreadable counts, retires the v1 rows so
-    the next cold load succeeds — an instant fix without reindexing.
-    With --delete, removes the store file so the next analyze starts clean.
-    """
-    (db_path,) = _enter_project(db_path)
-    db_path = db_path or ".coderadar/cache/graph.bin"
-    from . import ops, render
-    try:
-        result = ops.store_repair(db_path, delete=delete)
-    except Exception as e:  # noqa: BLE001 - CLI boundary reports, then exits 1
-        console.print(f"[red]Repair failed:[/red] {e}")
-        raise SystemExit(1)
-    if "missing" in result:
-        console.print(f"[yellow]{render.store_repair(db_path, result)}[/yellow]")
-        return
-    if "deleted" in result:
-        console.print(f"[green]{render.store_repair(db_path, result)}[/green]")
-        return
-    console.print(render.store_repair(db_path, result))
 
 
 def _print_effective_excludes() -> None:

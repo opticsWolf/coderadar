@@ -8,7 +8,11 @@ Usage:
     pytest tests/test_e2e.py -v -k "test_full_pipeline"
 """
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -35,6 +39,14 @@ except ImportError:
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "python"
 E2E_DIR = FIXTURES_DIR / "e2e_project"
 CROSS_DIR = FIXTURES_DIR / "cross_file"
+# Analyze private copies: the fixture dirs live inside this Git working tree,
+# so analyzing them directly would plant `.coderadar/cache` under fixtures.
+_WORK_ROOT = Path(tempfile.mkdtemp(prefix="coderadar_e2e_"))
+atexit.register(shutil.rmtree, _WORK_ROOT, ignore_errors=True)
+E2E_WORK = _WORK_ROOT / "e2e_project"
+CROSS_WORK = _WORK_ROOT / "cross_file"
+shutil.copytree(E2E_DIR, E2E_WORK)
+shutil.copytree(CROSS_DIR, CROSS_WORK)
 
 # ── Helper ────────────────────────────────────────────────────────────────
 
@@ -89,7 +101,7 @@ class TestFullPipeline:
     @pytest.fixture(autouse=True)
     def _analyze(self):
         """Index the e2e_project fixture before each test."""
-        analyze(str(E2E_DIR))
+        analyze(str(E2E_WORK))
         yield
         # Teardown not needed -- each test re-analyzes
 
@@ -221,7 +233,7 @@ class TestFullPipeline:
     def test_cross_file_indexing(self):
         """Cross-file imports and calls should work."""
         # Re-analyze cross_file fixtures
-        analyze(str(CROSS_DIR))
+        analyze(str(CROSS_WORK))
 
         stats = graph_stats()
         assert stats["modules"] >= 2
@@ -239,11 +251,11 @@ class TestFullPipeline:
     def test_update_file_reindexes(self):
         """After update_file, changed file should have updated entities."""
         # Create a temp file to update
-        tmp_file = E2E_DIR / "_temp_test.py"
+        tmp_file = E2E_WORK / "_temp_test.py"
         tmp_file.write_text("def foo(): pass\ndef bar(): return 42\n")
         try:
             # Index it
-            analyze(str(E2E_DIR))
+            analyze(str(E2E_WORK))
 
             # Find foo
             foo_results = search_entities("foo", 10, kind="function")
@@ -272,7 +284,7 @@ class TestVisualizerPipeline:
 
     @classmethod
     def setup_class(cls):
-        analyze(str(E2E_DIR))
+        analyze(str(E2E_WORK))
 
     def test_mermaid_hierarchy_names_the_real_classes(self):
         from coderadar import CodeGraph
@@ -369,6 +381,10 @@ class TestMutationPipeline:
 class TestEmbeddingPipeline:
     """Embedding pipeline works end-to-end."""
 
+    @pytest.mark.skipif(
+        os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
+        reason="requires a live OKFgraph 0.19 owner for the vector store",
+    )
     def test_search_similar_returns_results(self):
         """search_similar should accept embedding vectors."""
         # search_similar expects Vec<f64>, not str. With an empty vec it
@@ -665,6 +681,7 @@ class TestBenchmarkPipeline:
             '\n'.join(import_lines + [''] + call_lines + [''])
         )
 
+        (tmp_path / '.coderadar').mkdir()
         t0 = time.perf_counter()
         result = _analyze_rust(str(tmp_path), create_store=True)
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -684,11 +701,11 @@ class TestBenchmarkPipeline:
         assert stats['call_edges'] >= 199 * 5, \
             f"Expected >=995 call edges, got {stats['call_edges']}"
 
-        # Macrame DB must exist with data (schema alone is 4096 bytes)
-        db_path = tmp_path / '.coderadar' / 'store' / 'coderadar.db'
-        assert db_path.exists(), f"Macrame DB not created at {db_path}"
-        assert db_path.stat().st_size > 4096, \
-            f"DB should have data beyond schema: {db_path.stat().st_size} bytes"
+        # The disposable graph cache must exist with extracted data.
+        cache_path = tmp_path / '.coderadar' / 'cache' / 'graph.bin'
+        assert cache_path.exists(), f"graph cache not created at {cache_path}"
+        assert cache_path.stat().st_size > 4096, \
+            f"cache should hold more than its header: {cache_path.stat().st_size} bytes"
 
         # Sanity: should finish in under 60s on any hardware
         assert elapsed_ms < 60_000, \
@@ -719,24 +736,25 @@ class TestBenchmarkPipeline:
         assert stats['call_edges'] >= 0, \
             f"Call edges should be non-negative, got {stats['call_edges']}"
 
-    def test_macrame_db_grows_with_entities(self, tmp_path):
-        """Macrame DB size scales with entity count, not file count."""
+    def test_graph_cache_grows_with_entities(self, tmp_path):
+        """Disposable graph cache size scales with extracted entity data."""
         from coderadar._core import analyze as _analyze_rust
 
         # Index 10 files
+        (tmp_path / '.coderadar').mkdir()
         for i in range(10):
             (tmp_path / f'small_{i}.py').write_text(
                 f'def f{i}(): return {i}\n'
             )
         _analyze_rust(str(tmp_path), create_store=True)
-        small_size = sum(
-            f.stat().st_size
-            for f in (tmp_path / '.coderadar' / 'store').rglob('*')
-        )
+        small_cache = tmp_path / '.coderadar' / 'cache' / 'graph.bin'
+        assert small_cache.is_file()
+        small_size = small_cache.stat().st_size
 
         # Index 10 more in a fresh dir
         tmp2 = tmp_path / 'bench2'
         tmp2.mkdir()
+        (tmp2 / '.coderadar').mkdir()
         for i in range(10):
             (tmp2 / f'big_{i}.py').write_text(
                 f'def g{i}():\n'
@@ -745,17 +763,16 @@ class TestBenchmarkPipeline:
                 f'    return x * 2\n'
             )
         _analyze_rust(str(tmp2), create_store=True)
-        big_size = sum(
-            f.stat().st_size
-            for f in (tmp2 / '.coderadar' / 'store').rglob('*')
-        )
+        big_cache = tmp2 / '.coderadar' / 'cache' / 'graph.bin'
+        assert big_cache.is_file()
+        big_size = big_cache.stat().st_size
 
-        # Both should have DB data (not just schema)
-        assert small_size > 4096, f"Small project DB: {small_size} bytes"
-        assert big_size > 4096, f"Big project DB: {big_size} bytes"
-        # Bigger functions (with docstrings, bodies) should produce larger DB
+        # Both should hold more than the cache header.
+        assert small_size > 73, f"Small project cache: {small_size} bytes"
+        assert big_size > 73, f"Big project cache: {big_size} bytes"
+        # Bigger functions (with docstrings, bodies) should produce a larger cache.
         assert big_size >= small_size, \
-            f"DB with richer entities should be >= simpler ones: {big_size} vs {small_size}"
+            f"cache with richer entities should be >= simpler ones: {big_size} vs {small_size}"
 
     def test_balanced_callers_50_modules_1000_calls(self, tmp_path):
         """Balanced resolve workload: many callers spread across modules.

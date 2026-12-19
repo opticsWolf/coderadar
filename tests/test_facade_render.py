@@ -265,8 +265,6 @@ FIXTURES: dict[str, list[dict]] = {
         }
     ],
     "import_annotations": [{"result": {}}],
-    "ingest_history": [{"result": {}}],
-    "ingest_status": [{"result": {}}],
     "migrate_to_commit_time": [{"result": {}}],
     "module_children": [
         {
@@ -326,7 +324,6 @@ FIXTURES: dict[str, list[dict]] = {
         {"query": "functions", "rows": [], "limit": 30},
         {"query": "functions", "rows": [{"entity_id": "m.py::x"}], "limit": None},
     ],
-    "rebuild": [{"result": {}}],
     "reindex": [{"result": {}}],
     "resolve": [
         {
@@ -392,7 +389,6 @@ FIXTURES: dict[str, list[dict]] = {
     ],
     "search_similar": [{"query": "alpha", "results": []}],
     "status": [{"result": {}}],
-    "store_repair": [{"db_path": "x.db", "result": {}}],
     "traverse": [
         {
             "result": {
@@ -433,36 +429,6 @@ FIXTURES: dict[str, list[dict]] = {
             "from_content": True,
         },
         {"file_path": "m.py", "report": {"removed": True, "entities_removed": 1}, "from_content": False},
-    ],
-    "verify_history": [
-        {
-            "result": {
-                "store": "s.db",
-                "branch": "main",
-                "window": ["2024-01-01", "2024-02-01"],
-                "sampled": 1,
-                "total_generations": 1,
-                "generations": [
-                    {
-                        "timestamp": "2024-01-01T00:00:00Z",
-                        "modules": 2,
-                        "counts": {"ok": 1, "no_digest": 1},
-                    }
-                ],
-                "totals": {
-                    "ok": 1,
-                    "no_digest": 1,
-                    "unresolvable": 0,
-                    "digest_mismatch": 0,
-                    "digest_malformed": 0,
-                },
-                "byte_coverage_pct": 50.0,
-                "distinct_digests": 1,
-                "offender_sample": {"no_digest": ["m.py", "n.py"]},
-                "offender_distinct": {"no_digest": 3},
-            },
-            "offenders": 1,
-        }
     ],
 }
 
@@ -558,7 +524,7 @@ print(json.dumps({"count": len(names), "missing": missing}))
     )
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
-    assert report["count"] == 51
+    assert report["count"] == 46
     assert report["missing"] == []
 
 

@@ -91,8 +91,8 @@ def test_every_reference_command_is_a_click_command(tmp_path: Path):
     result = run_script(HELP_SCRIPT, tmp_path)
     assert result.returncode == 0, result.stderr
     report = last_json(result.stdout, result.stderr)
-    assert report["commands"] == 65, report
-    assert report["names"] == 65, report
+    assert report["commands"] == 60, report
+    assert report["names"] == 60, report
     assert report["missing"] == []
     assert report["failures"] == {}
 

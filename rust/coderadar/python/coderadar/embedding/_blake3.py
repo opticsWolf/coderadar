@@ -1,7 +1,7 @@
 """Small, dependency-free BLAKE3 reference for OKF migration fixtures.
 
 This is a pure-Python implementation of the BLAKE3 specification for the
-32-byte hash and `derive_key` modes CodeRadar needs in the OKFgraph contract
+32-byte hash and `_derive_key` modes CodeRadar needs in the OKFgraph contract
 (see docs/okf-migration-plan.md §4.3). It exists so the Phase 0 fixture
 scripts and tests can verify the checked-in hash contract without network
 access, model binaries, or adding a production dependency.
@@ -109,10 +109,6 @@ def _words_from_le_bytes(data: bytes) -> list[int]:
     return list(struct.unpack("<16I", padded))
 
 
-def _words_to_le_bytes(words: list[int]) -> bytes:
-    return struct.pack(f"<{len(words)}I", *words)
-
-
 class _Output:
     __slots__ = ("input_cv", "block_words", "counter", "block_len", "flags")
 
@@ -139,20 +135,6 @@ class _Output:
             self.flags,
         )[:8]
 
-    def root_output_bytes(self, length: int = 32) -> bytes:
-        output: list[int] = []
-        output_block_counter = 0
-        while len(output) * 4 < length:
-            words = _compress(
-                self.input_cv,
-                self.block_words,
-                output_block_counter,
-                self.block_len,
-                self.flags | ROOT,
-            )
-            output.extend(words[:8])
-            output_block_counter += 1
-        return _words_to_le_bytes(output)[:length]
 
 
 class _ChunkState:
@@ -217,8 +199,8 @@ def _parent_output(
     )
 
 
-class Hasher:
-    """Incremental BLAKE3 hasher (IV keyed, or derive_key keyed)."""
+class _Hasher:
+    """Incremental BLAKE3 hasher (IV keyed, or derive-key keyed)."""
 
     def __init__(self, key_words: list[int] | None = None, flags: int = 0) -> None:
         self.key_words = list(key_words if key_words is not None else IV)
@@ -233,7 +215,7 @@ class Hasher:
             total_chunks >>= 1
         self.cv_stack.append(new_cv)
 
-    def update(self, data: bytes) -> "Hasher":
+    def update(self, data: bytes) -> "_Hasher":
         pos = 0
         while pos < len(data):
             if self.chunk_state.length() == CHUNK_LEN:
@@ -259,28 +241,30 @@ class Hasher:
                 self.key_words,
                 self.flags,
             )
-        return output.root_output_bytes(length)
+        words_out: list[int] = []
+        counter = 0
+        while len(words_out) * 4 < length:
+            words = _compress(
+                output.input_cv,
+                output.block_words,
+                counter,
+                output.block_len,
+                output.flags | ROOT,
+            )
+            words_out.extend(words[:8])
+            counter += 1
+        return struct.pack(f"<{len(words_out)}I", *words_out)[:length]
 
 
-def hash(data: bytes, length: int = 32) -> bytes:
-    return Hasher().update(data).finalize(length)
-
-
-def derive_key(context: str, key_material: bytes, length: int = 32) -> bytes:
-    context_key = (
-        Hasher(flags=DERIVE_KEY_CONTEXT)
-        .update(context.encode("utf-8"))
-        .finalize(32)
-    )
+def _derive_key(context: str, key_material: bytes, length: int = 32) -> bytes:
+    context_hasher = _Hasher(flags=DERIVE_KEY_CONTEXT)
+    context_hasher.update(context.encode("utf-8"))
+    context_key = context_hasher.finalize(32)
     key_words = list(struct.unpack("<8I", context_key))
-    return Hasher(key_words=key_words, flags=DERIVE_KEY_MATERIAL).update(key_material).finalize(
-        length
-    )
+    hasher = _Hasher(key_words=key_words, flags=DERIVE_KEY_MATERIAL)
+    hasher.update(key_material)
+    return hasher.finalize(length)
 
 
-def hash_hex(data: bytes) -> str:
-    return hash(data).hex()
-
-
-def derive_key_hex(context: str, key_material: bytes) -> str:
-    return derive_key(context, key_material).hex()
+def _derive_key_hex(context: str, key_material: bytes) -> str:
+    return _derive_key(context, key_material).hex()

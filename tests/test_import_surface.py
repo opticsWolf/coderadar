@@ -34,9 +34,19 @@ def public_names(path: Path) -> set[str]:
     }
 
 
+def is_private_module(path: Path) -> bool:
+    """Private helper modules (e.g. `embedding/_blake3.py`) stay off-surface."""
+    return any(
+        part.startswith("_") and part != "__init__.py"
+        for part in path.relative_to(REFERENCE).parts
+    )
+
+
 def surface() -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     for path in sorted(REFERENCE.rglob("*.py")):
+        if is_private_module(path):
+            continue
         module = ".".join(path.relative_to(REFERENCE).with_suffix("").parts)
         module = module.removesuffix(".__init__")
         names = public_names(path)

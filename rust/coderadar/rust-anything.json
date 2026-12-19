@@ -9,7 +9,7 @@
     {
       "name": "friendly_entity_id",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 201,
+      "line": 219,
       "params": [
         {
           "name": "entity_id",
@@ -27,7 +27,7 @@
     {
       "name": "canonical_entity_id",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 215,
+      "line": 233,
       "params": [
         {
           "name": "entity_id",
@@ -45,7 +45,7 @@
     {
       "name": "display_file",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 258,
+      "line": 276,
       "params": [
         {
           "name": "d",
@@ -63,7 +63,7 @@
     {
       "name": "find_entity",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 275,
+      "line": 293,
       "params": [
         {
           "name": "entity_id",
@@ -81,7 +81,7 @@
     {
       "name": "callers",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 339,
+      "line": 357,
       "params": [
         {
           "name": "entity_id",
@@ -99,7 +99,7 @@
     {
       "name": "callees",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 350,
+      "line": 368,
       "params": [
         {
           "name": "entity_id",
@@ -117,7 +117,7 @@
     {
       "name": "suggest_entities",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 359,
+      "line": 377,
       "params": [
         {
           "name": "entity_id",
@@ -142,7 +142,7 @@
     {
       "name": "search",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 392,
+      "line": 410,
       "params": [
         {
           "name": "query",
@@ -174,7 +174,7 @@
     {
       "name": "search_symbols",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 414,
+      "line": 432,
       "params": [
         {
           "name": "query",
@@ -206,7 +206,7 @@
     {
       "name": "node",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 448,
+      "line": 466,
       "params": [
         {
           "name": "entity_id",
@@ -231,7 +231,7 @@
     {
       "name": "affected",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 458,
+      "line": 476,
       "params": [
         {
           "name": "entity_id",
@@ -256,7 +256,7 @@
     {
       "name": "module_children",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 512,
+      "line": 530,
       "params": [
         {
           "name": "module_id",
@@ -274,7 +274,7 @@
     {
       "name": "resolve",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 531,
+      "line": 549,
       "params": [
         {
           "name": "name",
@@ -299,7 +299,7 @@
     {
       "name": "normalize_query_spelling",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 567,
+      "line": 585,
       "params": [
         {
           "name": "query",
@@ -317,7 +317,7 @@
     {
       "name": "parse_names",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 584,
+      "line": 602,
       "params": [
         {
           "name": "query",
@@ -342,7 +342,7 @@
     {
       "name": "resolve_names",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 600,
+      "line": 618,
       "params": [
         {
           "name": "names",
@@ -360,7 +360,7 @@
     {
       "name": "explore",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 742,
+      "line": 709,
       "params": [
         {
           "name": "query",
@@ -400,7 +400,7 @@
     {
       "name": "traverse",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 805,
+      "line": 772,
       "params": [
         {
           "name": "entity_id",
@@ -439,7 +439,7 @@
     {
       "name": "query",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 859,
+      "line": 826,
       "params": [
         {
           "name": "query",
@@ -457,7 +457,7 @@
     {
       "name": "canonical_file_path",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3615,
+      "line": 2773,
       "params": [
         {
           "name": "file_path",
@@ -475,7 +475,7 @@
     {
       "name": "blob_get",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 618,
+      "line": 636,
       "params": [
         {
           "name": "digest",
@@ -491,28 +491,9 @@
       "uses_instanceof": false
     },
     {
-      "name": "archive",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 642,
-      "params": [
-        {
-          "name": "cutoff",
-          "ts_type": "string | undefined",
-          "optional": true,
-          "rest": false,
-          "default": "None"
-        }
-      ],
-      "returns": "dict",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
       "name": "read_source",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 693,
+      "line": 660,
       "params": [
         {
           "name": "entity",
@@ -530,7 +511,7 @@
     {
       "name": "stale_files",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 717,
+      "line": 684,
       "params": [
         {
           "name": "file_paths",
@@ -548,7 +529,7 @@
     {
       "name": "dead_code",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3272,
+      "line": 2467,
       "params": [
         {
           "name": "min_confidence",
@@ -581,7 +562,7 @@
     {
       "name": "get_smells",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3287,
+      "line": 2482,
       "params": [
         {
           "name": "entity_id",
@@ -614,7 +595,7 @@
     {
       "name": "find_clones",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3300,
+      "line": 2495,
       "params": [
         {
           "name": "min_lines",
@@ -647,7 +628,7 @@
     {
       "name": "find_scaffolding",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3475,
+      "line": 2633,
       "params": [
         {
           "name": "include_secrets",
@@ -673,7 +654,7 @@
     {
       "name": "replace_body",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3506,
+      "line": 2664,
       "params": [
         {
           "name": "entity_id",
@@ -719,7 +700,7 @@
     {
       "name": "update_signature",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3520,
+      "line": 2678,
       "params": [
         {
           "name": "entity_id",
@@ -765,7 +746,7 @@
     {
       "name": "rename",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3533,
+      "line": 2691,
       "params": [
         {
           "name": "entity_id",
@@ -804,7 +785,7 @@
     {
       "name": "render_entity_code",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3541,
+      "line": 2699,
       "params": [
         {
           "name": "language",
@@ -853,7 +834,7 @@
     {
       "name": "create_entity",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3632,
+      "line": 2790,
       "params": [
         {
           "name": "file_path",
@@ -931,7 +912,7 @@
     {
       "name": "update_file",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3724,
+      "line": 2882,
       "params": [
         {
           "name": "file_path",
@@ -964,7 +945,7 @@
     {
       "name": "branches",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 1199,
+      "line": 1176,
       "params": [
         {
           "name": "graph",
@@ -984,7 +965,7 @@
     {
       "name": "as_of",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 1219,
+      "line": 1196,
       "params": [
         {
           "name": "timestamp",
@@ -1053,78 +1034,9 @@
       "uses_instanceof": false
     },
     {
-      "name": "verify_history",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 1343,
-      "params": [
-        {
-          "name": "from_ts",
-          "ts_type": "string | undefined",
-          "optional": true,
-          "rest": false,
-          "default": "None"
-        },
-        {
-          "name": "to_ts",
-          "ts_type": "string | undefined",
-          "optional": true,
-          "rest": false,
-          "default": "None"
-        },
-        {
-          "name": "generations",
-          "ts_type": "int",
-          "optional": true,
-          "rest": false,
-          "default": "25"
-        },
-        {
-          "name": "all",
-          "ts_type": "boolean",
-          "optional": true,
-          "rest": false,
-          "default": "False"
-        },
-        {
-          "name": "branch",
-          "ts_type": "string",
-          "optional": true,
-          "rest": false,
-          "default": "\"main\""
-        },
-        {
-          "name": "offenders",
-          "ts_type": "int",
-          "optional": true,
-          "rest": false,
-          "default": "10"
-        },
-        {
-          "name": "max_generations",
-          "ts_type": "int | undefined",
-          "optional": true,
-          "rest": false,
-          "default": "None"
-        },
-        {
-          "name": "graph",
-          "ts_type": "unknown",
-          "optional": true,
-          "rest": false,
-          "default": "None",
-          "keyword_only": true
-        }
-      ],
-      "returns": "dict",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
       "name": "history_of",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 1496,
+      "line": 1311,
       "params": [
         {
           "name": "file",
@@ -1150,7 +1062,7 @@
     {
       "name": "changes_between",
       "file": "py_agent/src/coderadar/ops.py",
-      "line": 3040,
+      "line": 2224,
       "params": [
         {
           "name": "t1",
@@ -1389,33 +1301,9 @@
       "uses_instanceof": false
     },
     {
-      "name": "store_repair",
-      "file": "py_agent/src/coderadar/render.py",
-      "line": 280,
-      "params": [
-        {
-          "name": "db_path",
-          "ts_type": "string",
-          "optional": false,
-          "rest": false
-        },
-        {
-          "name": "result",
-          "ts_type": "dict",
-          "optional": false,
-          "rest": false
-        }
-      ],
-      "returns": "string",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
       "name": "stale_banner",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 435,
+      "line": 400,
       "params": [
         {
           "name": "stale_files",
@@ -1439,7 +1327,7 @@
     {
       "name": "explore_usage",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 477,
+      "line": 442,
       "params": [
         {
           "name": "example",
@@ -1459,7 +1347,7 @@
     {
       "name": "explore_miss",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 484,
+      "line": 449,
       "params": [
         {
           "name": "names",
@@ -1493,7 +1381,7 @@
     {
       "name": "apply_output_budget",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 530,
+      "line": 495,
       "params": [
         {
           "name": "lines",
@@ -1525,7 +1413,7 @@
     {
       "name": "extract_path_from_header",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 639,
+      "line": 604,
       "params": [
         {
           "name": "header",
@@ -1543,7 +1431,7 @@
     {
       "name": "trim_to_char_budget",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 644,
+      "line": 609,
       "params": [
         {
           "name": "body_lines",
@@ -1567,7 +1455,7 @@
     {
       "name": "query_usage",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 708,
+      "line": 673,
       "params": [],
       "returns": "string",
       "is_async": false,
@@ -1578,7 +1466,7 @@
     {
       "name": "search_similar",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 745,
+      "line": 710,
       "params": [
         {
           "name": "query",
@@ -1602,7 +1490,7 @@
     {
       "name": "search_hybrid",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 763,
+      "line": 728,
       "params": [
         {
           "name": "query",
@@ -1626,7 +1514,7 @@
     {
       "name": "fastembed_missing",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 783,
+      "line": 748,
       "params": [
         {
           "name": "compute",
@@ -1645,7 +1533,7 @@
     {
       "name": "no_embeddings",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 793,
+      "line": 758,
       "params": [
         {
           "name": "compute",
@@ -1671,7 +1559,7 @@
     {
       "name": "compute_embeddings",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 802,
+      "line": 767,
       "params": [
         {
           "name": "metrics",
@@ -1695,27 +1583,9 @@
       "uses_instanceof": false
     },
     {
-      "name": "ingest_status",
-      "file": "py_agent/src/coderadar/render.py",
-      "line": 886,
-      "params": [
-        {
-          "name": "result",
-          "ts_type": "dict",
-          "optional": false,
-          "rest": false
-        }
-      ],
-      "returns": "string",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
       "name": "export_annotations",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1012,
+      "line": 876,
       "params": [
         {
           "name": "result",
@@ -1733,25 +1603,7 @@
     {
       "name": "import_annotations",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1031,
-      "params": [
-        {
-          "name": "result",
-          "ts_type": "dict",
-          "optional": false,
-          "rest": false
-        }
-      ],
-      "returns": "string",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
-      "name": "rebuild",
-      "file": "py_agent/src/coderadar/render.py",
-      "line": 1048,
+      "line": 895,
       "params": [
         {
           "name": "result",
@@ -1769,7 +1621,7 @@
     {
       "name": "open_items",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1083,
+      "line": 912,
       "params": [
         {
           "name": "result",
@@ -1787,7 +1639,7 @@
     {
       "name": "annotation_versions",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1106,
+      "line": 935,
       "params": [
         {
           "name": "result",
@@ -1805,25 +1657,7 @@
     {
       "name": "annotation_stored",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1136,
-      "params": [
-        {
-          "name": "result",
-          "ts_type": "dict",
-          "optional": false,
-          "rest": false
-        }
-      ],
-      "returns": "string",
-      "is_async": false,
-      "is_generator": false,
-      "type_params": [],
-      "uses_instanceof": false
-    },
-    {
-      "name": "ingest_history",
-      "file": "py_agent/src/coderadar/render.py",
-      "line": 1159,
+      "line": 965,
       "params": [
         {
           "name": "result",
@@ -1841,7 +1675,7 @@
     {
       "name": "migrate_to_commit_time",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1211,
+      "line": 988,
       "params": [
         {
           "name": "result",
@@ -1859,7 +1693,7 @@
     {
       "name": "edit",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1336,
+      "line": 1113,
       "params": [
         {
           "name": "outcome",
@@ -1884,7 +1718,7 @@
     {
       "name": "mutation_error",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1345,
+      "line": 1122,
       "params": [
         {
           "name": "raw",
@@ -1910,7 +1744,7 @@
     {
       "name": "mutation_plan",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1385,
+      "line": 1162,
       "params": [
         {
           "name": "plan",
@@ -1928,7 +1762,7 @@
     {
       "name": "mutation_applied",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1440,
+      "line": 1217,
       "params": [
         {
           "name": "result",
@@ -1953,7 +1787,7 @@
     {
       "name": "reindex",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1578,
+      "line": 1355,
       "params": [
         {
           "name": "result",
@@ -1971,7 +1805,7 @@
     {
       "name": "status",
       "file": "py_agent/src/coderadar/render.py",
-      "line": 1641,
+      "line": 1418,
       "params": [
         {
           "name": "result",
@@ -2045,12 +1879,6 @@
       "reason": "kept on request"
     },
     {
-      "name": "archive",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 642,
-      "reason": "kept on request"
-    },
-    {
       "name": "read_source",
       "file": "py_agent/src/coderadar/ops.py",
       "line": 693,
@@ -2087,12 +1915,6 @@
       "reason": "kept on request"
     },
     {
-      "name": "verify_history",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 1343,
-      "reason": "kept on request"
-    },
-    {
       "name": "history_of",
       "file": "py_agent/src/coderadar/ops.py",
       "line": 1496,
@@ -2102,24 +1924,6 @@
       "name": "open_items",
       "file": "py_agent/src/coderadar/ops.py",
       "line": 1784,
-      "reason": "kept on request"
-    },
-    {
-      "name": "backfill_commit_index",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 2511,
-      "reason": "kept on request"
-    },
-    {
-      "name": "ingest_status",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 2551,
-      "reason": "kept on request"
-    },
-    {
-      "name": "backfill_commit_messages",
-      "file": "py_agent/src/coderadar/ops.py",
-      "line": 2994,
       "reason": "kept on request"
     },
     {

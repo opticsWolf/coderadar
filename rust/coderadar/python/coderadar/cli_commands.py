@@ -216,29 +216,6 @@ def as_of(ctx, timestamp: str, symbols: tuple, query_text: str, at: str | None, 
     return _run(ctx, locals())
 
 
-@cli.command(name='verify-history')
-@click.option('--from', 'from_ts', default=None, help='Window start (ISO 8601 UTC). Omit for the first generation.')
-@click.option('--to', 'to_ts', default=None, help='Window end (ISO 8601 UTC). Omit for the last generation.')
-@click.option('--generations', default=25, show_default=True, type=int, help='How many generations to sample (both window ends always included).')
-@click.option('--all', 'all_generations', is_flag=True, help='Sweep every generation in the window instead of sampling.')
-@click.option('--branch', default='main', show_default=True, help='Ledger branch to verify.')
-@click.option('--offenders', default=10, show_default=True, type=int, help='Offending ids to list per outcome (0 hides the list).')
-@_format_option
-@click.pass_context
-def verify_history(ctx, from_ts: str | None, to_ts: str | None, generations: int, all_generations: bool, branch: str, offenders: int, fmt: str):
-    """Report per-generation byte coverage (MCP coderadar_verify_history)."""
-    return _run(ctx, locals())
-
-
-@cli.command(name='ingest-status')
-@click.option('--store', 'store_path', default=None, help="Store to read. Default: the loaded project's store.")
-@_format_option
-@click.pass_context
-def ingest_status(ctx, store_path: str | None, fmt: str):
-    """Report the store's own ingest state (MCP coderadar_ingest_status)."""
-    return _run(ctx, locals())
-
-
 @cli.command(name='changes-between')
 @click.option('--t1', 't1', required=True, help='Window start (ISO 8601 UTC).')
 @click.option('--t2', 't2', required=True, help='Window end (ISO 8601 UTC).')
@@ -377,37 +354,6 @@ def export_annotations(ctx, out: str | None, store_path: str | None, fmt: str):
 @click.pass_context
 def import_annotations(ctx, source: str, on_conflict: str, store_path: str | None, fmt: str):
     """Import a document `export-annotations` wrote (P8, A-9)."""
-    return _run(ctx, locals())
-
-
-@cli.command(name='rebuild-store')
-@click.option('--repo', default='.', show_default=True, help='Git repository the history is read from.')
-@click.option('--store', 'store_path', default=None, help='Cache file to rebuild (default: <repo>/.coderadar/cache/graph.bin).')
-@click.option('--branches', default=None, help='Comma-separated branches (default: the D-6 c selection, trunk first).')
-@click.option('--parent-ref', default='main', show_default=True, help='Trunk ref fork points are computed against.')
-@click.option('--export', 'export_path', default=None, help='Where the annotation export lands (default: beside the store).')
-@click.option('--on-conflict', 'on_conflict', type=click.Choice(['error', 'skip']), default='error', show_default=True, help='An id that already exists refuses, or is skipped and reported.')
-@click.option('--embed', is_flag=True, help='Recompute vectors after the rebuild (a final-state pass).')
-@_format_option
-@click.pass_context
-def rebuild_store(ctx, repo: str, store_path: str | None, branches: str | None, parent_ref: str, export_path: str | None, on_conflict: str, embed: bool, fmt: str):
-    """Rebuild a store from git plus its exported annotations (P8, A-9/INV-18)."""
-    return _run(ctx, locals())
-
-
-@cli.command(name='ingest-history')
-@click.option('--repo', required=True, help='Git repository to ingest (any path; history is read from git).')
-@click.option('--branch', default='main', show_default=True, help='Git branch whose first-parent history to ingest.')
-@click.option('--lineage', default=None, help="Lineage to write (default: the branch name; 'main' is the trunk). An explicit 'main' lineage with a non-main branch is refused.")
-@click.option('--parent-ref', default='main', show_default=True, help='Trunk ref the branch fork point is computed against.')
-@click.option('--from', 'from_sha', default=None, help='Exclusive window start (a sha). Omit to resume from the cursor (or start at the root / fork). A sha that is not the cursor is refused (INV-10).')
-@click.option('--to', 'to_sha', default=None, help="Backfill window end (a sha): write every commit after --from and strictly before it, as closed intervals. Must be the lineage's belief start (the report's belief_start) — windows are newest-first chunks.")
-@click.option('--dry-run', is_flag=True, help='Plan without writing anything (no store creation, no fork, no cursor).')
-@click.option('--store', 'store_path', required=True, help='Store file to write (created as a commit-time store when missing). A legacy index-now store is refused (INV-12).')
-@_format_option
-@click.pass_context
-def ingest_history(ctx, repo: str, branch: str, lineage: str | None, parent_ref: str, from_sha: str | None, to_sha: str | None, dry_run: bool, store_path: str, fmt: str):
-    """Ingest a git branch's history onto the trunk or a branch lineage (P5a.3/P5a.4, DR-41)."""
     return _run(ctx, locals())
 
 
@@ -612,15 +558,6 @@ def load_snapshot(ctx, snapshot: str, root: str | None):
     return _run(ctx, locals())
 
 
-@cli.command(name='store-repair')
-@click.option('--db', 'db_path', default=None, help="Path to the Macrame store file (default: the project's).")
-@click.option('--delete', is_flag=True, help='Delete the store file outright instead of repairing (last resort: unreadable rows cannot be retired, only dropped).')
-@click.pass_context
-def store_repair(ctx, db_path: str | None, delete: bool):
-    """Report load-blocking rows and retire what is safely retireable."""
-    return _run(ctx, locals())
-
-
 @cli.group()
 @click.pass_context
 def exclude(ctx):
@@ -734,4 +671,4 @@ def watch(ctx, paths, debounce, watch_refs):
     return _run(ctx, locals())
 
 
-__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_diff", "git_is_clean", "history", "import_annotations", "ingest_history", "ingest_status", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "rebuild_store", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "store_repair", "traverse", "update_file", "update_signature", "verify_history", "visualize", "watch"]
+__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_diff", "git_is_clean", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]

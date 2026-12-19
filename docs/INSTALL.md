@@ -14,7 +14,7 @@ differential harnesses and legacy tests; it is not part of a wheel.
 
 ```bash
 cargo install --path rust/coderadar          # debug-free release build
-coderadar --version                          # coderadar 0.16.0 (spec v3.6)
+coderadar --version                          # coderadar 0.17.0 (spec v3.6)
 cd /path/to/project
 coderadar init
 coderadar status --format json
@@ -43,7 +43,7 @@ Tagged releases attach standalone binaries (`coderadar-linux-x86_64`,
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-coderadar --version        # coderadar 0.16.0 (spec v3.6)
+coderadar --version        # coderadar 0.17.0 (spec v3.6)
 ```
 
 macOS artifacts are **experimental** and binary-only: the same crate's PyO3
@@ -62,10 +62,10 @@ supported macOS delivery.
 Notes:
 
 - **Embeddings use `embroider 0.17.1` + `ort 2.0.0-rc.13`.** CodeRadar
-  links the client-only OKFgraph crate and the local embedding stack; it no
-  longer depends on Macrame, libSQL, fastembed, or PyTorch. The optional
-  `--features core_indexer/dynamic-ort` build loads an external ONNX Runtime
-  from `ORT_DYLIB_PATH`.
+  links the client-only OKFgraph crate and the local ONNX embedding stack.
+  History is read through `gix` and the live graph cache uses `postcard`.
+  The optional `--features core_indexer/dynamic-ort` build loads an external
+  ONNX Runtime from `ORT_DYLIB_PATH`.
 - **No Python.** The release binary contains no `python3xx.dll` reference; the
   Python package remains available as a facade for existing callers, but it is
   not part of this install path.
@@ -97,7 +97,7 @@ field by field with `[embedding]` winning conflicts. `precision = "auto"` and
 - Deterministic contract metadata lives in
   `tests/fixtures/okf/embeddings/hash_contract.json`; see
   `rust/golden/embedding_parity.json`. Real-model vectors are opt-in and never
-  require PyTorch or fastembed.
+  require a Python ML runtime.
 
 ### Embedding contract check
 
@@ -116,7 +116,7 @@ python rust/embedding_parity.py
 cargo test -p core_indexer embedding
 ```
 
-No PyTorch/FP32 fallback exists; mismatched model, dimension, or precision pins
+No FP32 fallback exists; mismatched model, dimension, or precision pins
 fail loudly.
 
 ## Language server support
@@ -188,8 +188,8 @@ CodeRadar's explicit pins for its own OKFgraph database
 CodeRadar configuration, not assumptions about OKFgraph's generic defaults;
 mismatched spaces are refused rather than silently falling back. The
 `embedding.store` value `"local"` switches vector persistence to the disposable
-`.coderadar/cache/vectors.bin`. The Phase 2 `allow_macrame_fallback` and
-`dual_read` flags are legacy no-ops after the Macrame store was removed.
+`.coderadar/cache/vectors.bin`. Removed Phase 2 fallback flags are legacy
+no-ops for old config files; there is no alternate runtime store.
 
 Start the single-writer owner beside the project, then enable the bridge:
 
@@ -218,20 +218,35 @@ detected.
 
 ### Annotation migration
 
-`coderadar migrate annotations` reads a pre-exported `coderadar.annotations.v1`
-JSON document, imports it into the OKFgraph owner, reads back and verifies row
-counts, bodies, intervals and identities. Old SQLite stores are no longer
-opened by the runtime; a legacy `.db` file passed as input fails explicitly and
-is left untouched. A non-`.json` source that contains a valid JSON export is
-retained after success as `<name>.pre-okf-<UTC>` (never deleted).
+`coderadar migrate annotations` imports a pre-exported `coderadar.annotations.v1`
+JSON document into the OKFgraph owner (via `okf serve`) and verifies read-back
+row counts, bodies, intervals and identities.
+
+**Exporting from the previous v0.16 install (do this before upgrading):**
 
 ```bash
-coderadar migrate annotations --store annotations.json --okfgraph okfgraph.db
+# In the old v0.16 install, with its legacy store loaded:
+coderadar export-annotations --out annotations.json
+
+# Optional but recommended: keep a backup copy of the legacy SQLite store
+# (and its sidecars) before replacing the old install.
+cp .coderadar/store/coderadar.db coderadar.db.v0.16.backup
+```
+
+Then, with OKFgraph 0.19.0 `okf serve` running for the project DB:
+
+```bash
+coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db
 # optional: --url URL --token-file PATH --repo-id ID --on-conflict skip|replace --format text|json
 ```
 
-There is no dual-read mode anymore; cutover means importing the exported JSON
-and then reading annotations back from OKFgraph.
+The runtime no longer opens legacy SQLite stores: passing a `.db` file (or any
+non-JSON document) fails explicitly and leaves it untouched. Migration reads
+`--export` in place; it never renames, moves or deletes the JSON source, and
+never touches the old SQLite store. Keep your own backup of
+`.coderadar/store/coderadar.db` if you want to retain it. There is no dual-read
+mode anymore; cutover means importing the exported JSON and then reading
+annotations back from OKFgraph.
 
 ## Verifying an install
 
@@ -239,7 +254,7 @@ and then reading annotations back from OKFgraph.
 python rust/cutover.py --verify      # reference CLI parity + command coverage (4/4)
 python rust/smoke.py                 # release binary, clean dir, MCP handshake
 python rust/cli_parity.py            # CLI contract vs. the Python reference
-python rust/mcp_conformance.py       # 49 tools, 3 resources
+python rust/mcp_conformance.py       # 43 tools, 3 resources
 python rust/import_surface.py --check
 ```
 
@@ -278,7 +293,7 @@ replace it, then verify the shell resolves the new command:
 ```bash
 uv tool uninstall coderadar-rs   # if the old PyPI CLI owned `coderadar`
 python rust/cutover.py --release --install-binary ~/.local/bin
-coderadar --version              # coderadar 0.16.0 (spec v3.6)
+coderadar --version              # coderadar 0.17.0 (spec v3.6)
 which coderadar                  # must be the new binary
 ```
 

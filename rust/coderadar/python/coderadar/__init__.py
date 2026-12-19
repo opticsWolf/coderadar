@@ -2,7 +2,7 @@
 imported the original module."""
 
 #: Product version, matching the binary's `--version`.
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 from . import _native
 
@@ -114,7 +114,6 @@ query = _native.query
 canonical_file_path = _native.canonical_file_path
 
 blob_get = _native.blob_get
-archive = _native.archive
 read_source = _native.read_source
 stale_files = _native.stale_files
 dead_code = _native.dead_code
@@ -130,7 +129,6 @@ update_file = _native.update_file
 
 branches = _native.branches
 as_of = _native.as_of
-verify_history = _native.verify_history
 history_of = _native.history_of
 changes_between = _native.changes_between
 
@@ -146,7 +144,6 @@ prefer_in_dir = _native.prefer_in_dir
 not_found = _native.not_found
 search_miss = _native.search_miss
 diagnose = _native.diagnose
-store_repair = _native.store_repair
 stale_banner = _native.stale_banner
 explore_usage = _native.explore_usage
 explore_miss = _native.explore_miss
@@ -159,10 +156,8 @@ search_hybrid = _native.search_hybrid
 fastembed_missing = _native.fastembed_missing
 no_embeddings = _native.no_embeddings
 compute_embeddings = _native.compute_embeddings
-ingest_status = _native.ingest_status
 export_annotations = _native.export_annotations
 import_annotations = _native.import_annotations
-rebuild = _native.rebuild
 open_items = _native.open_items
 annotation_versions = _native.annotation_versions
 annotation_stored = _native.annotation_stored
@@ -212,11 +207,85 @@ def edit(outcome, apply_hint="call again with `dry_run=False`"):
 reindex = _native.reindex
 status = _native.status
 
-ingest_history = _native.ingest_history
 run_framework_extraction = _native.run_framework_extraction
 refresh_framework_file = _native.refresh_framework_file
 
-__all__ = ['affected', 'annotation_stored', 'annotation_versions', 'apply_output_budget', 'archive', 'as_of', 'blob_get', 'branches', 'callees', 'callers', 'canonical_entity_id', 'canonical_file_path', 'canonical_route_pattern', 'changes_between', 'compute_embeddings', 'create_entity', 'dead_code', 'diagnose', 'display_file', 'edit', 'explore', 'explore_miss', 'explore_usage', 'export_annotations', 'extract_all_exports', 'extract_path_from_header', 'fastembed_missing', 'find_clones', 'find_entity', 'find_scaffolding', 'framework_claims_reference', 'framework_detect', 'framework_extract', 'framework_resolve_one', 'friendly_entity_id', 'get_smells', 'history_of', 'import_annotations', 'ingest_status', 'migrate_to_commit_time', 'module_children', 'mutation_applied', 'mutation_error', 'mutation_plan', 'no_embeddings', 'node', 'normalize_query_spelling', 'not_found', 'open_items', 'parse_names', 'prefer_in_dir', 'query', 'query_usage', 'read_source', 'rebuild', 'reindex', 'rename', 'render_entity_code', 'replace_body', 'resolve', 'resolve_names', 'refresh_framework_file', 'run_framework_extraction', 'route_patterns_match', 'search', 'search_hybrid', 'search_miss', 'search_similar', 'search_symbols', 'stale_banner', 'stale_files', 'status', 'store_repair', 'suggest_entities', 'traverse', 'trim_to_char_budget', 'update_file', 'update_signature', 'verify_history']
+__all__ = [
+    'affected',
+    'annotation_stored',
+    'annotation_versions',
+    'apply_output_budget',
+    'as_of',
+    'blob_get',
+    'branches',
+    'callees',
+    'callers',
+    'canonical_entity_id',
+    'canonical_file_path',
+    'canonical_route_pattern',
+    'changes_between',
+    'compute_embeddings',
+    'create_entity',
+    'dead_code',
+    'diagnose',
+    'display_file',
+    'edit',
+    'explore',
+    'explore_miss',
+    'explore_usage',
+    'export_annotations',
+    'extract_all_exports',
+    'extract_path_from_header',
+    'fastembed_missing',
+    'find_clones',
+    'find_entity',
+    'find_scaffolding',
+    'framework_claims_reference',
+    'framework_detect',
+    'framework_extract',
+    'framework_resolve_one',
+    'friendly_entity_id',
+    'get_smells',
+    'history_of',
+    'import_annotations',
+    'migrate_to_commit_time',
+    'module_children',
+    'mutation_applied',
+    'mutation_error',
+    'mutation_plan',
+    'no_embeddings',
+    'node',
+    'normalize_query_spelling',
+    'not_found',
+    'open_items',
+    'parse_names',
+    'prefer_in_dir',
+    'query',
+    'query_usage',
+    'read_source',
+    'reindex',
+    'rename',
+    'render_entity_code',
+    'replace_body',
+    'resolve',
+    'resolve_names',
+    'refresh_framework_file',
+    'run_framework_extraction',
+    'route_patterns_match',
+    'search',
+    'search_hybrid',
+    'search_miss',
+    'search_similar',
+    'search_symbols',
+    'stale_banner',
+    'stale_files',
+    'status',
+    'suggest_entities',
+    'traverse',
+    'trim_to_char_budget',
+    'update_file',
+    'update_signature',
+]
 
 # Unit 25: thin CodeGraph facade over the Rust-native ops.
 from .codegraph import (
@@ -384,12 +453,10 @@ comment_history = _native.comment_history
 open_items = _native.open_items
 sync_git = _native.sync_git
 reingest_merged_commits = _native.reingest_merged_commits
-backfill_commit_index = _native.backfill_commit_index
-backfill_commit_messages = _native.backfill_commit_messages
 
 __all__ = sorted(set(__all__) | {
-    "annotate", "annotation_history", "annotations_on", "backfill_commit_index",
-    "backfill_commit_messages", "comment", "comment_history", "comments_on",
+    "annotate", "annotation_history", "annotations_on",
+    "comment", "comment_history", "comments_on",
     "open_items", "reingest_merged_commits", "retire_annotation",
     "revise_annotation", "sync_git",
 })

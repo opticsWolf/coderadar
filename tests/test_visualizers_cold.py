@@ -51,11 +51,12 @@ def cold_graph(tmp_path, monkeypatch):
     proj = tmp_path / "shop"
     proj.mkdir()
     _write_proj(proj)
+    (proj / ".coderadar").mkdir()
     monkeypatch.chdir(proj)
     coderadar.analyze(".", create_store=True)
-    db = proj / ".coderadar" / "store" / "coderadar.db"
-    assert db.is_file(), "analyze with create_store must leave a store behind"
-    coderadar.load(str(db), ".")
+    cache = proj / ".coderadar" / "cache" / "graph.bin"
+    assert cache.is_file(), "analyze with create_store must leave the graph cache behind"
+    coderadar.load(str(cache), ".")
     return coderadar.CodeGraph()
 
 

@@ -14,18 +14,6 @@
    }
   },
   {
-   "name": "coderadar_archive",
-   "description": "List archived (pruned) history rows, optionally up to a cutoff timestamp.",
-   "inputSchema": {
-    "type": "object",
-    "title": "coderadar_archiveArguments",
-    "properties": {
-     "cutoff": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Cutoff"},
-     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
-    }
-   }
-  },
-  {
    "name": "coderadar_stale_files",
    "description": "Report which of the given paths changed since the index recorded them, using mtime and extension rules.",
    "inputSchema": {
@@ -75,26 +63,6 @@
    }
   },
   {
-   "name": "coderadar_ingest_history",
-   "description": "Ingest commit history into a fresh commit-time store. Dry-run by default; pass dry_run=false to write. Refuses a legacy index-now store.",
-   "inputSchema": {
-    "type": "object",
-    "title": "coderadar_ingest_historyArguments",
-    "properties": {
-     "repo": {"type": "string", "title": "Repo"},
-     "branch": {"type": "string", "default": "main", "title": "Branch"},
-     "from_sha": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "From Sha"},
-     "to_sha": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "To Sha"},
-     "lineage": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Lineage"},
-     "parent_ref": {"type": "string", "default": "main", "title": "Parent Ref"},
-     "store_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Store Path"},
-     "dry_run": {"type": "boolean", "default": true, "title": "Dry Run"},
-     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
-    },
-    "required": ["repo"]
-   }
-  },
-  {
    "name": "coderadar_reingest_merged_commits",
    "description": "Re-ingest commits that were merged after their branch ingest, healing lineage gaps. Dry-run unless dry_run is false.",
    "inputSchema": {
@@ -105,33 +73,6 @@
      "branch": {"type": "string", "default": "main", "title": "Branch"},
      "store_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Store Path"},
      "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
-     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
-    },
-    "required": ["repo"]
-   }
-  },
-  {
-   "name": "coderadar_backfill_commit_index",
-   "description": "Rebuild the commit index for a branch from the recorded generations.",
-   "inputSchema": {
-    "type": "object",
-    "title": "coderadar_backfill_commit_indexArguments",
-    "properties": {
-     "branch": {"type": "string", "default": "main", "title": "Branch"},
-     "store_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Store Path"},
-     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
-    }
-   }
-  },
-  {
-   "name": "coderadar_backfill_commit_messages",
-   "description": "Fill in missing commit messages for an ingested store from the repository.",
-   "inputSchema": {
-    "type": "object",
-    "title": "coderadar_backfill_commit_messagesArguments",
-    "properties": {
-     "repo": {"type": "string", "title": "Repo"},
-     "store_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Store Path"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     },
     "required": ["repo"]

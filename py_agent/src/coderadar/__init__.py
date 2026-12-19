@@ -24,7 +24,7 @@ import threading
 #: installed wheel/sdist reports its own version) and falls back to the
 #: release constant below, which MUST be kept in sync with pyproject.toml
 #: and Cargo.toml [workspace.package] on every bump.
-_FALLBACK_VERSION = "0.16.0"
+_FALLBACK_VERSION = "0.17.0"
 
 
 def _resolve_version() -> str:
@@ -730,26 +730,6 @@ class CodeGraph:
         return ops.search_hybrid(query, top_k)
 
     @_bound_to_loaded_project
-    def verify_history(
-        self, from_ts: str | None = None, to_ts: str | None = None,
-        generations: int = 25, all_generations: bool = False,
-        branch: str = "main", offenders: int = 10,
-        max_generations: int | None = None,
-    ) -> dict[str, Any]:
-        """Per-generation byte coverage (MCP ``coderadar_verify_history``).
-
-        What fraction of the files the ledger describes at each recorded
-        generation can actually have their bytes reconstructed. Sampling
-        is on by default (`generations`, both window ends always
-        included); `all_generations` sweeps the whole window.
-        """
-        from . import ops
-        return ops.verify_history(
-            from_ts, to_ts, generations, all_generations, branch,
-            offenders, max_generations, graph=self,
-        )
-
-    @_bound_to_loaded_project
     def changes_between(
         self, t1: str, t2: str, scope: str | None = None,
         branch: str = "main",
@@ -763,19 +743,6 @@ class CodeGraph:
         """
         from . import ops
         return ops.changes_between(t1, t2, scope, branch, graph=self)
-
-    def ingest_status(self) -> dict[str, Any]:
-        """What the store records about its own ingest (MCP
-        ``coderadar_ingest_status``).
-
-        Per name and per lineage: the cursor, stamp, horizon, tip,
-        generation, and how many commits and completion marks the lineage
-        holds. The read-only half of the ingest report (P9, Q-10) — it
-        never writes, and ghost commits stay out because they describe one
-        run rather than the store.
-        """
-        from . import ops
-        return ops.ingest_status(graph=self)
 
     def history_of(self, file: str) -> dict[str, Any]:
         """Every content a file ever had, newest first (P3, no MCP surface).
@@ -946,17 +913,6 @@ class CodeGraph:
         ``coderadar_status``)."""
         from . import ops
         return ops.status()
-
-    def archive(self, cutoff: str | None = None) -> dict[str, Any]:
-        """One archive session at `cutoff` (§3.4, DR-25).
-
-        Moves blobs last-put before the cutoff and named by no hot log
-        entry to the `<store-stem>_archive.db` sibling, alongside archivable
-        ledger rows. Omitted `cutoff` reads `[retention] archive_after_days`
-        from `./.coderadar.toml`. Reads never break (cold fallback); backup
-        is the hot+cold pair — see `docs/store-and-retention.md`."""
-        from . import ops
-        return ops.archive(cutoff)
 
     # ── Update ─────────────────────────────────────────────────────────
 

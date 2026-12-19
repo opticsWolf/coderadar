@@ -107,10 +107,7 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_reindex"
         | "coderadar_update_file" => (false, true, false),
         "coderadar_set_project" => (false, false, true),
-        "coderadar_resolve"
-        | "coderadar_as_of"
-        | "coderadar_verify_history"
-        | "coderadar_changes_between" => (true, true, true),
+        "coderadar_resolve" | "coderadar_as_of" | "coderadar_changes_between" => (true, true, true),
         "coderadar_explore"
         | "coderadar_node"
         | "coderadar_search"
@@ -122,7 +119,6 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_callers"
         | "coderadar_callees"
         | "coderadar_diagnose"
-        | "coderadar_ingest_status"
         | "coderadar_annotations_on"
         | "coderadar_comments_on"
         | "coderadar_annotation_history"
@@ -231,22 +227,9 @@ const ARG_ORDER: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "coderadar_verify_history",
-        &[
-            "from_ts",
-            "to_ts",
-            "generations",
-            "all_generations",
-            "branch",
-            "offenders",
-            "project_path",
-        ],
-    ),
-    (
         "coderadar_changes_between",
         &["t1", "t2", "scope", "branch", "valid", "project_path"],
     ),
-    ("coderadar_ingest_status", &["project_path"]),
     ("coderadar_annotations_on", &["target", "project_path"]),
     ("coderadar_comments_on", &["target", "project_path"]),
     ("coderadar_annotation_history", &["id", "project_path"]),
@@ -978,11 +961,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 49);
+        assert_eq!(specs.len(), 43);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 49);
+        assert_eq!(names.len(), 43);
     }
 
     #[test]

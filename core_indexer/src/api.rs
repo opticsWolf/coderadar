@@ -1265,14 +1265,6 @@ pub fn blob_get(digest: &str) -> Result<Option<Value>, String> {
     Ok(crate::git_graph::cached_blob(digest).map(|bytes| json!({"$bytes": bytes})))
 }
 
-/// Legacy Macrame blob archival was removed in Phase 3.
-pub fn archive(_cutoff: &str) -> Result<Value, String> {
-    Err(
-        "InvalidRequest: blob archive is unavailable — the Macrame ledger/blob store was removed in Phase 3"
-            .to_string(),
-    )
-}
-
 /// Normalize a timestamp to canonical UTC microsecond form.
 pub fn normalize_timestamp(value: &str) -> Result<String, String> {
     crate::storage::zulu_valid_from(value).ok_or_else(|| {
@@ -1299,14 +1291,6 @@ pub fn history_of(file: &str) -> Result<Value, String> {
         ));
     }
     history_of_git(&root, file)
-}
-
-/// Legacy ingest state was removed with the Macrame ledger.
-pub fn ingest_status() -> Result<Value, String> {
-    Err(
-        "InvalidRequest: ingest status is unavailable — the Macrame commit-time ledger was removed in Phase 3"
-            .to_string(),
-    )
 }
 
 fn require_git_root(what: &str) -> Result<PathBuf, String> {
@@ -1702,36 +1686,6 @@ fn ingest_error(e: crate::graph::ingest::IngestError) -> String {
     }
 }
 
-/// Ingest git history into a commit-time store, trunk or branch lineage.
-///
-/// # Errors
-/// Returns the ingest refusal or a store failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the Python ingest_history parameters"
-)]
-pub fn ingest_history(
-    store_path: &str,
-    repo: &str,
-    branch: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-    dry_run: bool,
-    lineage: Option<&str>,
-    parent_ref: &str,
-) -> Result<Value, String> {
-    let effective = lineage.unwrap_or(branch);
-    let report = if effective == "main" {
-        crate::graph::ingest::ingest_history(store_path, repo, branch, from, to, dry_run)
-    } else {
-        crate::graph::ingest::ingest_branch_evolving(
-            store_path, repo, branch, lineage, parent_ref, from, dry_run,
-        )
-    }
-    .map_err(ingest_error)?;
-    serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
-}
-
 /// Heal merge commits the original trunk walk skipped hollow.
 ///
 /// # Errors
@@ -1745,22 +1699,6 @@ pub fn reingest_merged_commits(
     let report = crate::graph::ingest::reingest_merged_commits(store_path, repo, branch, dry_run)
         .map_err(ingest_error)?;
     serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
-}
-
-/// Legacy commit index backfill was removed with the Macrame ledger.
-pub fn backfill_commit_index(_store_path: &str, _branch: &str) -> Result<Value, String> {
-    Err(
-        "InvalidRequest: backfill_commit_index is unavailable — the Macrame commit-time ledger was removed in Phase 3"
-            .to_string(),
-    )
-}
-
-/// Legacy commit message backfill was removed with the Macrame ledger.
-pub fn backfill_commit_messages(_store_path: &str, _repo: &str) -> Result<Value, String> {
-    Err(
-        "InvalidRequest: backfill_commit_messages is unavailable — the Macrame commit-time ledger was removed in Phase 3"
-            .to_string(),
-    )
 }
 
 // ── Unit 9: mutation planners and single-file sync ───────────────────────
@@ -2972,18 +2910,6 @@ pub fn stats_full(snap: &ProjectedGraph) -> Value {
         );
     }
     value
-}
-
-/// Inspect a Macrame store for load-blocking rows and retire safe leftovers.
-///
-/// Mirrors `ops.store_repair` without a Python interpreter: reports live v1
-/// leftovers, live unreadable rows, edges closed by retirement and legacy
-/// id spellings. The caller owns the `--delete` policy.
-pub fn store_repair(_db_path: &str) -> Result<Value, String> {
-    Err(
-        "InvalidRequest: store-repair is unavailable — the Macrame ledger was removed in Phase 3"
-            .to_string(),
-    )
 }
 
 /// Every call site in one function, with the resolver's verdict.

@@ -74,8 +74,6 @@ Need more? Call it again with more specific names.
 - `coderadar_traverse` — any edge kind, upstream or downstream
 - `coderadar_query` — structured queries, e.g. `functions where caller_count == 0` (full reference: resource `docs://query-language`)
 - `coderadar_as_of` — the graph at a past timestamp, on either axis (`valid=true` reads what was true then, the default reads what the store had recorded); `at=` addresses a commit (sha, branch, `{branch}#{n}`) instead of an instant
-- `coderadar_verify_history` — per-generation byte coverage: whether the past can be reconstructed
-- `coderadar_ingest_status` — what the store records about its own ingest: per-lineage cursor, horizon, tip, generation, commits vs completions (read-only; never the writer)
 - `coderadar_changes_between` — entity diff between two instants from recorded hashes (no byte reads); `valid=true` diffs the repository's own states
 - `coderadar_annotations_on` / `coderadar_comments_on` — annotation/comment versions on a concept (the why); `coderadar_annotation_history` / `coderadar_comment_history` — one row's chain; `coderadar_open_items` — the unchecked task items under a scope, aggregated across annotations
 - `coderadar_resolve` — framework references: routes (`/users/:id`), `*Model` / `*View` names

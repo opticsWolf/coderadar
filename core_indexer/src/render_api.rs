@@ -140,8 +140,6 @@ pub fn dispatch(name: &str, args: &Value) -> Result<String, String> {
         "import_annotations" => {
             crate::render_remaining::import_annotations(arg(args, "result")?.clone())
         }
-        "ingest_history" => crate::render_remaining::ingest_history(arg(args, "result")?.clone()),
-        "ingest_status" => crate::render_remaining::ingest_status(arg(args, "result")?.clone()),
         "migrate_to_commit_time" => {
             crate::render_remaining::migrate_to_commit_time(arg(args, "result")?.clone())
         }
@@ -166,7 +164,6 @@ pub fn dispatch(name: &str, args: &Value) -> Result<String, String> {
                 Some(_) => Some(integer(args, "limit", None)?),
             },
         ),
-        "rebuild" => crate::render_remaining::rebuild(arg(args, "result")?.clone()),
         "reindex" => crate::render_remaining::reindex(arg(args, "result")?.clone()),
         "resolve" => crate::render_data::resolve(
             arg(args, "result")?,
@@ -194,19 +191,11 @@ pub fn dispatch(name: &str, args: &Value) -> Result<String, String> {
             rows(args, "results")?,
         ),
         "status" => crate::render_remaining::status(arg(args, "result")?.clone()),
-        "store_repair" => crate::render_remaining::store_repair(
-            required(args, "db_path")?,
-            arg(args, "result")?.clone(),
-        ),
         "traverse" => crate::render_data::traverse(arg(args, "result")?),
         "update_file" => crate::render_data::update_file(
             &required(args, "file_path")?,
             arg(args, "report")?,
             flag(args, "from_content"),
-        ),
-        "verify_history" => crate::render_data::verify_history(
-            arg(args, "result")?,
-            integer(args, "offenders", Some(10))?,
         ),
         other => Err(format!("InvalidRequest: unknown renderer `{other}`")),
     }

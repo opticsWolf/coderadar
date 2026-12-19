@@ -1,20 +1,15 @@
 """Call-edge accounting E2E (DR-32 counting truth).
 
-`graph_stats.call_edges` counts every projection index pair, but the
-ledger only holds the asserted share (resolved CALLS rows). The
-projection follows three populations the ledger never asserted —
-route→handler follows (§1.3), `external::` halves (R2-1), and symbolic
-unresolved targets — and the stats now break them out so the invariant
-closes from the stats alone:
+`graph_stats.call_edges` counts every projection index pair, while
+`asserted_call_edges` is the resolved in-graph share. The projection
+follows three other populations — route→handler follows (§1.3),
+`external::` halves (R2-1), and symbolic unresolved targets — and the
+stats break them out so the invariant closes from the stats alone:
 
     call_edges == asserted + external + unresolved + route_edges
-
-with `asserted_call_edges` equal to live ledger CALLS rows.
 """
 
 from __future__ import annotations
-
-import sqlite3
 
 import coderadar
 import pytest
@@ -59,16 +54,6 @@ def mixed(tmp_path, monkeypatch):
     return g, tmp_path
 
 
-def _ledger_calls(db_path) -> set:
-    c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        return set(c.execute(
-            "SELECT source_id, target_id FROM links_current "
-            "WHERE edge_type = 'CALLS'").fetchall())
-    finally:
-        c.close()
-
-
 class TestAccounting:
     def test_invariant_closes(self, mixed):
         _, _tmp = mixed
@@ -77,12 +62,6 @@ class TestAccounting:
             s["asserted_call_edges"] + s["external_call_edges"]
             + s["unresolved_call_edges"] + s["route_edges"]
         )
-
-    def test_asserted_equals_ledger(self, mixed):
-        _, tmp = mixed
-        s = _core.graph_stats()
-        db = tmp / ".coderadar" / "store" / "coderadar.db"
-        assert s["asserted_call_edges"] == len(_ledger_calls(db)) == 1
 
     def test_buckets(self, mixed):
         _, _tmp = mixed

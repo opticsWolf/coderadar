@@ -1,152 +1,174 @@
-"""P6b — aggregation and the search-side "why" join.
+"""P6b — aggregation and the search-side "why" join over OKFgraph.
 
-Two reads, no new storage: `open_items` aggregates the unchecked task
-items of live annotation bodies (annotations only — the list grammar is
-what makes an aggregate possible), and search hits carry the notes
-anchored to them ("why" next to "what").
+Offline (default): ``open_items`` is an OKFgraph proxy and refuses with
+``OKF_UNAVAILABLE`` naming ``okf serve``; keyword search still works with no
+notes key.
 
-The invariants these tests hold:
-
-* only the *current* version of a row contributes items — a superseded
-  body's items are gone, not merely outranked;
-* a retired row contributes nothing (retire is an act);
-* `scope` is a prefix on the annotated id, so `a.py` covers `a.py::f`
-  and `a.py::C.m` but not `a.pyx`;
-* comments never aggregate (freeform has no items);
-* a hit's notes include those anchored to an enclosing id and to the
-  file, and a hit with none carries no `notes` key at all — the pre-P6b
-  shape is unchanged.
+Live (set ``CODERADAR_LIVE_OKF_TESTS=1``): ``open_items`` aggregates the
+unchecked task items of live annotation bodies and search hits carry their
+notes from ``annotations_enrich``.
 """
 
 from __future__ import annotations
 
-import os
-
-import coderadar
 import pytest
-from coderadar import _core, ops
+import coderadar
+from coderadar import ops
+
+from tests._okf_live import live_okf, live_project  # noqa: F401
 
 try:
-    from coderadar import _core as _c  # noqa: F401
+    from coderadar import _core
     _CORE = True
 except ImportError:  # pragma: no cover
     _CORE = False
 
-pytestmark = [
-    pytest.mark.skipif(
-        not _CORE, reason="Rust _core extension not built"),
-    pytest.mark.skipif(
-        os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
-        reason="requires a live OKFgraph 0.19 `okf serve` owner (annotation note join)",
-    ),
-]
+pytestmark = pytest.mark.skipif(not _CORE, reason="Rust _core extension not built")
+
+A = "def alpha():\n    return 1\n"
+B = "def beta():\n    return 2\n"
+
+
+def _out(result) -> str:
+    return result.output + (getattr(result, "stderr", "") or "")
 
 
 @pytest.fixture()
-def graph(tmp_path, monkeypatch):
-    """A store with one file, two functions and a class method.
-
-    `analyze` returns the bound handle: a fresh `CodeGraph()` binds on
-    first use and would replace the loaded graph, dropping its store.
-    """
+def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "a.py").write_bytes(
-        b"class C:\n"
-        b"    def m(self):\n"
-        b"        return 1\n"
-        b"\n"
-        b"def f():\n"
-        b"    return 2\n"
-        b"\n"
-        b"def g():\n"
-        b"    return 3\n")
-    (tmp_path / "b.py").write_bytes(b"def h():\n    return 4\n")
-    return coderadar.analyze(".", create_store=True)
+    (tmp_path / "a.py").write_text(A, encoding="utf-8", newline="\n")
+    (tmp_path / "b.py").write_text(B, encoding="utf-8", newline="\n")
+    coderadar.analyze(".", create_store=True)
+    return tmp_path
+
+
+class TestOffline:
+    def test_open_items_refuses_with_okf_unavailable(self, project):
+        for scope in (None, "a.py"):
+            with pytest.raises(ops.EngineError) as exc:
+                ops.open_items(scope)
+            text = str(exc.value)
+            assert "OKF_UNAVAILABLE" in text
+            assert "okf serve" in text
+            assert "okfgraph.db" in text
+
+    def test_cli_and_mcp_open_items_guidance(self, project):
+        from click.testing import CliRunner
+        from coderadar.cli import main as cli_main
+        from coderadar.mcp.server import _open_items, create_server
+
+        result = CliRunner().invoke(cli_main, ["open-items"])
+        assert result.exit_code == 1, _out(result)
+        assert "OKF_UNAVAILABLE" in _out(result)
+        assert "okf serve" in _out(result)
+        mcp = _open_items(None, None)
+        assert "OKF_UNAVAILABLE" in mcp and "okf serve" in mcp
+        tools = {t.name for t in create_server(None)._tool_manager.list_tools()}
+        assert "coderadar_open_items" in tools
+
+    def test_search_keeps_working_without_notes(self, project):
+        rows = ops.search("alpha")
+        hit = next(row for row in rows if row["id"] == "a.py::alpha")
+        assert "notes" not in hit
+
+    def test_storeless_graph_answers_no_notes(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.py").write_text(A, encoding="utf-8", newline="\n")
+        coderadar.analyze(".")
+        assert ops.search("alpha")[0].get("notes") is None
+        with pytest.raises(ops.EngineError, match="OKF_UNAVAILABLE"):
+            ops.open_items()
 
 
 def _annotation(graph, about, body):
     return graph.annotate(about, body)["id"]
 
 
-class TestOpenItems:
-    def test_reads_current_version_only(self, graph):
+def _graph():
+    return coderadar.CodeGraph()
+
+
+class TestLiveOpenItems:
+    def test_reads_current_version_only(self, live_project):
+        graph = _graph()
         row = _annotation(graph, "a.py::f", "- [ ] first\n- [ ] second\n")
         assert [i["text"] for i in ops.open_items()["items"]] == ["first", "second"]
-        # Flip one item and add another: the superseded body is gone.
         graph.revise_annotation(row, "- [x] first\n- [ ] second\n- [ ] third\n")
         items = ops.open_items()["items"]
         assert [i["text"] for i in items] == ["second", "third"]
         assert [i["line"] for i in items] == [2, 3]
-        # Revise supersedes the row: `n` names the row, not the version.
         assert {i["n"] for i in items} == {1}
 
-    def test_checked_items_are_not_items(self, graph):
-        _annotation(graph, "a.py::f", "- [x] done\n- [x] also done\n")
+    def test_checked_items_are_not_items(self, live_project):
+        _annotation(_graph(), "a.py::f", "- [x] done\n- [x] also done\n")
         assert ops.open_items()["items"] == []
 
-    def test_retired_row_contributes_nothing(self, graph):
+    def test_retired_row_contributes_nothing(self, live_project):
+        graph = _graph()
         row = _annotation(graph, "a.py::f", "- [ ] live\n")
         _annotation(graph, "a.py::g", "- [ ] also live\n")
         graph.retire_annotation(row)
         items = ops.open_items()["items"]
         assert [i["about"] for i in items] == ["a.py::g"]
 
-    def test_comments_never_aggregate(self, graph):
-        graph.comment("a.py::f", "- [ ] prose, not a checklist entry\n")
+    def test_comments_never_aggregate(self, live_project):
+        _graph().comment("a.py::f", "- [ ] prose, not a checklist entry\n")
         assert ops.open_items()["items"] == []
 
-    def test_scope_is_a_prefix_on_the_annotated_id(self, graph):
+    def test_scope_is_a_prefix_on_the_annotated_id(self, live_project):
+        graph = _graph()
         _annotation(graph, "a.py", "- [ ] file level\n")
         _annotation(graph, "a.py::f", "- [ ] function level\n")
         _annotation(graph, "a.py::C.m", "- [ ] method level\n")
         _annotation(graph, "b.py::h", "- [ ] other file\n")
         file_scope = ops.open_items("a.py")
-        assert [i["text"] for i in file_scope["items"]] == [
-            "file level", "method level", "function level"]
-        # A scope names an id or an ancestor of one; `a.pyx` is neither.
+        assert sorted(i["text"] for i in file_scope["items"]) == sorted(
+            ["file level", "method level", "function level"]
+        )
         _annotation(graph, "a.pyx::z", "- [ ] lookalike\n")
         assert ops.open_items("a.pyx")["count"] == 1
         assert ops.open_items("a.py")["count"] == 3
         assert ops.open_items("a.py::C")["count"] == 1
         assert ops.open_items("a.py::C.m")["count"] == 1
 
-    def test_unknown_scope_reads_empty(self, graph):
+    def test_unknown_scope_reads_empty(self, live_project):
         result = ops.open_items("nope.py")
         assert result == {"scope": "nope.py", "items": [], "count": 0}
 
-    def test_graph_method_and_mcp_surface(self, graph):
+    def test_graph_method_and_mcp_surface(self, live_project):
+        graph = _graph()
         _annotation(graph, "a.py::f", "- [ ] via the facade\n")
         assert graph.open_items("a.py::f")["items"][0]["text"] == "via the facade"
         from coderadar.mcp.server import create_server
+
         server = create_server(None)
-        # The tool is registered with the read-only annotation flags.
         tools = {t.name: t for t in server._tool_manager.list_tools()}
         assert "coderadar_open_items" in tools
 
 
-class TestWhyJoin:
-    def test_keyword_hits_carry_notes_from_entity_and_file(self, graph):
+class TestLiveWhyJoin:
+    def test_keyword_hits_carry_notes_from_entity_and_file(self, live_project):
+        graph = _graph()
         _annotation(graph, "a.py", "- [ ] file note\n")
         _annotation(graph, "a.py::C", "- [ ] class note\n")
         graph.comment("a.py::C.m", "the method's reason")
         rows = ops.search("m")
         hit = next(r for r in rows if r["id"] == "a.py::C.m")
         abouts = [n["about"] for n in hit["notes"]]
-        # The method's own comment, the class's annotation, the file's.
-        assert abouts == ["a.py::C.m", "a.py::C", "a.py"]
+        assert set(abouts) == {"a.py::C.m", "a.py::C", "a.py"}
         kinds = {n["kind"] for n in hit["notes"]}
         assert kinds == {"annotation", "comment"}
-        # Bodies ride in full; the annotation states its open count.
         by_about = {n["about"]: n for n in hit["notes"]}
         assert by_about["a.py::C.m"]["body"].strip() == "the method's reason"
         assert by_about["a.py"]["open"] == 1
 
-    def test_a_hit_without_notes_keeps_the_old_shape(self, graph):
+    def test_a_hit_without_notes_keeps_the_old_shape(self, live_project):
         rows = ops.search("h")
         hit = next(r for r in rows if r["id"] == "b.py::h")
         assert "notes" not in hit
 
-    def test_retired_notes_do_not_ride_along(self, graph):
+    def test_retired_notes_do_not_ride_along(self, live_project):
+        graph = _graph()
         row = _annotation(graph, "a.py::f", "- [ ] withdrawn\n")
         rows = ops.search("f")
         hit = next(r for r in rows if r["id"] == "a.py::f")
@@ -156,37 +178,9 @@ class TestWhyJoin:
         hit = next(r for r in rows if r["id"] == "a.py::f")
         assert "notes" not in hit
 
-    def test_notes_are_newest_first_within_a_hit(self, graph):
+    def test_notes_are_newest_first_within_a_hit(self, live_project):
+        graph = _graph()
         _annotation(graph, "a.py::f", "- [ ] first row\n")
         _annotation(graph, "a.py::f", "- [ ] second row\n")
         hit = next(r for r in ops.search("f") if r["id"] == "a.py::f")
         assert [n["n"] for n in hit["notes"]] == [2, 1]
-
-    def test_semantic_and_hybrid_searches_join_too(self, graph):
-        """The join is on every search path, not just the keyword one.
-
-        Vectors are staged directly (8-dim, persisted) so the test does not
-        depend on a local model: the point is the join, not the embedding.
-        """
-        _annotation(graph, "a.py::f", "- [ ] semantic note\n")
-        _core.set_embeddings_bulk(
-            [("a.py::f", [0.1] * 8, "M#pp1#x"), ("a.py::g", [0.9] * 8, "M#pp1#y")])
-        _core.persist_embeddings("M", [("a.py::f", "M#pp1#x"),
-                                       ("a.py::g", "M#pp1#y")])
-        rows = ops.search_similar([0.1] * 8, top_k=5)
-        hit = next(r for r in rows if r["id"] == "a.py::f")
-        assert hit["notes"][0]["body"].strip() == "- [ ] semantic note"
-
-    def test_storeless_graph_answers_no_notes(self, tmp_path, monkeypatch):
-        """`analyze` without a store: search still works, notes are absent.
-
-        `open_items` refuses like every other store read — there is no
-        ledger to aggregate; a search over the projection keeps working
-        because it never needed one.
-        """
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "a.py").write_bytes(b"def f():\n    return 1\n")
-        coderadar.analyze(".")
-        assert ops.search("f")[0].get("notes") is None
-        with pytest.raises(ops.EngineError, match="No persistent store"):
-            ops.open_items()

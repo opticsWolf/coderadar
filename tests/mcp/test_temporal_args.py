@@ -67,15 +67,10 @@ def _repo(path):
     return path
 
 
-def _store(repo):
-    return repo / ".coderadar" / "store" / "coderadar.db"
-
-
 def _loaded(repo):
-    """Ingest, then attach the store so the tools' `graph=None` path reads it."""
-    from coderadar import load, ops
-    ops.ingest_history(str(repo), store_path=str(_store(repo)))
-    load(str(_store(repo)), str(repo))
+    """Analyze the Git fixture so the tools' `graph=None` path reads it."""
+    import coderadar
+    coderadar.analyze(str(repo), create_store=True)
     return repo
 
 

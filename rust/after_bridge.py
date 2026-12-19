@@ -4,10 +4,9 @@ The bridge regenerates Cargo.toml, src/lib.rs, src/pyconv.rs and the Python
 facade. It does not know that this workspace pins pyo3 0.24 (core_indexer's
 version), that optional arguments need an explicit `None` object on 0.24, or
 that CodeRadar's Python callers catch named OpError subclasses. Run this
-after every re-bridge of rust/coderadar. Unit 6 adds 14 more `ops.py` exports;
-re-bridging must keep all 34 exports listed in `rust/units.json`, and the
-optional `decorators` argument patch must be re-applied by hand. Unit 7 adds
-five temporal exports; `rust/units.json` lists all 39.
+after every re-bridge of rust/coderadar. Re-bridging must keep the
+hand-written modules (`state`, `annotations_ops`, `render`, `cli`, `mcp`)
+and error taxonomy attached to the generated bridge.
 """
 
 from pathlib import Path
@@ -416,15 +415,13 @@ fn watch_changes_op(
                 "open_items = _native.open_items\n"
                 "sync_git = _native.sync_git\n"
                 "reingest_merged_commits = _native.reingest_merged_commits\n"
-                "backfill_commit_index = _native.backfill_commit_index\n"
-                "backfill_commit_messages = _native.backfill_commit_messages\n"
                 "activate_config = _native.activate_config\n"
                 "lsp_status = _native.lsp_status\n"
                 "lsp_definition = _native.lsp_definition\n"
                 "lsp_override_edges = _native.lsp_override_edges\n"
                 "__all__ = sorted(set(__all__) | {\n"
                 '    "annotate", "annotation_history", "annotations_on",\n'
-                '    "backfill_commit_index", "backfill_commit_messages", "comment",\n'
+                '    "comment",\n'
                 '    "comment_history", "comments_on", "open_items",\n'
                 '    "reingest_merged_commits", "retire_annotation",\n'
                 '    "revise_annotation", "sync_git",\n'

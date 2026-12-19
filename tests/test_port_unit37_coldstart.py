@@ -19,12 +19,13 @@ from coderadar import ops
 def test_coldstart_reindex_updates_a_new_file(tmp_path):
     root = tmp_path / "project"
     (root / "src").mkdir(parents=True)
+    (root / ".coderadar").mkdir()
     (root / "src" / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf8")
     coderadar.analyze(str(root), create_store=True)
 
     (root / "src" / "b.py").write_text("def beta():\n    return 2\n", encoding="utf8")
-    old = time.time() - 30
-    os.utime(root / ".coderadar" / "store" / "coderadar.db", (old, old))
+    cache = root / ".coderadar" / "cache" / "graph.bin"
+    assert cache.is_file()
     report = ops.reindex(root=str(root))
 
     assert report["stats"]["modules"] >= 2

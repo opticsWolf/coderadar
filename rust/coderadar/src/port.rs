@@ -688,61 +688,9 @@ pub fn canonical_file_path(file_path: String) -> Result<String, String> {
 
 // ── Unit 6: engine-backed wrappers, analyses and edits ───────────────────────
 
-const NO_GRAPH_ENGINE: &str = "EngineError: No graph loaded — run coderadar init first";
-
-fn valid_stamp(value: &str) -> bool {
-    let b = value.as_bytes();
-    if b.len() != 27 {
-        return false;
-    }
-    let digits = [
-        0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25,
-    ];
-    if !digits.iter().all(|&i| b[i].is_ascii_digit()) {
-        return false;
-    }
-    [4, 7, 13, 16, 19, 26]
-        .iter()
-        .all(|&i| b[i] == b'-' || b[i] == b'T' || b[i] == b':' || b[i] == b'.' || b[i] == b'Z')
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'.'
-        && b[26] == b'Z'
-}
-
 /// Port of `blob_get` (`py_agent/src/coderadar/ops.py:618`).
 pub fn blob_get(digest: String) -> Result<Option<Value>, String> {
     core_indexer::api::blob_get(&digest)
-}
-
-/// `[retention] archive_after_days` → canonical cutoff stamp.
-fn retention_cutoff() -> Result<String, String> {
-    let days = core_indexer::api::active_config_json()
-        .get("retention")
-        .and_then(|section| section.get("archive_after_days"))
-        .and_then(Value::as_i64);
-    core_indexer::api::retention_cutoff(days)
-}
-
-/// Port of `archive` (`py_agent/src/coderadar/ops.py:642`).
-pub fn archive(cutoff: Option<String>) -> Result<Value, String> {
-    let cutoff = match cutoff {
-        Some(value) => value,
-        None => retention_cutoff()?,
-    };
-    if !valid_stamp(&cutoff) {
-        return Err(format!(
-            "InvalidRequest: invalid timestamp {:?}: expected Macrame canonical UTC (YYYY-MM-DDTHH:MM:SS.ffffffZ); InvalidTimestamp {{ value: {:?}, reason: {:?} }}",
-            cutoff, cutoff, "expected YYYY-MM-DDTHH:MM:SS.ffffffZ"
-        ));
-    }
-    if !backend_loaded() {
-        return Err(NO_GRAPH_ENGINE.to_string());
-    }
-    core_indexer::api::archive(&cutoff)
 }
 
 /// Line-numbered source for one entity, read from the indexed root.
@@ -1453,38 +1401,6 @@ pub fn as_of(
     core_indexer::api::lookup_at(&names, &timestamp, &branch, strict, at.as_deref(), valid)
 }
 
-/// Port of `verify_history` (`py_agent/src/coderadar/ops.py:1343`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the Python API has these keyword parameters"
-)]
-pub fn verify_history(
-    _from_ts: Option<String>,
-    _to_ts: Option<String>,
-    generations: i64,
-    _all: bool,
-    _branch: String,
-    offenders: i64,
-    _max_generations: Option<i64>,
-    _graph_arg: Option<Value>,
-) -> Result<Value, String> {
-    require_index()?;
-    if generations < 1 {
-        return Err(format!(
-            "InvalidRequest: generations must be a positive integer, got {generations}."
-        ));
-    }
-    if offenders < 0 {
-        return Err(format!(
-            "InvalidRequest: offenders must be a non-negative integer, got {offenders}."
-        ));
-    }
-    Err(
-        "InvalidRequest: verify_history is unavailable — the Macrame ledger was removed in Phase 3"
-            .to_string(),
-    )
-}
-
 /// Port of `history_of` (`py_agent/src/coderadar/ops.py:1496`).
 pub fn history_of(file: String, graph_arg: Option<Value>) -> Result<Value, String> {
     if file.trim().is_empty() {
@@ -1525,11 +1441,6 @@ pub fn changes_between(
     core_indexer::api::changes_between_git(&root, &start, &end, scope.as_deref(), &branch, valid)
 }
 
-/// Port of `ingest_status` (`py_agent/src/coderadar/ops.py:2551`).
-pub fn ingest_status(_store_path: Option<String>) -> Result<Value, String> {
-    core_indexer::api::ingest_status()
-}
-
 // ── Unit 8: write-side ingest ────────────────────────────────────────────
 
 fn write_store_path(store_path: Option<String>) -> Result<String, String> {
@@ -1539,43 +1450,6 @@ fn write_store_path(store_path: Option<String>) -> Result<String, String> {
             "InvalidRequest: a store_path is required (no graph carrying one is loaded)."
                 .to_string()
         })
-}
-
-/// Port of `ingest_history` (`py_agent/src/coderadar/ops.py:2024`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the Python API has these ingest parameters"
-)]
-pub fn ingest_history(
-    repo: String,
-    branch: String,
-    from_sha: Option<String>,
-    dry_run: bool,
-    lineage: Option<String>,
-    parent_ref: String,
-    to_sha: Option<String>,
-    store_path: Option<String>,
-) -> Result<Value, String> {
-    if repo.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a repository path.".to_string());
-    }
-    if branch.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a git branch (e.g. 'main').".to_string());
-    }
-    if parent_ref.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a parent ref (default 'main').".to_string());
-    }
-    let store = write_store_path(store_path)?;
-    core_indexer::api::ingest_history(
-        &store,
-        &repo,
-        &branch,
-        from_sha.as_deref(),
-        to_sha.as_deref(),
-        dry_run,
-        lineage.as_deref(),
-        &parent_ref,
-    )
 }
 
 /// Port of `reingest_merged_commits` (`py_agent/src/coderadar/ops.py:2425`).
@@ -1590,21 +1464,6 @@ pub fn reingest_merged_commits(
     }
     let store = write_store_path(store_path)?;
     core_indexer::api::reingest_merged_commits(&store, &repo, &branch, dry_run)
-}
-
-/// Port of `backfill_commit_index` (`py_agent/src/coderadar/ops.py:2511`).
-pub fn backfill_commit_index(branch: String, store_path: Option<String>) -> Result<Value, String> {
-    let store = write_store_path(store_path)?;
-    core_indexer::api::backfill_commit_index(&store, &branch)
-}
-
-/// Port of `backfill_commit_messages` (`py_agent/src/coderadar/ops.py:2994`).
-pub fn backfill_commit_messages(repo: String, store_path: Option<String>) -> Result<Value, String> {
-    if repo.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a repository path.".to_string());
-    }
-    let store = write_store_path(store_path)?;
-    core_indexer::api::backfill_commit_messages(&store, &repo)
 }
 
 // ── Unit 10: shared resolver helpers ──────────────────────────────────────
@@ -1876,14 +1735,6 @@ pub fn import_annotations(result: serde_json::Value) -> Result<String, String> {
     crate::render_remaining::import_annotations(result)
 }
 
-pub fn render_ingest_history(result: serde_json::Value) -> Result<String, String> {
-    crate::render_remaining::ingest_history(result)
-}
-
-pub fn render_ingest_status(result: serde_json::Value) -> Result<String, String> {
-    crate::render_remaining::ingest_status(result)
-}
-
 pub fn migrate_to_commit_time(result: serde_json::Value) -> Result<String, String> {
     crate::render_remaining::migrate_to_commit_time(result)
 }
@@ -1923,10 +1774,6 @@ pub fn query_usage() -> Result<String, String> {
     crate::render_remaining::query_usage()
 }
 
-pub fn rebuild(result: serde_json::Value) -> Result<String, String> {
-    crate::render_remaining::rebuild(result)
-}
-
 pub fn reindex(result: serde_json::Value) -> Result<String, String> {
     crate::render_remaining::reindex(result)
 }
@@ -1957,10 +1804,6 @@ pub fn stale_banner(
 
 pub fn status(result: serde_json::Value) -> Result<String, String> {
     crate::render_remaining::status(result)
-}
-
-pub fn store_repair(db_path: String, result: serde_json::Value) -> Result<String, String> {
-    crate::render_remaining::store_repair(db_path, result)
 }
 
 pub fn trim_to_char_budget(body_lines: Vec<String>, max_chars: i64) -> Result<Vec<String>, String> {
@@ -2207,50 +2050,20 @@ fn file_digest(repo: &std::path::Path, path: &str) -> Option<String> {
 
 fn sync_ingest(
     report: &mut serde_json::Map<String, Value>,
-    repo: &str,
+    _repo: &str,
     branch: &str,
-    parent_ref: &str,
-    store: &str,
+    _parent_ref: &str,
+    _store: &str,
 ) -> Option<Value> {
-    match ingest_history(
-        repo.to_string(),
-        branch.to_string(),
-        None,
-        false,
-        None,
-        parent_ref.to_string(),
-        None,
-        Some(store.to_string()),
-    ) {
-        Ok(done) => {
-            if done
-                .get("commits_ingested")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0
-            {
-                report
-                    .get_mut("ingested")
-                    .and_then(Value::as_array_mut)
-                    .expect("report.ingested is always an array")
-                    .push(json!({
-                        "branch": branch,
-                        "lineage": done.get("lineage").cloned().unwrap_or(Value::Null),
-                        "commits_ingested": done.get("commits_ingested").cloned().unwrap_or(json!(0)),
-                        "generation": done.get("generation").cloned().unwrap_or(Value::Null),
-                    }));
-            }
-            Some(done)
-        }
-        Err(reason) => {
-            report
-                .get_mut("refusals")
-                .and_then(Value::as_array_mut)
-                .expect("report.refusals is always an array")
-                .push(json!({"branch": branch, "reason": reason}));
-            None
-        }
-    }
+    report
+        .get_mut("refusals")
+        .and_then(Value::as_array_mut)
+        .expect("report.refusals is always an array")
+        .push(json!({
+            "branch": branch,
+            "reason": "EngineError: ingest_history is unavailable: the Macrame commit-time ledger was removed in Phase 3; Git history reads are served by the Git-backed history path",
+        }));
+    None
 }
 
 /// Port of `ops.sync_git` (`py_agent/src/coderadar/ops.py:2140`).
@@ -2594,11 +2407,7 @@ fn observe(
     }
 }
 
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
-}
-
-/// Port of `ops.migrate_to_commit_time` (`py_agent/src/coderadar/ops.py:2659`).
+/// Legacy commit-time migration; unavailable after the OKFgraph cutover.
 pub fn migrate_to_commit_time_op(
     repo: String,
     store: String,
@@ -2619,165 +2428,11 @@ pub fn migrate_to_commit_time_op(
     if parent_ref.trim().is_empty() {
         return Err("InvalidRequest: Please provide a parent ref (default 'main').".to_string());
     }
-    let started = std::time::Instant::now();
-    if let Some(parent) = std::path::Path::new(&store).parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "InvalidRequest: cannot create store directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-    let listed =
-        core_indexer::api::list_branches(&repo).map_err(|e| format!("InvalidRequest: {e}"))?;
-    let plan = if listed.iter().any(|b| b == "main") {
-        core_indexer::api::branch_plan(&repo, &parent_ref)
-            .map_err(|e| format!("InvalidRequest: {e}"))?
-    } else {
-        Vec::new()
-    };
-    let (ordered, addresses) = match branches {
-        Some(mut explicit) => {
-            if listed.iter().any(|b| b == "main") && !explicit.iter().any(|b| b == "main") {
-                explicit.insert(0, "main".to_string());
-            }
-            (explicit, std::collections::BTreeMap::new())
-        }
-        None => {
-            if !listed.iter().any(|b| b == "main") {
-                return Err(format!(
-                    "InvalidRequest: repository has no 'main' branch: pass branches=[...] explicitly (local branches: {}).",
-                    if listed.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        listed.join(", ")
-                    }
-                ));
-            }
-            let mut lineages: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
-            let mut addresses: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
-            for branch in &plan {
-                let name = branch
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let tip = branch
-                    .get("tip")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if branch
-                    .get("merged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || name.ends_with("/HEAD")
-                {
-                    addresses.insert(name.to_string(), tip.to_string());
-                } else if lineages
-                    .get(tip)
-                    .is_none_or(|current| current.contains('/') && !name.contains('/'))
-                {
-                    lineages.insert(tip.to_string(), name.to_string());
-                }
-            }
-            let mut ordered: Vec<String> = vec![parent_ref.clone()];
-            for (_, name) in lineages {
-                if name != parent_ref {
-                    ordered.push(name);
-                }
-            }
-            (ordered, addresses)
-        }
-    };
-
-    let mut branch_reports = serde_json::Map::new();
-    for branch in &ordered {
-        let done = ingest_history(
-            repo.clone(),
-            branch.clone(),
-            None,
-            false,
-            None,
-            parent_ref.clone(),
-            None,
-            Some(store.clone()),
-        )?;
-        branch_reports.insert(branch.clone(), done);
-    }
-    let entries: Vec<(String, String)> = addresses
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let addresses_recorded = if entries.is_empty() {
-        0
-    } else {
-        core_indexer::api::record_branch_addresses(&store, entries)
-            .map_err(|e| format!("EngineError: {e}"))?
-    };
-    let merge_heal =
-        reingest_merged_commits(repo.clone(), parent_ref.clone(), false, Some(store.clone()))?;
-    let mut commits_skipped = 0i64;
-    let mut files_failed = 0i64;
-    for report in branch_reports.values() {
-        for (key, total) in [
-            ("commits_skipped", &mut commits_skipped),
-            ("files_failed", &mut files_failed),
-        ] {
-            *total += report
-                .get(key)
-                .and_then(Value::as_array)
-                .map_or(report.get(key).and_then(Value::as_i64).unwrap_or(0), |a| {
-                    a.len() as i64
-                });
-        }
-    }
-    let commits_ingested: i64 = branch_reports
-        .values()
-        .filter_map(|r| r.get("commits_ingested").and_then(Value::as_i64))
-        .sum();
-    crate::state::load(std::path::Path::new(&repo))?;
-    let embeddings = if embed {
-        let report = compute_embeddings_op(None, 32, false)?;
-        json!({"embedded": true, "embedded_count": report.get("generated").cloned().unwrap_or(json!(0))})
-    } else {
-        json!({"embedded": false})
-    };
-    let coverage = if verify {
-        let mut rows = serde_json::Map::new();
-        for branch in &ordered {
-            let verdict = verify_history(None, None, 0, true, branch.clone(), 0, None, None)?;
-            rows.insert(
-                branch.clone(),
-                json!({
-                    "byte_coverage_pct": verdict.get("byte_coverage_pct").cloned().unwrap_or(Value::Null),
-                    "totals": verdict.get("totals").cloned().unwrap_or(Value::Null),
-                    "total_generations": verdict.get("total_generations").cloned().unwrap_or(Value::Null),
-                }),
-            );
-        }
-        Value::Object(rows)
-    } else {
-        Value::Null
-    };
-    Ok(json!({
-        "repo": repo,
-        "store": store,
-        "parent_ref": parent_ref,
-        "branches": ordered,
-        "branch_reports": Value::Object(branch_reports),
-        "commits_ingested": commits_ingested,
-        "commits_skipped": commits_skipped,
-        "files_failed": files_failed,
-        "addresses": Value::Object(addresses.into_iter().map(|(k,v)|(k,json!(v))).collect()),
-        "addresses_recorded": addresses_recorded,
-        "merge_heal": merge_heal,
-        "embeddings": embeddings,
-        "verify": coverage,
-        "elapsed_secs": round3(started.elapsed().as_secs_f64()),
-    }))
+    let _ = (branches, embed, verify);
+    Err(
+        "InvalidRequest: migrate_to_commit_time is unavailable — the Macrame commit-time ledger was removed in Phase 3; Git history reads are served by the Git-backed history path"
+            .to_string(),
+    )
 }
 
 // ── Unit 15: framework route extraction ─────────────────────────────────
@@ -4051,25 +3706,6 @@ fn has_newer_source(root: &std::path::Path, stamp: std::time::SystemTime) -> boo
         false
     }
     walk(root, stamp)
-}
-
-/// Legacy Macrame store rebuild was removed in Phase 3.
-///
-/// # Errors
-/// Always returns an explicit unsupported error.
-pub fn rebuild_op(
-    _repo: String,
-    _store_path: Option<String>,
-    _branches: Option<Vec<String>>,
-    _parent_ref: String,
-    _export_path: Option<String>,
-    _on_conflict: String,
-    _embed: bool,
-) -> Result<Value, String> {
-    Err(
-        "InvalidRequest: rebuild-store is unavailable — the Macrame ledger was removed in Phase 3"
-            .to_string(),
-    )
 }
 
 /// Embed texts with the activated model, for parity checks and callers that

@@ -1,6 +1,5 @@
 //! Unit 4: the Rust CLI front door.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -243,9 +242,6 @@ enum Command {
     },
     /// Raw blob bytes by content digest
     BlobGet { digest: String },
-    /// Archive cold blobs and old ledger rows
-    /// Archive cold blobs and old ledger rows (cutoff defaults to `[retention]`)
-    Archive { cutoff: Option<String> },
     /// Files modified after the index was built
     StaleFiles { paths: Vec<String> },
     /// Line-numbered source for one entity
@@ -268,23 +264,6 @@ enum Command {
         #[arg(long)]
         valid: bool,
     },
-    /// Byte coverage across recorded generations
-    VerifyHistory {
-        #[arg(long = "from", alias = "from-ts")]
-        from_ts: Option<String>,
-        #[arg(long = "to", alias = "to-ts")]
-        to_ts: Option<String>,
-        #[arg(long, default_value_t = 25, allow_hyphen_values = true)]
-        generations: i64,
-        #[arg(long)]
-        all: bool,
-        #[arg(long, default_value = "main")]
-        branch: String,
-        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
-        offenders: i64,
-        #[arg(long, allow_hyphen_values = true)]
-        max_generations: Option<i64>,
-    },
     /// Every content version of a file
     #[command(name = "history", alias = "history-of")]
     History { file: String },
@@ -305,36 +284,6 @@ enum Command {
     },
     /// Ledger lineages
     Branches,
-    /// The store's own ingest state
-    IngestStatus {
-        #[arg(long = "store", alias = "store-path")]
-        store_path: Option<PathBuf>,
-    },
-    /// Ingest git history (dry-run by default)
-    IngestHistory {
-        /// Git repository to ingest
-        #[arg(long)]
-        repo: Option<PathBuf>,
-        /// Deprecated positional repository
-        repo_pos: Option<PathBuf>,
-        #[arg(long, default_value = "main")]
-        branch: String,
-        /// Exclusive window start (a sha)
-        #[arg(long = "from", alias = "from-sha")]
-        from_sha: Option<String>,
-        /// Backfill window end (a sha)
-        #[arg(long = "to", alias = "to-sha")]
-        to_sha: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        lineage: Option<String>,
-        #[arg(long, default_value = "main")]
-        parent_ref: String,
-        /// Store file to write
-        #[arg(long, alias = "store-path")]
-        store: Option<PathBuf>,
-    },
     /// Heal merge commits skipped hollow by an older trunk walk
     ReingestMergedCommits {
         repo: PathBuf,
@@ -344,19 +293,6 @@ enum Command {
         dry_run: bool,
         #[arg(long, alias = "store-path")]
         store: Option<PathBuf>,
-    },
-    /// Rebuild a lineage's commit index
-    BackfillCommitIndex {
-        #[arg(long, default_value = "main")]
-        branch: String,
-        #[arg(long)]
-        store_path: Option<PathBuf>,
-    },
-    /// Rebuild commit messages from git objects
-    BackfillCommitMessages {
-        repo: PathBuf,
-        #[arg(long)]
-        store_path: Option<PathBuf>,
     },
     /// Compute embeddings for every indexed entity
     ComputeEmbeddings {
@@ -508,13 +444,20 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
     };
     match name.as_str() {
         "migrate" => {
+            const MIGRATE_USAGE: &str = "Usage: coderadar migrate annotations --export annotations.json --okfgraph DB [OPTIONS]";
             if tail.iter().any(|value| value == "-h" || value == "--help") {
                 println!(
-                    "Usage: coderadar migrate annotations --store OLD_DB --okfgraph DB [OPTIONS]\n\n\
-                     Export annotations from the old Macrame store, import them into the\n\
-                     OKFgraph 0.19.0 owner (via `okf serve`), verify read-back counts and\n\
-                     bodies, and retain the old store as OLD_DB.pre-okf-<UTC>.\n\n\
-                     Options:\n  --store PATH          Old Macrame store (default: project store)\n  \
+                    "{MIGRATE_USAGE}\n\n\
+                     Import a pre-exported `coderadar.annotations.v1` JSON document into the\n\
+                     OKFgraph 0.19.0 owner (via `okf serve`), then verify read-back counts,\n\
+                     bodies, intervals and identities. The JSON export is read in place and is\n\
+                     never renamed, moved or deleted. Legacy SQLite stores are not opened;\n\
+                     back up the old `.coderadar/store/coderadar.db` (and -wal/-shm sidecars)\n\
+                     before upgrading, then export annotations from the previous v0.16\n\
+                     install with `coderadar export-annotations --out annotations.json`.\n\n\
+                     Options:\n  \
+                     --export PATH         Pre-exported `coderadar.annotations.v1` JSON file [required]\n  \
+                     --store PATH          Deprecated alias for --export PATH\n  \
                      --okfgraph PATH       OKFgraph database path (default: [okfgraph] db_path)\n  \
                      --url URL             Explicit `okf serve` URL\n  \
                      --token-file PATH     Bearer token file for --url\n  \
@@ -524,17 +467,31 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let sub = tail
-                .first()
-                .ok_or_else(|| "usage: coderadar migrate annotations ...".to_string())?;
+            let sub = tail.first().ok_or_else(|| {
+                "usage: coderadar migrate annotations --export annotations.json --okfgraph DB [OPTIONS]"
+                    .to_string()
+            })?;
             if sub != "annotations" {
                 return Err(format!(
                     "usage: unknown migrate target {sub:?} (expected: annotations)"
                 ));
             }
-            let store = external_flag("--store")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| project.join(".coderadar/store/coderadar.db"));
+            let export_value = external_flag("--export").or_else(|| external_flag("--store"));
+            if export_value.is_none()
+                && tail
+                    .iter()
+                    .any(|value| value == "--export" || value == "--store")
+            {
+                return Err(
+                    "usage: coderadar migrate annotations --export annotations.json --okfgraph DB [OPTIONS]\n--export requires a PATH"
+                        .to_string(),
+                );
+            }
+            let export = std::path::PathBuf::from(export_value.ok_or_else(|| {
+                "usage: coderadar migrate annotations --export annotations.json --okfgraph DB [OPTIONS]\nmissing --export PATH (pre-exported coderadar.annotations.v1 JSON file; \
+                     in a previous v0.16 install run `coderadar export-annotations --out annotations.json`)"
+                    .to_string()
+            })?);
             let okf_config = core_indexer::okf::active_okfgraph_config();
             let okfgraph = external_flag("--okfgraph")
                 .map(std::path::PathBuf::from)
@@ -554,8 +511,11 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 repo_id.as_deref(),
             )
             .map_err(|error| error.to_error_string())?;
-            let report =
-                core_indexer::okf::annotations::migrate_annotations(&store, &bridge, &on_conflict)?;
+            let report = core_indexer::okf::annotations::migrate_annotations(
+                &export,
+                &bridge,
+                &on_conflict,
+            )?;
             if format == "json" {
                 println!("{}", pretty(&report.to_json())?);
             } else {
@@ -563,19 +523,17 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     "Migrated {} row(s) / {} version(s) from {} into {} (repo {})",
                     report.imported,
                     report.versions,
-                    store.display(),
+                    export.display(),
                     report.okfgraph_db.display(),
                     report.repo_id
                 );
-                if let Some(backup) = &report.backup {
-                    println!("  Backup: {}", backup.display());
-                }
                 println!(
                     "  Verified: {} row(s), {} body check(s); skipped {}",
                     report.verified,
                     report.verified_bodies,
                     report.skipped.len()
                 );
+                println!("  Source export left in place: {}", export.display());
             }
         }
         "shell" => {
@@ -767,35 +725,6 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 println!("Written to {path}");
             } else {
                 println!("{text}");
-            }
-        }
-        "rebuild-store" => {
-            let repo = external_flag("--repo").unwrap_or_else(|| ".".to_string());
-            let store = external_flag("--store");
-            let branches = external_flag("--branches").map(|value| {
-                value
-                    .split(',')
-                    .map(|part| part.trim().to_string())
-                    .collect::<Vec<String>>()
-            });
-            let parent_ref = external_flag("--parent-ref").unwrap_or_else(|| "main".to_string());
-            let export = external_flag("--export");
-            let on_conflict = external_flag("--on-conflict").unwrap_or_else(|| "error".to_string());
-            let embed = tail.iter().any(|value| value == "--embed");
-            let format = external_format(tail)?;
-            let result = port::rebuild_op(
-                repo,
-                store,
-                branches,
-                parent_ref,
-                export,
-                on_conflict,
-                embed,
-            )?;
-            if format == "json" {
-                println!("{}", pretty(&result)?);
-            } else {
-                println!("{}", port::rebuild(result)?);
             }
         }
         "docs" => match tail.first().map(String::as_str) {
@@ -1056,31 +985,6 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 "Snapshot loaded: {}",
                 render::json_text(&core_indexer::api::stats_full(&snap))
             );
-        }
-        "store-repair" => {
-            let db = external_flag("--db").map(PathBuf::from).unwrap_or_else(|| {
-                find_root(project)
-                    .join(".coderadar")
-                    .join("cache")
-                    .join("graph.bin")
-            });
-            let shown = db.to_string_lossy().into_owned();
-            let result = if !db.exists() {
-                json!({ "missing": shown.clone() })
-            } else if tail.iter().any(|value| value == "--delete") {
-                fs::remove_file(&db)
-                    .map_err(|error| format!("failed to delete {shown}: {error}"))?;
-                json!({ "deleted": shown.clone() })
-            } else {
-                core_indexer::api::store_repair(&shown)?
-            };
-            let text = port::store_repair(shown, result)?;
-            let format = external_format(tail)?;
-            if format == "json" {
-                println!("{}", text);
-            } else {
-                println!("{text}");
-            }
         }
         "history" => {
             ensure_loaded(project)?;
@@ -1946,10 +1850,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             let value = port::blob_get(digest)?.unwrap_or(Value::Null);
             emit(&value, &cli.format, render::blob)?;
         }
-        Command::Archive { cutoff } => {
-            let value = port::archive(cutoff)?;
-            emit(&value, &cli.format, render::json_text)?;
-        }
         Command::StaleFiles { paths } => {
             let rows = port::stale_files(paths)?;
             emit(&Value::Array(rows.clone()), &cli.format, |_| {
@@ -2002,30 +1902,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 )
             })?;
         }
-        Command::VerifyHistory {
-            from_ts,
-            to_ts,
-            generations,
-            all,
-            branch,
-            offenders,
-            max_generations,
-        } => {
-            ensure_loaded(&project)?;
-            let result = port::verify_history(
-                from_ts,
-                to_ts,
-                generations,
-                all,
-                branch,
-                offenders,
-                max_generations,
-                None,
-            )?;
-            emit_result(&result, &cli.format, |value| {
-                crate::render_data::verify_history(value, offenders)
-            })?;
-        }
         Command::History { file } => {
             ensure_loaded(&project)?;
             let result = port::history_of(file, None)?;
@@ -2056,38 +1932,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 render::rows(&rows)
             })?;
         }
-        Command::IngestStatus { store_path } => {
-            ensure_loaded(&project)?;
-            let result = port::ingest_status(store_path.map(|p| p.to_string_lossy().to_string()))?;
-            emit(&result, &cli.format, render::json_text)?;
-        }
-        Command::IngestHistory {
-            repo,
-            repo_pos,
-            branch,
-            from_sha,
-            to_sha,
-            dry_run,
-            lineage,
-            parent_ref,
-            store,
-        } => {
-            ensure_loaded(&project)?;
-            let repo = repo
-                .or(repo_pos)
-                .ok_or_else(|| "missing --repo".to_string())?;
-            let result = port::ingest_history(
-                repo.to_string_lossy().to_string(),
-                branch,
-                from_sha,
-                dry_run,
-                lineage,
-                parent_ref,
-                to_sha,
-                store.map(|p| p.to_string_lossy().to_string()),
-            )?;
-            emit(&result, &cli.format, render::json_text)?;
-        }
         Command::ReingestMergedCommits {
             repo,
             branch,
@@ -2100,22 +1944,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 branch,
                 dry_run,
                 store.map(|p| p.to_string_lossy().to_string()),
-            )?;
-            emit(&result, &cli.format, render::json_text)?;
-        }
-        Command::BackfillCommitIndex { branch, store_path } => {
-            ensure_loaded(&project)?;
-            let result = port::backfill_commit_index(
-                branch,
-                store_path.map(|p| p.to_string_lossy().to_string()),
-            )?;
-            emit(&result, &cli.format, render::json_text)?;
-        }
-        Command::BackfillCommitMessages { repo, store_path } => {
-            ensure_loaded(&project)?;
-            let result = port::backfill_commit_messages(
-                repo.to_string_lossy().to_string(),
-                store_path.map(|p| p.to_string_lossy().to_string()),
             )?;
             emit(&result, &cli.format, render::json_text)?;
         }

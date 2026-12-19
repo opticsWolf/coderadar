@@ -159,9 +159,6 @@ class CodeGraph:
     def blob_get(self, digest: str) -> Any:
         return _native.blob_get(digest)
 
-    def archive(self, cutoff: str | None = None) -> Any:
-        return _native.archive(cutoff)
-
     # Bitemporal reads
     def as_of(
         self,
@@ -181,26 +178,6 @@ class CodeGraph:
         normalized = "" if at is not None else _native.normalize_timestamp(timestamp or "")
         return Snapshot(
             self, normalized, branch, strict=bool(strict), at=at, valid=bool(valid)
-        )
-
-    def verify_history(
-        self,
-        from_ts: str | None = None,
-        to_ts: str | None = None,
-        generations: int = 25,
-        all: bool = False,
-        branch: str = "main",
-        offenders: int = 10,
-        max_generations: int | None = None,
-    ) -> Any:
-        return _native.verify_history(
-            from_ts,
-            to_ts,
-            generations,
-            all,
-            branch,
-            offenders,
-            max_generations,
         )
 
     def history_of(self, file: str) -> Any:
@@ -338,11 +315,6 @@ class CodeGraph:
     ) -> Any:
         return _native.reingest_merged_commits(repo, branch, dry_run, store_path)
 
-    def backfill_commit_messages(
-        self, repo: str, store_path: str | None = None
-    ) -> Any:
-        return _native.backfill_commit_messages(repo, store_path)
-
     # Facade state and renderer-shaped APIs with op-shaped Rust wrappers
     def stats(self) -> Any:
         return _native.stats_op()
@@ -444,9 +416,6 @@ class CodeGraph:
 
     def open_items(self, scope: str | None = None) -> Any:
         return _native.open_items_op(scope)
-
-    def ingest_status(self) -> Any:
-        return _native.ingest_status_op()
 
     def diagnose(
         self, unresolved: bool = False, low_confidence: bool = False

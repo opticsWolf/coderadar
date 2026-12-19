@@ -147,9 +147,7 @@ const SHARED_TOOL_NAMES: &[&str] = &[
     "coderadar_callees",
     "coderadar_diagnose",
     "coderadar_as_of",
-    "coderadar_verify_history",
     "coderadar_changes_between",
-    "coderadar_ingest_status",
     "coderadar_annotations_on",
     "coderadar_comments_on",
     "coderadar_annotation_history",
@@ -699,31 +697,10 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                     "`coderadar_query`",
                     "`coderadar_search`",
                 ),
-                Err(error) if error.starts_with("EngineError: ") => Ok(format!(
-                    "Temporal query failed: {}. Ensure Macrame snapshots are enabled.",
-                    error_detail(&error)
-                )),
+                Err(error) if error.starts_with("EngineError: ") => {
+                    Ok(format!("Temporal query failed: {}.", error_detail(&error)))
+                }
                 Err(error) => Ok(op_error_text(&error, None)),
-            }
-        }
-        "coderadar_verify_history" => {
-            let offenders = a.i64("offenders");
-            match crate::port::verify_history(
-                a.opt_str("from_ts"),
-                a.opt_str("to_ts"),
-                a.i64("generations"),
-                a.bool("all_generations"),
-                a.str("branch"),
-                offenders,
-                Some(200),
-                None,
-            ) {
-                Ok(result) => crate::render_data::verify_history(&result, offenders),
-                Err(error) if error.starts_with("EngineError: ") => Ok(format!(
-                    "History verification failed: {}",
-                    error_detail(&error)
-                )),
-                Err(error) => Ok(op_error_text(&error, Some("History verification"))),
             }
         }
         "coderadar_changes_between" => {
@@ -742,13 +719,6 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 Err(error) => Ok(op_error_text(&error, Some("History diff"))),
             }
         }
-        "coderadar_ingest_status" => match crate::port::ingest_status(None) {
-            Ok(result) => crate::render_remaining::ingest_status(result),
-            Err(error) if error.starts_with("EngineError: ") => {
-                Ok(format!("Ingest status failed: {}", error_detail(&error)))
-            }
-            Err(error) => Ok(op_error_text(&error, Some("Ingest status"))),
-        },
         "coderadar_replace_body" => edit_message(crate::port::replace_body(
             a.str("entity_id"),
             a.str("new_body"),
@@ -893,7 +863,6 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
         "coderadar_blob_get" => {
             crate::port::blob_get(a.str("digest")).map(|value| value.unwrap_or(Value::Null))
         }
-        "coderadar_archive" => crate::port::archive(a.opt_str("cutoff")),
         "coderadar_stale_files" => {
             crate::port::stale_files(a.strings("paths").unwrap_or_default()).map(Value::Array)
         }
@@ -906,28 +875,12 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
         }
         "coderadar_history_of" => crate::port::history_of(a.str("file"), None),
         "coderadar_branches" => crate::port::branches(None).map(Value::Array),
-        "coderadar_ingest_history" => crate::port::ingest_history(
-            a.str("repo"),
-            a.str("branch"),
-            a.opt_str("from_sha"),
-            a.bool("dry_run"),
-            a.opt_str("lineage"),
-            a.str("parent_ref"),
-            a.opt_str("to_sha"),
-            a.opt_str("store_path"),
-        ),
         "coderadar_reingest_merged_commits" => crate::port::reingest_merged_commits(
             a.str("repo"),
             a.str("branch"),
             a.bool("dry_run"),
             a.opt_str("store_path"),
         ),
-        "coderadar_backfill_commit_index" => {
-            crate::port::backfill_commit_index(a.str("branch"), a.opt_str("store_path"))
-        }
-        "coderadar_backfill_commit_messages" => {
-            crate::port::backfill_commit_messages(a.str("repo"), a.opt_str("store_path"))
-        }
         "coderadar_lsp_status" => Ok(core_indexer::api::lsp_status()),
         "coderadar_lsp_definition" => {
             let root = crate::state::root()

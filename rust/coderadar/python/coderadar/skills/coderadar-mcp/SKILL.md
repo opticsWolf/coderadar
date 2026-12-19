@@ -6,9 +6,10 @@ description: "Use CodeRadar's MCP tools (coderadar_*) for codebase intelligence 
 # CodeRadar MCP
 
 CodeRadar is a local-first semantic code graph (tree-sitter + in-memory
-BM25 lexical search + Gemma-2 embeddings + OKFgraph annotations). Twenty-eight `coderadar_*` tools answer
-structural questions in one round-trip: what calls this, what breaks if
-this changes, what did this look like at time T, where are the smells.
+BM25 lexical search + ONNX Gemma-2 embeddings via embroider + OKFgraph
+annotations/provenance). Forty-three `coderadar_*` tools answer structural
+questions in one round-trip: what calls this, what breaks if this changes,
+what did this look like at a past commit or time T, where are the smells.
 
 ## When to trigger
 
@@ -26,7 +27,10 @@ this changes, what did this look like at time T, where are the smells.
    to point at the repo — the server follows its working directory
    otherwise, so prefer passing `project_path` explicitly).
 2. No cache: use the `coderadar-cli` skill (`coderadar init`) first,
-   then come back here.
+   then come back here. Annotation and open-items tools need `[okfgraph]
+   enabled = true` plus a live `okf --db-path <db> serve` owner; otherwise they
+   return `OKF_UNAVAILABLE` naming that remedy, while live code tools keep
+   working (search attaches notes when OKFgraph is reachable).
 3. The agent-facing docs ship in the wheel as MCP resources:
    `skills://coderadar-mcp`, `skills://coderadar-cli` and
    `docs://query-language`. On the shell the same text is
@@ -53,8 +57,6 @@ this changes, what did this look like at time T, where are the smells.
 | `coderadar_get_smells` / `coderadar_dead_code` | smells / entry-point-aware dead code |
 | `coderadar_find_clones` / `coderadar_find_scaffolding` | clones / scaffolding |
 | `coderadar_as_of` | names+entities at timestamp T, on either axis (`valid`); `at=` takes a sha, branch or `{branch}#n` |
-| `coderadar_verify_history` | per-generation byte coverage (can the past be reconstructed) |
-| `coderadar_ingest_status` | the store's own ingest state: cursors, horizons, tips, generations, commits vs completions |
 | `coderadar_changes_between` | entity diff between two instants from hashes (works at 0% coverage); `valid` diffs the repository's states |
 | `coderadar_annotations_on` / `coderadar_comments_on` | annotation/comment versions on a concept, newest first (the why) |
 | `coderadar_annotation_history` / `coderadar_comment_history` | version chain of one annotation/comment row |
@@ -89,8 +91,6 @@ coderadar_resolve(name, limit=5)                  # '/users/:id', '*Model', '*Vi
 coderadar_as_of(timestamp, query="", symbols=[],          # names at T, not bytes at T
                at=None, branch="main", valid=False,       # at=: sha/branch/{branch}#n
                strict=False)
-coderadar_verify_history(from_ts=None, to_ts=None, generations=25)  # trust in history
-coderadar_ingest_status()                        # is the store's history complete?
 coderadar_changes_between(t1, t2, scope=None, valid=False)  # what changed, hash-based
 coderadar_annotations_on(target)                # the why: lists on a concept
 coderadar_comments_on(target)                   # the why: prose on a concept
@@ -178,10 +178,9 @@ retained `recovery_path` values, recover manually, then resync.
 - Pre-blob generations have graph but no bytes — that is the honest
   answer, not a failure to retry.
 - History questions: `coderadar_as_of` for names, then byte reads at T.
-  There is no temporal query execution. `coderadar_verify_history` says
-  whether those bytes exist at all — ask it before quoting a past version.
-  `coderadar_changes_between` says what changed between two instants from
-  hashes, so it works even where coverage is 0%.
+  History and bytes come from Git through gix; there is no temporal query
+  execution. `coderadar_changes_between` says what changed between two
+  instants from hashes.
 - Mutations are dry-run by default: review the diff, then apply with
   `dry_run=false`. `recompute=true` on `coderadar_compute_embeddings`
   clears and regenerates (required for a model switch).

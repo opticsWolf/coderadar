@@ -4,22 +4,75 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
-## Unreleased — Rust switchover (`dev_okf`)
+## 0.17.0 (2026-12-19) — Rust switchover and OKFgraph migration
 
-- **Full Rust cutover.** The `coderadar-rs` wheel now packages the Rust shim
-  (`rust/coderadar/python` + `_native`); its `coderadar` console script runs
+The 0.17.0 release completes the OKFgraph migration and the Rust surface
+switchover. The live code graph is in memory with a disposable postcard cache,
+history and bytes are read from Git through `gix`, and durable annotations,
+comments, provenance and optional entity vectors live in OKFgraph 0.19.0 over
+`okf serve` (`okf-ops/1` HTTP). No runtime SQLite database is opened and no
+legacy store must be loaded.
+
+- **Full Rust cutover.** The `coderadar-rs` wheel packages the Rust shim
+  (`rust/coderadar/python` + `_native`) and its `coderadar` console script runs
   the Rust CLI in-process (`_native.cli_run`). The standalone binary remains
-  the primary product install and now reports the product name in `--help`.
+  the primary product install and reports the product name in `--help`.
+- **Git owns history and bytes.** `gix` replaces the old Git backend for
+  commits, trees, blobs, branches, diffs, renames and worktree status.
+  `as_of`, `changes_between`, `history` and byte reads use Git directly; the
+  history-ingest ledger, blob store and archive database are deleted.
+- **Disposable graph cache.** `.coderadar/cache/graph.bin` is a postcard
+  projection cache with a BLAKE3 `coderadar.cache.v1` config fingerprint and
+  extractor version. Missing, corrupt, stale or mismatched caches rebuild
+  cleanly and are never backed up.
+- **OKFgraph annotations/provenance.** Annotation, comment and open-items
+  operations are thin proxies over OKFgraph 0.19.0, with deterministic
+  markdown lint/repair in Rust. Mutations record batched provenance events
+  (`provenance_record_edit` / `provenance_record_commit`) with BLAKE3
+  `coderadar.file.v1` pre/post hashes, unified diffs, unified session ids and
+  HEAD-aware `based_on`; chain verification and agent blame are available.
+  Without a live owner annotation/provenance operations return explicit
+  `OKF_UNAVAILABLE` naming `okf serve`; live code operations work without it.
+- **Embeddings: ONNX `embroider`.** `embroider = "=0.17.1"` with
+  `ort = "=2.0.0-rc.13"` runs `google/embeddinggemma-2`, 512d INT8 CPU
+  (FP16 CUDA when configured), preprocessing `pp2`. Dedup keys are
+  `{model}#pp2#{BLAKE3("coderadar.embed_body.v1", text)}`. Vectors persist to
+  OKFgraph `code_entities_*` ops by default, or disposable
+  `.coderadar/cache/vectors.bin` with `embedding.store = "local"`.
+- **BLAKE3 hash contract.** Domain-separated BLAKE3 replaces application
+  hashing for file state, cache fingerprints, provenance chain/hashes and
+  embedding dedup; fixture vectors pin `coderadar.file.v1`,
+  `coderadar.cache.v1` and `coderadar.embed_body.v1`.
+- **Removed obsolete operations.** `ingest_history` / `ingest-history`,
+  `ingest_status` / `ingest-status`, `verify_history` / `verify-history`,
+  `backfill_commit_index`, `backfill_commit_messages`, `archive`,
+  `store-repair`, and `rebuild-store` are removed from Rust CLI/PyO3/Python
+  reference/MCP/assets/tests. `sync_git` and `migrate_to_commit_time` remain
+  public entry points with explicit unavailable refusals explaining the
+  ledger removal.
+- **Annotation migration.** `coderadar migrate annotations` now requires a
+  pre-exported `coderadar.annotations.v1` JSON document via `--export PATH`
+  (`--store PATH` is a deprecated alias). It accepts only JSON, refuses
+  legacy SQLite with guidance to export from v0.16, never renames, moves or
+  deletes the source, and reports `backup: null`. Export from the previous
+  v0.16 install with `coderadar export-annotations --out annotations.json`.
+- **Legacy `[database] path`.** Accepted with a deprecation warning and mapped
+  to the disposable cache/runtime; it never opens a database.
 - **Packaging/CI/release.** Wheel and sdist build from `rust/coderadar`; the
   bundled skills and query reference live in the shim package and are checked
   in release artifacts. CI builds the reference `_core` extension beside
   `py_agent/src` for differential tests; release version checks cover the
-  Cargo workspace too.
-- **Cutover helper.** `rust/cutover.py` verifies against a fixture store,
+  Cargo workspace too. `scripts/verify_bundled_assets.py` verifies wheel and
+  sdist payloads.
+- **Cutover helper.** `rust/cutover.py` verifies against a fresh fixture,
   supports `--release`/`--bin`, can install the real binary with
   `--install-binary DIR`, detects Windows `.exe` launcher shadowing, backs up
   and restores foreign installs on `--force`/`--uninstall`, and refuses
   foreign files without `--force`.
+- **Release note.** The workspace pins `okfgraph = "=0.19.0"` with only the
+  `client-blocking` feature. Publication of OKFgraph 0.19.0 on crates.io
+  remains the external release prerequisite for regenerating a clean
+  registry-sourced `Cargo.lock`.
 
 ## 0.16.0 (2026-11-14)
 

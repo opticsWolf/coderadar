@@ -297,41 +297,6 @@ fn removed(what: &str) -> IngestError {
     ))
 }
 
-pub fn ingest_history(
-    _store_path: &str,
-    _repo: &str,
-    _branch: &str,
-    _from: Option<&str>,
-    _to: Option<&str>,
-    _dry_run: bool,
-) -> Result<IngestReport, IngestError> {
-    Err(removed("ingest_history"))
-}
-
-pub fn ingest_branch_history(
-    _store_path: &str,
-    _repo: &str,
-    _branch: &str,
-    _lineage: &str,
-    _parent_ref: &str,
-    _from: Option<&str>,
-    _dry_run: bool,
-) -> Result<IngestReport, IngestError> {
-    Err(removed("ingest_branch_history"))
-}
-
-pub fn ingest_branch_evolving(
-    _store_path: &str,
-    _repo: &str,
-    _branch: &str,
-    _lineage: Option<&str>,
-    _parent_ref: &str,
-    _from: Option<&str>,
-    _dry_run: bool,
-) -> Result<IngestReport, IngestError> {
-    Err(removed("ingest_branch_evolving"))
-}
-
 pub fn reingest_merged_commits(
     _store_path: &str,
     _repo: &str,
@@ -339,13 +304,6 @@ pub fn reingest_merged_commits(
     _dry_run: bool,
 ) -> Result<IngestReport, IngestError> {
     Err(removed("reingest_merged_commits"))
-}
-
-pub fn backfill_commit_index(
-    _lineage: &str,
-    _overwrite: bool,
-) -> Result<CommitIndexReport, IngestError> {
-    Err(removed("backfill_commit_index"))
 }
 
 pub fn resolve_valid_read(
@@ -389,10 +347,6 @@ pub struct LineageStatus {
     pub address_only: bool,
 }
 
-pub fn store_status() -> Result<StoreStatus, IngestError> {
-    Err(removed("store_status"))
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BackfillSkip {
     pub sha: String,
@@ -423,13 +377,4 @@ impl fmt::Display for BackfillError {
             BackfillError::Store(e) => write!(f, "backfill-commit-messages [store]: {e}"),
         }
     }
-}
-
-pub fn backfill_commit_messages(
-    _store_path: &str,
-    _repo_path: &str,
-) -> Result<BackfillReport, BackfillError> {
-    Err(BackfillError::Refused(
-        "Macrame commit-time ledger was removed in Phase 3".to_string(),
-    ))
 }

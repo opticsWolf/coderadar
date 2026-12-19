@@ -537,72 +537,6 @@
    "name": "coderadar_as_of"
   },
   {
-   "description": "Per-generation byte coverage of the code ledger: what fraction of the files described at each recorded generation can actually have their bytes reconstructed. Use it to ask whether history can be trusted \u2014 before quoting a past version of the code, verify the bytes are there. Sampling is on by default (25 generations, both window ends always included); the scan is capped, so pass all_generations=true only for a small window.",
-   "inputSchema": {
-    "properties": {
-     "all_generations": {
-      "default": false,
-      "title": "All Generations",
-      "type": "boolean"
-     },
-     "branch": {
-      "default": "main",
-      "title": "Branch",
-      "type": "string"
-     },
-     "from_ts": {
-      "anyOf": [
-       {
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "default": null,
-      "title": "From Ts"
-     },
-     "generations": {
-      "default": 25,
-      "title": "Generations",
-      "type": "integer"
-     },
-     "offenders": {
-      "default": 10,
-      "title": "Offenders",
-      "type": "integer"
-     },
-     "project_path": {
-      "anyOf": [
-       {
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "default": null,
-      "title": "Project Path"
-     },
-     "to_ts": {
-      "anyOf": [
-       {
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "default": null,
-      "title": "To Ts"
-     }
-    },
-    "title": "coderadar_verify_historyArguments",
-    "type": "object"
-   },
-   "name": "coderadar_verify_history"
-  },
-  {
    "description": "Entity diff between two instants from recorded content hashes: added / removed / modified / moved per entity, no byte reads. Use it to ask what changed between two timestamps \u2014 it works even where byte coverage is 0%. Equal hash is evidence of no change, not proof; scope bounds the diff to one file or id prefix. valid=true compares what was true in the repository at both instants instead of what the store had recorded.",
    "inputSchema": {
     "properties": {
@@ -657,28 +591,6 @@
     "type": "object"
    },
    "name": "coderadar_changes_between"
-  },
-  {
-   "description": "What the store records about its own ingest, per branch and generation: the cursor a resume would start at, the horizon where recorded observation begins, the tip the name points at, how many commits the lineage holds and how many completion marks exist. Use it to answer 'is this store's history complete?' before quoting it \u2014 commits without completion marks mean an interrupted run. Read-only: it reports the store, never writes to it, and coverage is coderadar_verify_history's question.",
-   "inputSchema": {
-    "properties": {
-     "project_path": {
-      "anyOf": [
-       {
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "default": null,
-      "title": "Project Path"
-     }
-    },
-    "title": "coderadar_ingest_statusArguments",
-    "type": "object"
-   },
-   "name": "coderadar_ingest_status"
   },
   {
    "description": "Every version of every annotation on a concept, newest first: the enforced-list markdown (checklists, review notes, rationale) agents and users wrote about the code, with who-checked-what-when in each version's interval. Use it to ask why the code is the way it is \u2014 the ledger's answer to what the code cannot say.",

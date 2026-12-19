@@ -13,6 +13,10 @@ A name listed in ``missing_names`` or a module listed in ``missing_modules``
 is the recorded "not ported yet" set; the test in
 ``tests/test_import_surface.py`` asserts the surface never gets worse than
 this file.
+
+Private modules -- any file or package component whose stem starts with an
+underscore, such as ``embedding/_blake3.py`` -- are implementation detail of
+the reference package and are excluded from the measured public surface.
 """
 
 from __future__ import annotations
@@ -42,9 +46,23 @@ def public_names(path: Path) -> set[str]:
     }
 
 
+def is_private_module(path: Path) -> bool:
+    """True when any component stem starts with `_` (other than `__init__`).
+
+    Underscore-prefixed helpers such as `embedding/_blake3.py` are not part
+    of the public Python surface the bridge must mirror.
+    """
+    return any(
+        part.startswith("_") and part != "__init__.py"
+        for part in path.relative_to(REFERENCE).parts
+    )
+
+
 def module_names() -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     for path in sorted(REFERENCE.rglob("*.py")):
+        if is_private_module(path):
+            continue
         module = ".".join(path.relative_to(REFERENCE).with_suffix("").parts)
         module = module.removesuffix(".__init__")
         names = public_names(path)

@@ -14,8 +14,11 @@ Usage:
     pytest tests/test_mcp.py -v -k "test_agent"
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "py_agent" / "src"))
@@ -29,7 +32,12 @@ except ImportError:
     _CORE_AVAILABLE = False
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "python"
-E2E_DIR = FIXTURES_DIR / "e2e_project"
+# Analyze a private copy: the fixture lives inside this Git working tree, so
+# analyzing it directly would plant `.coderadar/cache` under fixtures.
+_WORK_ROOT = Path(tempfile.mkdtemp(prefix="coderadar_mcp_"))
+atexit.register(shutil.rmtree, _WORK_ROOT, ignore_errors=True)
+E2E_DIR = _WORK_ROOT / "e2e_project"
+shutil.copytree(FIXTURES_DIR / "e2e_project", E2E_DIR)
 CROSS_FILE_DIR = FIXTURES_DIR / "cross_file"
 
 

@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "okf"))
 import blake3_ref  # noqa: E402
 import build_history_fixtures  # noqa: E402
 import verify_okf_fixtures  # noqa: E402
+from tests._okf_live import configure_okf, live_okf  # noqa: E402,F401
 
 try:
     from coderadar import _core
@@ -49,11 +50,14 @@ def _load(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: dict):
     import coderadar
 
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "a.py").write_text(
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    configure_okf(live["url"], live["db_path"])
+    (project / "a.py").write_text(
         "def alpha():\n    return 1\n", encoding="utf-8", newline="\n"
     )
     return coderadar.analyze(".", create_store=True)
@@ -85,10 +89,10 @@ def test_history_fixture_builder_is_deterministic(tmp_path: Path):
 
 @requires_core
 @requires_live_okf
-def test_annotation_lint_cases_match_rust_boundary(tmp_path, monkeypatch):
+def test_annotation_lint_cases_match_rust_boundary(tmp_path, monkeypatch, live_okf):
     from coderadar import ops
 
-    _project(tmp_path, monkeypatch)
+    _project(tmp_path, monkeypatch, live_okf)
     fixture = _load("annotations/lint_cases.json")
     for index, case in enumerate(fixture["cases"]):
         about = f"lint{index}.py::f"
@@ -116,10 +120,10 @@ def test_annotation_lint_cases_match_rust_boundary(tmp_path, monkeypatch):
         "about_validation_and_dangling_targets",
     ],
 )
-def test_annotation_corpus_scenario(tmp_path, monkeypatch, scenario_name):
+def test_annotation_corpus_scenario(tmp_path, monkeypatch, scenario_name, live_okf):
     from coderadar import ops
 
-    _project(tmp_path, monkeypatch)
+    _project(tmp_path, monkeypatch, live_okf)
     corpus = _load("annotations/corpus.json")
     scenario = next(
         s for s in corpus["scenarios"] if s["name"] == scenario_name
@@ -209,21 +213,21 @@ def test_annotation_corpus_scenario(tmp_path, monkeypatch, scenario_name):
 
 @requires_core
 @requires_live_okf
-def test_annotation_export_v1_imports_and_reexports(tmp_path):
-    from coderadar import load, ops
+def test_annotation_export_v1_imports_and_reexports(
+    tmp_path, monkeypatch, live_okf
+):
+    from coderadar import ops
 
-    manifest_path = FIXTURES / "history" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    history_builder_out = tmp_path / "history"
-    build_history_fixtures.build_history_repo(
-        history_builder_out, manifest, manifest_path.parent
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    configure_okf(live_okf["url"], live_okf["db_path"])
+    (project / "a.py").write_text(
+        "def alpha():\n    return 1\n", encoding="utf-8", newline="\n"
     )
-    repo = history_builder_out / "history_repo"
-    store = tmp_path / "store.db"
-
-    ops.ingest_history(str(repo), store_path=str(store))
+    graph = __import__("coderadar").analyze(".", create_store=True)
     export_path = FIXTURES / "annotations" / "export_v1.json"
-    report = ops.import_annotations(str(export_path), store_path=str(store))
+    report = ops.import_annotations(str(export_path))
     fixture = _load("annotations/export_v1.json")
     version_count = sum(len(row["versions"]) for row in fixture["rows"])
     assert report["rows"] == len(fixture["rows"])
@@ -232,7 +236,6 @@ def test_annotation_export_v1_imports_and_reexports(tmp_path):
     assert report["skipped"] == []
     assert report["verified"] == len(fixture["rows"])
 
-    graph = load(str(store), str(repo))
     reexported = json.loads(graph.export_annotations()["payload"])
     assert reexported["format"] == "coderadar.annotations.v1"
     assert reexported["rows"] == fixture["rows"]
@@ -252,10 +255,8 @@ def test_annotation_export_v1_imports_and_reexports(tmp_path):
         assert [item["text"] for item in graph.open_items(scope)["items"]] == expected
 
     with pytest.raises(ops.InvalidRequest, match="already exist"):
-        ops.import_annotations(str(export_path), store_path=str(store))
-    skipped = ops.import_annotations(
-        str(export_path), store_path=str(store), on_conflict="skip"
-    )
+        ops.import_annotations(str(export_path))
+    skipped = ops.import_annotations(str(export_path), on_conflict="skip")
     assert skipped["imported"] == 0
     assert sorted(skipped["skipped"]) == sorted(row["id"] for row in fixture["rows"])
 

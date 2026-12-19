@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "coderadar"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "clap",
  "core_indexer",
@@ -596,7 +596,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "core_indexer"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "blake3",
  "crossbeam-channel",

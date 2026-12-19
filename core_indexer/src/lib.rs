@@ -118,11 +118,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
     m.add_function(wrap_pyfunction!(changes_between_git, m)?)?;
     m.add_function(wrap_pyfunction!(rename_chain, m)?)?;
-    m.add_function(wrap_pyfunction!(ingest_history, m)?)?;
     m.add_function(wrap_pyfunction!(reingest_merged_commits, m)?)?;
-    m.add_function(wrap_pyfunction!(backfill_commit_index, m)?)?;
-    m.add_function(wrap_pyfunction!(store_status, m)?)?;
-    m.add_function(wrap_pyfunction!(backfill_commit_messages, m)?)?;
     m.add_function(wrap_pyfunction!(annotate, m)?)?;
     m.add_function(wrap_pyfunction!(comment, m)?)?;
     m.add_function(wrap_pyfunction!(revise_annotation, m)?)?;
@@ -138,7 +134,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graph_is_loaded, m)?)?;
     m.add_function(wrap_pyfunction!(forget_store, m)?)?;
     m.add_function(wrap_pyfunction!(holds_store, m)?)?;
-    m.add_function(wrap_pyfunction!(archive, m)?)?;
     m.add_function(wrap_pyfunction!(search_entities, m)?)?;
     m.add_function(wrap_pyfunction!(graph_stats, m)?)?;
     m.add_function(wrap_pyfunction!(index_edge_stats, m)?)?;
@@ -148,7 +143,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_clones, m)?)?;
     m.add_function(wrap_pyfunction!(find_scaffolding, m)?)?;
     m.add_function(wrap_pyfunction!(load_snapshot, m)?)?;
-    m.add_function(wrap_pyfunction!(store_repair, m)?)?;
     m.add_function(wrap_pyfunction!(default_excludes, m)?)?;
     m.add_function(wrap_pyfunction!(indexed_root_py, m)?)?;
     m.add_function(wrap_pyfunction!(is_path_excluded, m)?)?;
@@ -1014,6 +1008,8 @@ fn embed_texts_py(
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
+/// Embed one query text with the configured 512d model; the query-side twin
+/// of `embed_texts`.
 #[pyfunction]
 #[pyo3(name = "embed_query_text", signature = (model, text, dimension=512))]
 fn embed_query_text_py(model: &str, text: &str, dimension: usize) -> PyResult<Vec<f64>> {
@@ -1021,12 +1017,14 @@ fn embed_query_text_py(model: &str, text: &str, dimension: usize) -> PyResult<Ve
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
+/// Version of the embed-body preprocessing contract (dedup key segment).
 #[pyfunction]
 #[pyo3(name = "embed_preprocess_version")]
 fn embed_preprocess_version_u32() -> u32 {
     crate::api::EMBED_PREPROCESS_VERSION
 }
 
+/// Execute one Pest query against the loaded projection and return its rows.
 #[pyfunction]
 fn query_graph(py: Python<'_>, query_str: &str) -> PyResult<PyObject> {
     with_graph(|_graph, snap| {
@@ -2144,97 +2142,6 @@ fn canonical_id(entity_id: &str) -> String {
     canonical_lookup_id(entity_id)
 }
 
-/// Ingest one git branch's first-parent history (P5a.3/P5a.4, DR-41): the
-/// trunk lineage for `branch = "main"` (no lineage), a forked branch
-/// lineage otherwise — per commit, blob puts, one stamped flush, and a
-/// lineage-scoped sweep, then the `kv` cursor advance. `from` is an
-/// exclusive window start (a sha; `None` resumes from the cursor, starts
-/// at the root on the trunk, or starts at the fork on a branch); `dry_run`
-/// plans without writing anything. `parent_ref` (default `"main"`) is
-/// the trunk ref the fork point is computed against. Returns the report
-/// as JSON.
-///
-/// No MCP tool in the first release: a long, writing, migration-grade op
-/// an agent must not call without knowing that (the H-13 shape).
-/// Refusals (bad branch/revision, out-of-order, legacy store) are
-/// `ValueError`; infrastructure failures are `RuntimeError`.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (store_path, repo, branch = "main", from = None, dry_run = false, lineage = None, parent_ref = "main", to = None))]
-fn ingest_history(
-    py: Python<'_>,
-    store_path: &str,
-    repo: &str,
-    branch: &str,
-    from: Option<&str>,
-    dry_run: bool,
-    lineage: Option<&str>,
-    parent_ref: &str,
-    to: Option<&str>,
-) -> PyResult<String> {
-    use crate::graph::ingest::IngestError;
-    // P5a.4 (DR-41): the lineage routes. No lineage (or the trunk's
-    // name) on the main branch is the trunk ingest; anything else forks
-    // or resumes a branch lineage (`lineage` defaults to the git branch
-    // name, so a bare non-main branch ingests onto its own lineage).
-    let effective = lineage
-        .map(str::to_string)
-        .unwrap_or_else(|| branch.to_string());
-    let report = py
-        .allow_threads(|| {
-            if effective == "main" {
-                if branch != "main" {
-                    return Err(IngestError::TrunkBranchMismatch {
-                        branch: branch.to_string(),
-                    });
-                }
-                crate::graph::ingest::ingest_history(store_path, repo, branch, from, to, dry_run)
-            } else {
-                // P5b.6/D-5: a branch that moved gets a new generation;
-                // an explicit `lineage` keeps the typed refusal instead.
-                crate::graph::ingest::ingest_branch_evolving(
-                    store_path, repo, branch, lineage, parent_ref, from, dry_run,
-                )
-            }
-        })
-        .map_err(|e| {
-            let msg = e.to_string();
-            let user_error = match &e {
-                IngestError::Git(ge) => matches!(
-                    ge,
-                    crate::fs::git::GitError::UnknownBranch(_)
-                        | crate::fs::git::GitError::UnknownRevision(_)
-                        | crate::fs::git::GitError::NotAncestor(_)
-                        | crate::fs::git::GitError::NoCommonHistory { .. }
-                        | crate::fs::git::GitError::PathNotFound { .. }
-                ),
-                IngestError::UnknownHighWater { .. }
-                | IngestError::OutOfOrder { .. }
-                | IngestError::NotDescendant { .. }
-                | IngestError::IndexNowRefused { .. }
-                | IngestError::TrunkBranchMismatch { .. }
-                | IngestError::ForkMismatch { .. }
-                | IngestError::LineageExists { .. }
-                | IngestError::InvalidLineage { .. }
-                | IngestError::TrunkRewritten { .. }
-                | IngestError::BranchNowMerged { .. }
-                | IngestError::WindowNeedsBelief { .. }
-                | IngestError::WindowEndMismatch { .. }
-                | IngestError::WindowOffChain { .. }
-                | IngestError::WindowEmpty { .. }
-                | IngestError::WindowStampsOverlap { .. } => true,
-                IngestError::Store(_) => false,
-            };
-            if user_error {
-                pyo3::exceptions::PyValueError::new_err(msg)
-            } else {
-                pyo3::exceptions::PyRuntimeError::new_err(msg)
-            }
-        })?;
-    serde_json::to_string(&report)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
-}
-
 /// Every branch name the repository offers, with the one fact selection
 /// needs (P5b.6, D-6 c): `{name, tip, merged}`, local and remote-tracking,
 /// sorted. `merged` means the tip already lies on the trunk's first-parent
@@ -2337,33 +2244,6 @@ fn record_branch_addresses(store_path: &str, entries: Vec<(String, String)>) -> 
     Ok(0)
 }
 
-/// The store's ingest state, read-only (P9, Q-10): per name and per
-/// lineage the cursor, stamp, horizon, tip, generation, and the counts of
-/// recorded commits and completion marks. This is the ingest *report* an
-/// agent may see without the writer — Q-10's answer is "the report, never
-/// the write" — and it names what the store holds rather than what one run
-/// did (ghosts are run-local; coverage is `verify_history`'s question).
-/// Refusals (store missing) are `ValueError`; the JSON is `StoreStatus`.
-#[pyfunction]
-fn store_status(store_path: &str) -> PyResult<String> {
-    let _ = store_path;
-    Err(ledger_removed("store_status"))
-}
-
-/// Rebuild one lineage's horizon + commit index from the ledger (P5b.3a,
-/// §3.1.1–3.1.2): the pre-phase store's repair, also the first import's
-/// inline finish. `branch` routes like `ingest_history` (anything but
-/// `main` is its own lineage). No MCP tool: a writing, migration-grade
-/// op an agent must not call without knowing that. Refusals (store
-/// missing) are `ValueError`; the report is the auditable
-/// `CommitIndexReport` JSON (`lineage`, `horizon`, `commits_indexed`).
-#[pyfunction]
-#[pyo3(signature = (store_path, branch = "main"))]
-fn backfill_commit_index(store_path: &str, branch: &str) -> PyResult<String> {
-    let _ = (store_path, branch);
-    Err(ledger_removed("backfill_commit_index"))
-}
-
 /// The K8 heal (Amendment 2 §10 item 4): re-ingest the trunk's merge
 /// commits whose files the original trunk walk skipped hollow, adopting
 /// the entity concepts at the merge commits' own stamps. No MCP tool: a
@@ -2417,30 +2297,6 @@ fn reingest_merged_commits(
                 pyo3::exceptions::PyValueError::new_err(msg)
             } else {
                 pyo3::exceptions::PyRuntimeError::new_err(msg)
-            }
-        })?;
-    serde_json::to_string(&report)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
-}
-
-/// Message bodies for commit rows minted before the body field existed
-/// (P6c slice, DR-45): subject-only rows get healed from `git log`, on
-/// each row's own mint lineage, idempotently. Explicit-op only — never
-/// automatic, never lazy on read. Refusals (bad repo, index-now store)
-/// are `ValueError`; infrastructure failures are `RuntimeError`.
-#[pyfunction]
-#[pyo3(signature = (store_path, repo))]
-fn backfill_commit_messages(py: Python<'_>, store_path: &str, repo: &str) -> PyResult<String> {
-    use crate::graph::ingest::BackfillError;
-    let report = py
-        .allow_threads(|| crate::graph::ingest::backfill_commit_messages(store_path, repo))
-        .map_err(|e| {
-            let msg = e.to_string();
-            match &e {
-                BackfillError::Repo(_) | BackfillError::Refused(_) => {
-                    pyo3::exceptions::PyValueError::new_err(msg)
-                }
-                BackfillError::Store(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
             }
         })?;
     serde_json::to_string(&report)
@@ -2812,18 +2668,6 @@ fn content_hashes_at(
     Err(pyo3::exceptions::PyRuntimeError::new_err(
         "EngineError: content_hashes_at needs a Git repository — the Macrame ledger was removed in Phase 3",
     ))
-}
-
-/// One archive session at `cutoff` (§3.4, DR-25): `{links_archived,
-/// concepts_archived, log_entries_archived, horizon | None,
-/// blobs_archived, blobs_restored, blob_scan_bytes, cutoff}`. A garbage
-/// cutoff is a `ValueError`; a storeless graph is the honest error (there
-/// is no ledger to archive).
-#[pyfunction]
-#[pyo3(signature = (cutoff,))]
-fn archive(_py: Python<'_>, cutoff: &str) -> PyResult<PyObject> {
-    let _ = normalize_timestamp(cutoff)?;
-    Err(ledger_removed("archive"))
 }
 
 /// Search tokens from a free-text query: whitespace-split, surrounding
@@ -4184,14 +4028,6 @@ fn load_snapshot(py: Python<'_>, db_path: &str, root: Option<&str>) -> PyResult<
     dict.set_item("synthetic_edges", stats.synthetic_edges)?;
     dict.set_item("skipped_field_concepts", stats.skipped_field_concepts)?;
     Ok(dict.into())
-}
-
-/// Legacy Macrame store repair was removed in Phase 3.
-#[pyfunction]
-fn store_repair(_py: Python<'_>, db_path: &str) -> PyResult<PyObject> {
-    Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-        "EngineError: store-repair is unavailable for {db_path:?} — the Macrame ledger was removed in Phase 3"
-    )))
 }
 
 // File watcher bindings live in ffi/watcher.rs (DR-28 split).

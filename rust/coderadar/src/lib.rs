@@ -575,20 +575,6 @@ fn traverse_at(
     )
 }
 
-fn archive_inner(cutoff: Option<String>) -> Result<serde_json::Value, String> {
-    let out = port::archive(cutoff)?;
-    Ok(out)
-}
-
-/// `archive`.
-#[pyfunction]
-#[pyo3(name = "archive", signature = (cutoff=None))]
-fn archive(py: Python<'_>, cutoff: Option<String>) -> PyResult<Py<PyAny>> {
-    archive_inner(cutoff)
-        .map_err(error)
-        .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
-}
-
 fn read_source_inner(entity: Bound<'_, PyAny>) -> Result<Option<String>, String> {
     let entity: serde_json::Value = crate::pyconv::FromPy::from_py(&entity)?;
     let out = port::read_source(entity)?;
@@ -966,61 +952,6 @@ fn as_of(
     .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
 }
 
-fn verify_history_inner(
-    from_ts: Option<String>,
-    to_ts: Option<String>,
-    generations: i64,
-    all: bool,
-    branch: String,
-    offenders: i64,
-    max_generations: Option<i64>,
-    graph: Option<Bound<'_, PyAny>>,
-) -> Result<serde_json::Value, String> {
-    let graph: Option<serde_json::Value> = match &graph {
-        None => None,
-        Some(v) => Some(crate::pyconv::FromPy::from_py(v)?),
-    };
-    let out = port::verify_history(
-        from_ts,
-        to_ts,
-        generations,
-        all,
-        branch,
-        offenders,
-        max_generations,
-        graph,
-    )?;
-    Ok(out)
-}
-
-/// `verify_history`.
-#[pyfunction]
-#[pyo3(name = "verify_history", signature = (from_ts=None, to_ts=None, generations=25, all=false, branch=String::from("main"), offenders=10, max_generations=None, *, graph=None))]
-fn verify_history(
-    py: Python<'_>,
-    from_ts: Option<String>,
-    to_ts: Option<String>,
-    generations: Option<i64>,
-    all: Option<bool>,
-    branch: Option<String>,
-    offenders: Option<i64>,
-    max_generations: Option<i64>,
-    graph: Option<Bound<'_, PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    verify_history_inner(
-        from_ts,
-        to_ts,
-        generations.unwrap_or(25),
-        all.unwrap_or(false),
-        branch.unwrap_or_else(|| "main".to_string()),
-        offenders.unwrap_or(10),
-        max_generations,
-        graph,
-    )
-    .map_err(error)
-    .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
-}
-
 fn history_of_inner(
     file: String,
     graph: Option<Bound<'_, PyAny>>,
@@ -1208,19 +1139,6 @@ fn diagnose(result: Bound<'_, PyAny>) -> PyResult<String> {
     diagnose_inner(result).map_err(error)
 }
 
-fn store_repair_inner(db_path: String, result: Bound<'_, PyAny>) -> Result<String, String> {
-    let result: serde_json::Value = crate::pyconv::FromPy::from_py(&result)?;
-    let out = port::store_repair(db_path, result)?;
-    Ok(out)
-}
-
-/// `store_repair`.
-#[pyfunction]
-#[pyo3(name = "store_repair", signature = (db_path, result))]
-fn store_repair(db_path: String, result: Bound<'_, PyAny>) -> PyResult<String> {
-    store_repair_inner(db_path, result).map_err(error)
-}
-
 fn stale_banner_inner(
     stale_files: Bound<'_, PyAny>,
     referenced_paths: Vec<String>,
@@ -1404,19 +1322,6 @@ fn compute_embeddings(metrics: Bound<'_, PyAny>, search_similar: String) -> PyRe
     compute_embeddings_inner(metrics, search_similar).map_err(error)
 }
 
-fn ingest_status_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
-    let result: serde_json::Value = crate::pyconv::FromPy::from_py(&result)?;
-    let out = port::render_ingest_status(result)?;
-    Ok(out)
-}
-
-/// `ingest_status`.
-#[pyfunction]
-#[pyo3(name = "ingest_status", signature = (result))]
-fn ingest_status(result: Bound<'_, PyAny>) -> PyResult<String> {
-    ingest_status_inner(result).map_err(error)
-}
-
 fn export_annotations_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
     let result: serde_json::Value = crate::pyconv::FromPy::from_py(&result)?;
     let out = port::export_annotations(result)?;
@@ -1441,19 +1346,6 @@ fn import_annotations_inner(result: Bound<'_, PyAny>) -> Result<String, String> 
 #[pyo3(name = "import_annotations", signature = (result))]
 fn import_annotations(result: Bound<'_, PyAny>) -> PyResult<String> {
     import_annotations_inner(result).map_err(error)
-}
-
-fn rebuild_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
-    let result: serde_json::Value = crate::pyconv::FromPy::from_py(&result)?;
-    let out = port::rebuild(result)?;
-    Ok(out)
-}
-
-/// `rebuild`.
-#[pyfunction]
-#[pyo3(name = "rebuild", signature = (result))]
-fn rebuild(result: Bound<'_, PyAny>) -> PyResult<String> {
-    rebuild_inner(result).map_err(error)
 }
 
 fn open_items_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
@@ -1493,18 +1385,6 @@ fn annotation_stored_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
 #[pyo3(name = "annotation_stored", signature = (result))]
 fn annotation_stored(result: Bound<'_, PyAny>) -> PyResult<String> {
     annotation_stored_inner(result).map_err(error)
-}
-
-fn ingest_history_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
-    let result: serde_json::Value = crate::pyconv::FromPy::from_py(&result)?;
-    port::render_ingest_history(result)
-}
-
-/// `ingest_history`.
-#[pyfunction]
-#[pyo3(name = "ingest_history", signature = (result))]
-fn ingest_history(result: Bound<'_, PyAny>) -> PyResult<String> {
-    ingest_history_inner(result).map_err(error)
 }
 
 fn migrate_to_commit_time_inner(result: Bound<'_, PyAny>) -> Result<String, String> {
@@ -1758,18 +1638,6 @@ fn reingest_merged_commits_op(
         .and_then(|value| crate::pyconv::ToPy::to_py(&value, py))
 }
 
-#[pyfunction]
-#[pyo3(name = "backfill_commit_messages", signature = (repo, store_path=None))]
-fn backfill_commit_messages_op(
-    py: Python<'_>,
-    repo: String,
-    store_path: Option<String>,
-) -> PyResult<Py<PyAny>> {
-    crate::port::backfill_commit_messages(repo, store_path)
-        .map_err(error)
-        .and_then(|value| crate::pyconv::ToPy::to_py(&value, py))
-}
-
 fn value_result(py: Python<'_>, result: Result<serde_json::Value, String>) -> PyResult<Py<PyAny>> {
     result
         .map_err(error)
@@ -1793,46 +1661,6 @@ fn stats_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
 #[pyo3(name = "open_project", signature = (path, confirm=false, ensure=true))]
 fn open_project_op(py: Python<'_>, path: &str, confirm: bool, ensure: bool) -> PyResult<Py<PyAny>> {
     value_result(py, core_indexer::api::open_project(path, confirm, ensure))
-}
-
-/// Commit-driven history ingest into the trunk or a branch lineage.
-///
-/// Takes the store path explicitly: the op creates a commit-time store when
-/// the path is missing, and creating one by accident is the mistake this
-/// signature refuses to make.
-#[pyfunction]
-#[pyo3(name = "ops_ingest_history", signature = (
-    store_path, repo, branch="main", from_sha=None, dry_run=false,
-    lineage=None, parent_ref="main", to_sha=None
-))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the Python ingest_history parameters"
-)]
-fn ops_ingest_history_op(
-    py: Python<'_>,
-    store_path: &str,
-    repo: &str,
-    branch: &str,
-    from_sha: Option<String>,
-    dry_run: bool,
-    lineage: Option<String>,
-    parent_ref: &str,
-    to_sha: Option<String>,
-) -> PyResult<Py<PyAny>> {
-    value_result(
-        py,
-        core_indexer::api::ingest_history(
-            store_path,
-            repo,
-            branch,
-            from_sha.as_deref(),
-            to_sha.as_deref(),
-            dry_run,
-            lineage.as_deref(),
-            parent_ref,
-        ),
-    )
 }
 
 /// Dispatch the public `render` surface: `name` plus the reference call's
@@ -1982,15 +1810,6 @@ fn open_items_op(py: Python<'_>, scope: Option<String>) -> PyResult<Py<PyAny>> {
         .map_err(|e| format!("EngineError: {e:?}"))
         .map_err(error)?;
     value_result(py, Ok(rows))
-}
-
-#[pyfunction]
-#[pyo3(name = "ingest_status_op", signature = ())]
-fn ingest_status_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    value_result(
-        py,
-        core_indexer::api::ingest_status().map_err(|e| format!("EngineError: {e:?}")),
-    )
 }
 
 #[pyfunction]
@@ -2736,19 +2555,6 @@ fn lsp_override_edges_op(
 }
 
 #[pyfunction]
-#[pyo3(name = "backfill_commit_index", signature = (branch="main", store=None))]
-fn backfill_commit_index_op(
-    py: Python<'_>,
-    branch: &str,
-    store: Option<String>,
-) -> PyResult<Py<PyAny>> {
-    value_result(
-        py,
-        crate::port::backfill_commit_index(branch.to_string(), store),
-    )
-}
-
-#[pyfunction]
 #[pyo3(name = "doc_names")]
 fn doc_names_op() -> Vec<String> {
     crate::assets::DOC_NAMES
@@ -2956,7 +2762,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(query, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_file_path, m)?)?;
     m.add_function(wrap_pyfunction!(blob_get, m)?)?;
-    m.add_function(wrap_pyfunction!(archive, m)?)?;
     m.add_function(wrap_pyfunction!(read_source, m)?)?;
     m.add_function(wrap_pyfunction!(stale_files, m)?)?;
     m.add_function(wrap_pyfunction!(dead_code, m)?)?;
@@ -2971,7 +2776,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(update_file, m)?)?;
     m.add_function(wrap_pyfunction!(branches, m)?)?;
     m.add_function(wrap_pyfunction!(as_of, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_history, m)?)?;
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
     m.add_function(wrap_pyfunction!(changes_between, m)?)?;
     m.add_function(wrap_pyfunction!(extract_all_exports, m)?)?;
@@ -2981,7 +2785,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(not_found, m)?)?;
     m.add_function(wrap_pyfunction!(search_miss, m)?)?;
     m.add_function(wrap_pyfunction!(diagnose, m)?)?;
-    m.add_function(wrap_pyfunction!(store_repair, m)?)?;
     m.add_function(wrap_pyfunction!(stale_banner, m)?)?;
     m.add_function(wrap_pyfunction!(explore_usage, m)?)?;
     m.add_function(wrap_pyfunction!(explore_miss, m)?)?;
@@ -2994,15 +2797,12 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fastembed_missing, m)?)?;
     m.add_function(wrap_pyfunction!(no_embeddings, m)?)?;
     m.add_function(wrap_pyfunction!(compute_embeddings, m)?)?;
-    m.add_function(wrap_pyfunction!(ingest_status, m)?)?;
     m.add_function(wrap_pyfunction!(export_annotations, m)?)?;
     m.add_function(wrap_pyfunction!(import_annotations, m)?)?;
-    m.add_function(wrap_pyfunction!(rebuild, m)?)?;
     m.add_function(wrap_pyfunction!(open_items, m)?)?;
     m.add_function(wrap_pyfunction!(annotation_versions, m)?)?;
     m.add_function(wrap_pyfunction!(annotation_stored, m)?)?;
     m.add_function(wrap_pyfunction!(migrate_to_commit_time, m)?)?;
-    m.add_function(wrap_pyfunction!(ingest_history, m)?)?;
     m.add_function(wrap_pyfunction!(edit, m)?)?;
     m.add_function(wrap_pyfunction!(mutation_error, m)?)?;
     m.add_function(wrap_pyfunction!(mutation_plan, m)?)?;
@@ -3031,7 +2831,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(analyze_op, m)?)?;
     m.add_function(wrap_pyfunction!(stats_op, m)?)?;
     m.add_function(wrap_pyfunction!(open_project_op, m)?)?;
-    m.add_function(wrap_pyfunction!(ops_ingest_history_op, m)?)?;
     m.add_function(wrap_pyfunction!(render_named_op, m)?)?;
     m.add_function(wrap_pyfunction!(blob_stats_op, m)?)?;
     m.add_function(wrap_pyfunction!(edge_persist_error_op, m)?)?;
@@ -3042,7 +2841,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_update_signature_op, m)?)?;
     m.add_function(wrap_pyfunction!(plan_create_entity_op, m)?)?;
     m.add_function(wrap_pyfunction!(apply_plan_op, m)?)?;
-    m.add_function(wrap_pyfunction!(ingest_status_op, m)?)?;
     m.add_function(wrap_pyfunction!(diagnose_op, m)?)?;
     m.add_function(wrap_pyfunction!(compute_embeddings_op, m)?)?;
     m.add_function(wrap_pyfunction!(search_similar_op, m)?)?;
@@ -3106,8 +2904,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lsp_status_op, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_definition_op, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_override_edges_op, m)?)?;
-    m.add_function(wrap_pyfunction!(backfill_commit_index_op, m)?)?;
-    m.add_function(wrap_pyfunction!(backfill_commit_messages_op, m)?)?;
     m.add_function(wrap_pyfunction!(doc_names_op, m)?)?;
     m.add_function(wrap_pyfunction!(doc_description_op, m)?)?;
     m.add_function(wrap_pyfunction!(doc_text_op, m)?)?;

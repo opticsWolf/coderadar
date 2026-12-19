@@ -331,69 +331,17 @@ def test_unverified_sites_warning():
     assert "WARNING" not in out3, out3
 
 
-def test_as_of_temporal_traversal():
-    """Plan 2.5 — traverse(as_of=ts) reads the Macrame ledger temporally."""
-    import os
-    import tempfile
-    import time
-    from datetime import datetime, timezone
-
-    def now_ts():
-        # Real microsecond precision (%f), not a hardcoded .000000: the
-        # ledger stores edge valid_from at microsecond resolution, and a
-        # second-truncated ts can land BEFORE the edge's valid_from when
-        # both fall in the same second, silently hiding the edge.
-        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-    d = tempfile.mkdtemp()
-    with open(os.path.join(d, "a.py"), "w") as f:
-        f.write("def a():\n    return b()\n\ndef b(): return 1\n")
-    analyze(d, create_store=True)
-    ts1 = now_ts()
-    a_id = next(f["id"] for f in search_entities("a", 5, "function") if f["name"] == "a")
-
-    res = traverse(a_id, 2, ["calls"], "out", ts1)
-    names = [r.get("name") for r in res]
-    assert "b" in names, f"as_of(ts1) should include b, got {names}"
-
-    # Mutate: a now calls c instead of b; ensure a new second passes.
-    time.sleep(1.2)
-    with open(os.path.join(d, "a.py"), "w") as f:
-        f.write("def a():\n    return c()\n\ndef b(): return 1\n\ndef c(): return 2\n")
-    analyze(d)
-
-    res1 = traverse(a_id, 2, ["calls"], "out", ts1)
-    names1 = [r.get("name") for r in res1]
-    assert "b" in names1, f"as_of(ts1) should still include b, got {names1}"
-    assert "c" not in names1, f"as_of(ts1) should not include c (added later), got {names1}"
-
-
-def test_as_of_upstream_and_both_rejected():
-    """Plan 2.5 — as_of traversal is downstream-only; upstream/both must raise."""
-    import os
-    import tempfile
-    from datetime import datetime, timezone
-
-    d = tempfile.mkdtemp()
-    with open(os.path.join(d, "a.py"), "w") as f:
-        f.write("def a():\n    return b()\n\ndef b(): return 1\n")
-    analyze(d)
-    a_id = next(f["id"] for f in search_entities("a", 5, "function") if f["name"] == "a")
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-    for direction in ("in", "upstream", "both"):
-        with pytest.raises(NotImplementedError):
-            traverse(a_id, 2, ["calls"], direction, ts)
-
-
-def test_concurrent_reads():
+def test_concurrent_reads(tmp_path):
     """Plan 1.5 — N concurrent get_smells/traverse reads must not deadlock.
 
     Pins the parking_lot::RwLock N-reader property: many threads reading
     through the FFI (with py.allow_threads releasing the GIL) all return
     correct results and none deadlock.
     """
-    analyze(str(E2E_DIR))
+    import shutil
+    fixture = tmp_path / "e2e_project"
+    shutil.copytree(E2E_DIR, fixture)
+    analyze(str(fixture))
 
     funcs = search_entities("", 100, "function")
     assert funcs, "expected functions in e2e_project fixture"

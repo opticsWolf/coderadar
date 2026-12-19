@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -178,13 +179,39 @@ def run(binary: Path, cwd: Path) -> dict:
     }
 
 
+def fixture_project() -> tempfile.TemporaryDirectory[str]:
+    """A tiny self-contained project so conformance never depends on the
+    host repository's size or its configured language servers."""
+    holder = tempfile.TemporaryDirectory(prefix="coderadar-mcp-conformance-")
+    root = Path(holder.name)
+    (root / ".coderadar").mkdir()
+    (root / ".coderadar.toml").write_text(
+        "[project]\nexclude = [\"**/__pycache__/**\"]\n", encoding="utf-8"
+    )
+    (root / "mod.py").write_text(
+        "def alpha():\n    return beta()\n\n\ndef beta():\n    return 1\n",
+        encoding="utf-8",
+    )
+    return holder
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", default=str(rust_binary()))
-    parser.add_argument("--cwd", default=str(ROOT))
+    parser.add_argument("--cwd", default=None)
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
-    report = run(Path(options.bin), Path(options.cwd))
+    holder = None
+    if options.cwd is None:
+        holder = fixture_project()
+        cwd = Path(holder.name)
+    else:
+        cwd = Path(options.cwd)
+    try:
+        report = run(Path(options.bin), cwd)
+    finally:
+        if holder is not None:
+            holder.cleanup()
     if options.json:
         print(json.dumps(report, indent=1))
     else:

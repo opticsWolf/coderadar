@@ -57,8 +57,6 @@ Need more? Call it again with more specific names.
 - `coderadar_traverse` — any edge kind, upstream or downstream
 - `coderadar_query` — structured queries, e.g. `functions where caller_count == 0` (full reference: resource `docs://query-language`)
 - `coderadar_as_of` — the graph at a past timestamp, on either axis (`valid=true` reads what was true then, the default reads what the store had recorded); `at=` addresses a commit (sha, branch, `{branch}#{n}`) instead of an instant
-- `coderadar_verify_history` — per-generation byte coverage: whether the past can be reconstructed
-- `coderadar_ingest_status` — what the store records about its own ingest: per-lineage cursor, horizon, tip, generation, commits vs completions (read-only; never the writer)
 - `coderadar_changes_between` — entity diff between two instants from recorded hashes (no byte reads); `valid=true` diffs the repository's own states
 - `coderadar_annotations_on` / `coderadar_comments_on` — annotation/comment versions on a concept (the why); `coderadar_annotation_history` / `coderadar_comment_history` — one row's chain; `coderadar_open_items` — the unchecked task items under a scope, aggregated across annotations
 - `coderadar_resolve` — framework references: routes (`/users/:id`), `*Model` / `*View` names
@@ -565,8 +563,8 @@ def create_server(graph: Any) -> MCPServer:
     @mcp.tool(
         description=(
             "Query the code graph as it existed at a specific point in time. "
-            "Macrame's bitemporal ledger stores every version of every entity and edge, "
-            "so this reconstructs the graph at any past timestamp. "
+            "History is read from Git through gix, so this reconstructs entities at any "
+            "past timestamp or commit. "
             "The answer names its axis: the default is the recorded one (what the "
             "store had observed by then), valid=true is what was true in the "
             "repository at that instant. at= addresses a commit instead of a "
@@ -599,44 +597,6 @@ def create_server(graph: Any) -> MCPServer:
 
         return _as_of(graph, timestamp, query, symbols or [], at=at,
                       branch=branch, valid=valid, strict=strict)
-
-    # ── coderadar_verify_history — per-generation byte coverage ──
-
-    @mcp.tool(
-        description=(
-            "Per-generation byte coverage of the code ledger: what fraction "
-            "of the files described at each recorded generation can actually "
-            "have their bytes reconstructed. Use it to ask whether history "
-            "can be trusted — before quoting a past version of the code, "
-            "verify the bytes are there. Sampling is on by default (25 "
-            "generations, both window ends always included); the scan is "
-            "capped, so pass all_generations=true only for a small window."
-        ),
-        annotations={
-            "read_only_hint": True,
-            "destructive_hint": False,
-            "idempotent_hint": True,
-            "open_world_hint": True,
-        },
-    )
-    def coderadar_verify_history(
-        from_ts: str | None = None,
-        to_ts: str | None = None,
-        generations: int = 25,
-        all_generations: bool = False,
-        branch: str = "main",
-        offenders: int = 10,
-        project_path: str | None = None,
-    ) -> str:
-        """Byte coverage per recorded generation."""
-        mismatch = _wrong_project(project_path)
-        if mismatch:
-            return mismatch
-
-        return _verify_history(
-            graph, from_ts, to_ts, generations, all_generations,
-            branch, offenders,
-        )
 
     # ── coderadar_changes_between — entity diff from hashes ──
 
@@ -671,36 +631,6 @@ def create_server(graph: Any) -> MCPServer:
             return mismatch
 
         return _changes_between(graph, t1, t2, scope, branch, valid=valid)
-
-    # ── coderadar_ingest_status — the store's own ingest state ──
-
-    @mcp.tool(
-        description=(
-            "What the store records about its own ingest, per branch and "
-            "generation: the cursor a resume would start at, the horizon where "
-            "recorded observation begins, the tip the name points at, how many "
-            "commits the lineage holds and how many completion marks exist. "
-            "Use it to answer 'is this store's history complete?' before quoting "
-            "it — commits without completion marks mean an interrupted run. "
-            "Read-only: it reports the store, never writes to it, and coverage "
-            "is coderadar_verify_history's question."
-        ),
-        annotations={
-            "read_only_hint": True,
-            "destructive_hint": False,
-            "idempotent_hint": True,
-            "open_world_hint": False,
-        },
-    )
-    def coderadar_ingest_status(
-        project_path: str | None = None,
-    ) -> str:
-        """Per-lineage ingest state: cursors, horizons, tips, counts."""
-        mismatch = _wrong_project(project_path)
-        if mismatch:
-            return mismatch
-
-        return _ingest_status(graph)
 
     # ── coderadar_annotations_on / coderadar_comments_on — rationale reads ──
 
@@ -1756,36 +1686,10 @@ def _as_of(graph: Any, timestamp: str, query: str, symbols: list[str], *,
         result = ops.as_of(timestamp, query, symbols, branch, strict=strict,
                            at=at, valid=valid, graph=graph)
     except ops.EngineError as e:
-        return f"Temporal query failed: {e}. Ensure Macrame snapshots are enabled."
+        return f"Temporal query failed: {e}. History is read from the Git repository; check the timestamp or commit address."
     except ops.OpError as e:
         return _op_message(e)
     return render.as_of(result)
-
-
-def _verify_history(graph: Any, from_ts: str | None, to_ts: str | None,
-                    generations: int, all_generations: bool,
-                    branch: str, offenders: int) -> str:
-    """Per-generation byte coverage, scan-capped for blind callers (Q-4)."""
-    try:
-        result = ops.verify_history(
-            from_ts, to_ts, generations, all_generations, branch, offenders,
-            max_generations=200, graph=graph)
-    except ops.EngineError as e:
-        return f"History verification failed: {e}"
-    except ops.OpError as e:
-        return _op_message(e, failed="History verification")
-    return render.verify_history(result, offenders=offenders)
-
-
-def _ingest_status(graph: Any) -> str:
-    """The store's own ingest state, read-only (P9, Q-10)."""
-    try:
-        result = ops.ingest_status(graph=graph)
-    except ops.EngineError as e:
-        return f"Ingest status failed: {e}"
-    except ops.OpError as e:
-        return _op_message(e, failed="Ingest status")
-    return render.ingest_status(result)
 
 
 def _changes_between(graph: Any, t1: str, t2: str,
