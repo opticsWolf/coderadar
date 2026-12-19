@@ -1527,12 +1527,32 @@ pub(crate) fn status_value(root: &Path) -> Value {
     })
 }
 
+/// Execute the CLI entry point and return the process exit code.
+///
+/// Shared by the standalone binary and the PyO3 shim (`_native.cli_run`) so
+/// both front doors print the same messages and use the same exit codes.
+pub fn execute(args: Vec<String>) -> u8 {
+    match run(args) {
+        Ok(()) => 0,
+        Err(failure) if failure.code == 0 => {
+            println!("{}", failure.message);
+            0
+        }
+        Err(failure) => {
+            if !failure.message.is_empty() {
+                eprintln!("{}", failure.message);
+            }
+            failure.code
+        }
+    }
+}
+
 /// Parse and execute one CLI invocation, printing the result.
 ///
 /// # Errors
 /// Returns the operation's error message for a non-zero exit.
 pub fn run(args: Vec<String>) -> Result<(), Failure> {
-    let cli = match Cli::try_parse_from(std::iter::once("coderadar-rs".to_string()).chain(args)) {
+    let cli = match Cli::try_parse_from(std::iter::once("coderadar".to_string()).chain(args)) {
         Ok(cli) => cli,
         Err(error) => {
             use clap::error::ErrorKind;

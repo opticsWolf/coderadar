@@ -4,6 +4,12 @@ CodeRadar ships as a single native binary. There is no Python runtime
 requirement, no virtualenv, and no interpreter on the `PATH` for any command —
 including the MCP server.
 
+The `coderadar-rs` Python wheel is the Rust shim for callers that need
+`import coderadar`: it packages `rust/coderadar/python` and `coderadar._native`,
+and its `coderadar` console script runs the same Rust CLI in-process. The
+reference package under `py_agent/` is kept in the repository for the
+differential harnesses and legacy tests; it is not part of a wheel.
+
 ## Quick start
 
 ```bash
@@ -131,6 +137,7 @@ Environment knobs that matter during install:
 ## Verifying an install
 
 ```bash
+python rust/cutover.py --verify      # reference CLI parity + command coverage (4/4)
 python rust/smoke.py                 # release binary, clean dir, MCP handshake
 python rust/cli_parity.py            # CLI contract vs. the Python reference
 python rust/mcp_conformance.py       # 49 tools, 3 resources
@@ -140,37 +147,72 @@ python rust/import_surface.py --check
 `rust/smoke.py` is the clean-machine check: it copies the golden fixture into
 a fresh directory, runs `init`, `status`, `query` and an MCP `tools/list`
 handshake using only the system `PATH`, and asserts the binary references no
-Python DLL.
+Python DLL. `rust/cutover.py --verify` builds a small fixture store and compares
+the reference CLI with the Rust binary without touching this repository's
+indexed store.
 
-## Replacing an existing install
+The release workflow builds the facade wheel from `rust/coderadar` and checks
+that the bundled skill and query-language assets are present in both the wheel
+and the source distribution.
 
-`rust/cutover.py --install DIR` writes a `coderadar` launcher into `DIR` that
-execs the Rust binary. The Python package is never modified. Verify first:
+## Replacing an existing install (cutover)
 
-```bash
-python rust/cutover.py --build --verify     # 55 shared commands, 0 local-only
-python rust/cutover.py --install ~/.local/bin
-```
-
-The launcher carries a marker comment, answers `--version` exactly like the
-binary, and will not overwrite a `coderadar` it did not write (pass `--force`
-to replace one). Remove it with:
+The cutover is applied with explicit approval; this branch is the flip.
+`rust/cutover.py` supports both a launcher and a direct binary install:
 
 ```bash
-python rust/cutover.py --uninstall ~/.local/bin
+python rust/cutover.py --build --release --verify
+python rust/cutover.py --release --install-binary ~/.local/bin
 ```
 
-Before flipping anything on `PATH`, run the shadow comparison — it records
-every CLI difference instead of failing, appends them to
-`rust/golden/shadow_log.jsonl` (gitignored), and exits 0:
+`--install-binary DIR` copies the actual release executable to
+`DIR/coderadar` (`coderadar.exe` on Windows), records a sidecar marker with its
+SHA-256, and verifies `--version`. `--install DIR` writes the small launcher
+(`coderadar`, or `coderadar.cmd` on Windows) instead; on Windows a foreign
+`coderadar.exe` that would shadow the `.cmd` is refused unless `--force`
+backs it up to `coderadar.exe.pre-rust`. Install does not overwrite a file it
+did not write without `--force`.
+
+Before replacing an old Python/uv-tool install, remove it or let `--force`
+replace it, then verify the shell resolves the new command:
+
+```bash
+uv tool uninstall coderadar-rs   # if the old PyPI CLI owned `coderadar`
+python rust/cutover.py --release --install-binary ~/.local/bin
+coderadar --version              # coderadar 0.16.0 (spec v3.6)
+which coderadar                  # must be the new binary
+```
+
+The shadow comparison remains useful before any flip — it records every CLI
+difference instead of failing, appends them to `rust/golden/shadow_log.jsonl`
+(gitignored), and exits 0:
 
 ```bash
 python rust/cli_parity.py --shadow
 ```
 
+### Rollback
+
+Remove the helper-installed artifact and restore the previous launcher if one
+was backed up:
+
+```bash
+python rust/cutover.py --uninstall ~/.local/bin
+```
+
+`--uninstall` removes only launchers/binaries written or installed by this
+helper, restores a backed-up `coderadar.exe.pre-rust`, and refuses foreign
+files. If the prior install was the uv tool, reinstall it with
+`uv tool install coderadar-rs` after removing the Rust installer. The Python
+facade wheel can be rolled back independently with `pip install --force-reinstall`
+of the previous release.
+
+The `--verify` gate and `--shadow` mode do not edit the Python project or the
+repository store. Python files are not patched by the flip.
+
 ## Uninstalling
 
 Delete the binary (and, if you used `cargo install`, `cargo uninstall
-coderadar`). If you installed the launcher, run
+coderadar`). If you installed with the helper, run
 `python rust/cutover.py --uninstall DIR` first. Project data lives only in each repository's `.coderadar/`
 directory; the model cache lives in the directories listed above.

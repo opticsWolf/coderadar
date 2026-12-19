@@ -50,7 +50,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --manifest-path core_indexer/Cargo.toml
+          args: --release --out dist
           sccache: 'true'
           manylinux: auto
 
@@ -79,7 +79,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
-          args: --out dist --manifest-path core_indexer/Cargo.toml
+          args: --out dist
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -181,16 +181,19 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: CodeRadar ${{ github.ref_name }}
           body: |
-            Standalone `coderadar` binaries. These run without Python.
+            Standalone `coderadar` binaries. These run without Python and are
+            the primary product install.
 
             Verify with `SHA256SUMS.txt`, then `coderadar --version`
             (expected: `coderadar 0.16.0 (spec v3.6)`).
 
+            The Python wheel is now the Rust-backed shim (`coderadar._native`);
+            it is for callers that need `import coderadar`, not the CLI.
+
             macOS builds are **experimental**: the same crate's PyO3 cdylib does
             not link on macOS, so only the binary target is built here and it is
             not covered by the Rust test leg. Linux/Windows binaries are the
-            supported artifacts; the Python wheels remain the supported macOS
-            delivery.
+            supported artifacts; the Python wheel remains the macOS delivery.
           files: dist/**
           fail_on_unmatched_files: true
           draft: false

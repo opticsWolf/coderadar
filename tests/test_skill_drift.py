@@ -259,6 +259,18 @@ class TestBundledDocs:
         assert "unknown document" in result.output
 
 
+def test_packaged_shim_assets_match_the_reference():
+    root = Path(__file__).parent.parent
+    reference = root / "py_agent" / "src" / "coderadar"
+    shim = root / "rust" / "coderadar" / "python" / "coderadar"
+    for rel in (
+        "skills/coderadar-cli/SKILL.md",
+        "skills/coderadar-mcp/SKILL.md",
+        "docs/query-language.md",
+    ):
+        assert (shim / rel).read_bytes() == (reference / rel).read_bytes(), rel
+
+
 class TestHelpSurfaceParity:
     def test_cli_help_states_the_set_project_exception(self):
         result = _cli("--help")

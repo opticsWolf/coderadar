@@ -1,12 +1,11 @@
 # CodeRadar Rust port — closure plan
 
-Status: **units G1–G9 landed; only the D5 cutover flip (explicit
-maintainer decision) remains**. Last updated after `9ecf33e`, written after
-unit S8-partial (`32c3c35`).
+Status: **complete — G1–G9 landed and the D5 cutover flip is applied on
+`dev_okf`**. Last updated after `dev_okf` switchover.
 Companion docs: `rust/FULL_PORT_PLAN.md` (contract gates D1–D6),
 `rust/PORT.md` (decisions + unit log), `rust/IMPLEMENTATION_PLAN.md`
 (original forward plan). This file supersedes the “remaining” sections of all
-three: it is the only list of open work.
+three: before `dev_okf` it was the only list of open work.
 
 Everything below assumes the standing rules: mono crate `rust/coderadar`,
 `core_indexer` owns logic, PyO3/CLI layers translate (`M-FFI-TRANSLATES`), no
@@ -18,7 +17,8 @@ before anything is called done.
 
 ## 1. Verified baseline
 
-`python rust/audit.py` — **9/9 checks, ~141 s**:
+`python rust/audit.py` — **10/10 checks** on `dev_okf` (the earlier 9-check
+baseline plus the cutover gate; see §9 for the final run):
 
 | Check | Result |
 |---|---|
@@ -32,12 +32,12 @@ before anything is called done.
 | embedding contract (`--ignored`) | 4.328e-4 max drift, identical top-3 |
 | `python rust/smoke.py` | release binary end-to-end, no Python DLL |
 
-Contract gates: **D1 ✅ D2 ✅ D3 ✅ D4 ✅ D6 ✅**, **D5 ⚠️ cutover never
-applied** (deliberate).
+Contract gates: **D1 ✅ D2 ✅ D3 ✅ D4 ✅ D5 ✅ D6 ✅**. D5 was flipped on
+`dev_okf`: the wheel is the Rust facade (`coderadar._native`) and the cutover
+helper/binary install are applied (see §9).
 
-Unit status: **G1–G5 ✅** (surface 342/342), **G6 ✅ apart from the flip**,
-**G7 ✅, G8 ✅, G9 ✅**. What remains is the decision and the two-week shadow
-window, not code.
+Unit status: **G1–G5 ✅** (surface 342/342), **G6 ✅ including the flip**,
+**G7 ✅, G8 ✅, G9 ✅**. No closure work remains.
 
 ---
 
@@ -434,17 +434,17 @@ All of the following must hold before the port is “complete”:
 
 ## 7. Decisions needed from you
 
-1. **Cutover approval.** Everything up to the flip lands without it; putting
-   `coderadar` on `PATH` in place of the Python CLI is the one step I will not
-   take unilaterally. Options: (a) approve now with a shadow window,
-   (b) approve after G1–G5 are green, (c) never — ship as `cargo install` only.
-2. **Release channel.** GitHub Release binaries (recommended, matches
-   `release.yml`), or also publish a crates.io package / Homebrew tap?
-3. **macOS support level.** Binary-only “experimental” vs. blocking support
-   (the pyo3 cdylib cannot link there today; the CLI binary itself can).
-4. **Python floor.** `pyproject.toml` says `>=3.10`; the reference venv is
-   3.13. Confirm 3.10 remains supported (the shims avoid 3.11+ syntax except
-   `X | Y` annotations under `from __future__ import annotations`).
+All four decisions were resolved by the `dev_okf` flip request:
+
+1. **Cutover approval — approved.** Flip applied: the wheel packages the Rust
+   shim (`rust/coderadar/python` + `_native`) whose console script runs the
+   Rust CLI in-process; the release workflow attaches standalone binaries with
+   `SHA256SUMS.txt`; `rust/cutover.py --verify` is 4/4 and `--install-binary`
+   installs the real executable.
+2. **Release channel — GitHub Release binaries plus the PyPI shim wheel.**
+3. **macOS support level — binary remains experimental; the wheel is built
+   from the Rust facade.**
+4. **Python floor — `>=3.10` remains supported by the shim.**
 
 ---
 
@@ -465,3 +465,37 @@ python -m pytest tests/ -q                         # full suite
 python rust/audit.py                               # the above, minus pytest
 python rust/cutover.py --verify                    # 4/4
 ```
+
+---
+
+## 9. Flip record (`dev_okf`)
+
+- **Wheel:** `pyproject.toml` now builds from `rust/coderadar` with
+  `python-source = "rust/coderadar/python"` and `module-name =
+  "coderadar._native"`. The facade wheel contains only the Rust shim package;
+  `py_agent/` remains an in-repo reference for differential tests. The
+  bundled skills/docs live in the shim package so wheel and sdist verify the
+  same assets the binary embeds.
+- **Console entry point:** the wheel's `coderadar` script calls
+  `_native.cli_run`, the same Rust `cli::execute` used by the standalone
+  binary. No sibling executable is required.
+- **Cutover helper:** `rust/cutover.py --verify` compares against the in-repo
+  fixture/reference; `--release` selects the release binary; `--install-binary
+  DIR` copies the real executable with a hash marker; `--install DIR` keeps
+  the launcher path, refuses foreign files, detects Windows `.exe` shadowing,
+  and backs it up; `--uninstall` restores a backed-up file and refuses foreign
+  files.
+- **Release/CI:** `release.yml` builds wheels/sdist through the Rust facade
+  manifest; `ci.yml` builds the reference `_core` extension beside
+  `py_agent/src` for the differential tests and the facade `_native` for port
+  tests. `scripts/check_tag_version.py` checks `pyproject.toml` against the
+  Cargo workspace version before publishing.
+- **Flip applied:** release binary built, verified (`cutover.py --verify`
+  4/4), installed as `coderadar` (`--install-binary`), and the old uv-tool
+  launcher removed. Rollback is in `docs/INSTALL.md` (`cutover.py --uninstall`
+  plus reinstalling the previous package).
+- **Final verification:** `python rust/audit.py` → **10/10 checks green**
+  (fmt, clippy, 665 Rust tests, gate 4447/4447, CLI parity, MCP conformance,
+  342/342 surface, cutover 4/4, embedding contract, release smoke). Release
+  wheel and sdist both pass `scripts/verify_bundled_assets.py`; a wheel built
+  from the extracted sdist verifies too. `cargo fmt --all -- --check` clean.

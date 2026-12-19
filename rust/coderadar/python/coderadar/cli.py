@@ -23,9 +23,19 @@ def binary():
 
 
 def main(argv=None):
-    """Delegate one CLI invocation to the Rust binary."""
+    """Run one CodeRadar CLI invocation in Rust.
+
+    The installed wheel ships the same Rust entry point as `_native.cli_run`;
+    `CODERADAR_BIN` remains an explicit escape hatch for development builds.
+    """
     args = list(sys.argv[1:] if argv is None else argv)
-    return subprocess.call([binary(), *args])
+    if os.environ.get("CODERADAR_BIN"):
+        return subprocess.call([binary(), *args])
+    try:
+        from . import _native
+        return int(_native.cli_run(args))
+    except (ImportError, AttributeError):
+        return subprocess.call([binary(), *args])
 
 
 __all__ = ["binary", "main"]

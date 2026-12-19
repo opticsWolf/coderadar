@@ -8,6 +8,7 @@ The gates are the committed harnesses, not a reimplementation of them:
 - `cli parity` — 42 JSON payloads against the Python reference.
 - `mcp` — protocol conformance (49 tools, 3 resources).
 - `surface` — Python import surface against the recorded baseline.
+- `cutover` — reference CLI parity and command coverage (D5).
 - `embedding` — the E2 drift contract (loads the ONNX model).
 - `smoke` — release binary end to end without Python.
 
@@ -51,6 +52,7 @@ def checks(quick: bool) -> list[Check]:
         Check("cli parity", [PY, "rust/cli_parity.py"]),
         Check("mcp", [PY, "rust/mcp_conformance.py"]),
         Check("surface", [PY, "rust/import_surface.py", "--check"]),
+        Check("cutover", [PY, "rust/cutover.py", "--verify"]),
     ]
     if not quick:
         rows.append(

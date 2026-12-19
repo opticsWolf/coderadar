@@ -17,17 +17,5 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
-    match coderadar::cli::run(std::env::args().skip(1).collect()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failure) if failure.code == 0 => {
-            println!("{}", failure.message);
-            ExitCode::SUCCESS
-        }
-        Err(failure) => {
-            if !failure.message.is_empty() {
-                eprintln!("{}", failure.message);
-            }
-            ExitCode::from(failure.code)
-        }
-    }
+    ExitCode::from(coderadar::cli::execute(std::env::args().skip(1).collect()))
 }

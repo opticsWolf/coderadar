@@ -48,14 +48,14 @@ CodeRadar wins on small-to-medium Python/Rust projects due to zero runtime boot 
 > Operator cheat sheet: [`docs/QUICKREF.md`](docs/QUICKREF.md).
 
 ```
-Surfaces (MCP 35 tools, CLI, Python CodeGraph — one name per op)
+Surfaces (Rust binary: CLI + MCP 49 tools; Python shim: CodeGraph)
         │
-    ops.py (shared validated op layer)  +  synthetic-edge bridge
+Rust coderadar facade/CLI/MCP (re-exports core_indexer)
         │
-Rust _core (single-pass extraction, 41 grammars, resolve cascade L1-L4,
-             query engine, mutation plans, smells, clones, snapshots)
+core_indexer (single-pass extraction, 41 grammars, resolve cascade L1-L4,
+              query engine, mutation plans, smells, clones, snapshots)
         │
-    Macrame 0.19 ledger (bitemporal facts) + SQLite hot store
+    Macrame 0.22 ledger (bitemporal facts) + SQLite hot store
     + sha256 blobs + archive sibling + FTS5 + Phase-1 vector keys
 ```
 
@@ -71,7 +71,9 @@ Rust _core (single-pass extraction, 41 grammars, resolve cascade L1-L4,
 ## Quick Start
 
 ```bash
-pip install coderadar-rs
+pip install coderadar-rs   # Rust-backed wheel shim (console CLI runs Rust in-process)
+# or install the standalone native binary:
+cargo install --path rust/coderadar
 
 # Write .coderadar.toml, create the store, run the first analysis
 coderadar init
@@ -450,7 +452,15 @@ core_indexer/              # Rust core
     storage.rs             # Macrame concept/edge persistence
     lib.rs                 # PyO3 FFI bindings
 
-py_agent/src/coderadar/    # Python layer
+rust/coderadar/python/coderadar/
+    __init__.py             # installed Rust shim (delegates to _native)
+    cli.py                  # console entry point -> _native.cli_run
+    mcp/                    # Python MCP shim over the Rust engine
+    skills/ docs/           # bundled agent skills + query reference
+
+rust/coderadar/src/         # standalone binary + PyO3 facade/CLI/MCP
+  lib.rs cli.rs mcp.rs port.rs ...
+py_agent/src/coderadar/     # Python reference implementation (tests/diff only; not shipped)
     resolvers/             # 13 framework resolvers: Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router
     embedding/             # Content-addressed dedup
     agent/                 # GraphRAG query pipeline

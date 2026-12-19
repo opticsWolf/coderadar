@@ -97,7 +97,9 @@ CodeRadar/
       scoring/  fs/             # scoring helpers; git + watcher backends
       update/                   # wal.rs (tombstoned; see DR-6)
     queries/*.scm               # 41 tree-sitter query files
-  py_agent/src/coderadar/
+  rust/coderadar/src/         # standalone binary + PyO3 `_native` facade/CLI/MCP
+  rust/coderadar/python/      # installed wheel shim package (only shipped Python)
+  py_agent/src/coderadar/     # reference Python implementation (tests/diff only, not shipped)
     __init__.py                 # CodeGraph facade, Snapshot, errors
     ops.py                      # OPERATIONS: validated shared op layer
     cli.py                      # click CLI (graph ops + local-only cmds)

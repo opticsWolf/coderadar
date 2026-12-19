@@ -9,7 +9,7 @@
 
 ```powershell
 uv sync --extra gpu          # full dev env (CPU-only: plain `uv sync`)
-uv run maturin develop       # rebuild coderadar._core after Rust changes
+uv run maturin develop       # rebuild the installed Rust facade (coderadar._native)
 coderadar init               # write starter .coderadar.toml
 coderadar reindex            # index / refresh (incremental by default)
 coderadar status             # graph + store health

@@ -1,0 +1,196 @@
+---
+name: coderadar-cli
+description: "Use the CodeRadar CLI in a terminal for codebase intelligence: init, status, reindex, query, traverse, callers/callees, and mutations on an indexed project. Use when MCP is unavailable, for scripting, or to create/refresh the .coderadar/ store the coderadar-mcp skill queries. Teaches current command names (pre-0.13 aliases removed) and installs the bundled MCP + CLI skill packs (`coderadar skills install`)."
+---
+
+# CodeRadar CLI
+
+Same graph as the MCP surface, terminal spelling. One name per
+operation: the commands below are current — the pre-0.13 aliases
+are gone in 0.13.
+
+## When to trigger
+
+- No MCP access to the project, or scripting/batch work
+- Creating the store (`init`) or refreshing it (`reindex`, `update-file`)
+- Quick structural answers without leaving the terminal
+
+## Setup
+
+```bash
+cd <repo>
+coderadar init            # one-shot: walks, indexes, creates .coderadar/
+coderadar status          # what is indexed, how stale
+```
+
+`status` reports `store_fresh`: `false` means reindex (cheap path loads
+the store and updates changed files only).
+
+## Skills
+
+The CLI ships its own agent skill packs. `coderadar skills list` names them,
+`coderadar skills show <name>` prints one, and `coderadar skills install`
+copies both into `~/.claude/skills` and `~/.config/opencode/skills`
+(`--project` for repo-local, `--dest` for another harness).
+
+## Command reference
+
+Form: `coderadar [-C DIR] <command> [ARGS] [OPTIONS]`. `-C/--project`
+picks the root (nearest `.coderadar` marker otherwise). Most graph
+commands and all mutations take `--format json` for scripts; `query` also
+takes `table`. `callers`, `callees` and `diagnose` print text only.
+
+Entity ids are root-relative: `path/to/file.py::Class.method`,
+`path/to/file.py::module`. Absolute paths, backslashes and a leading `./`
+are accepted too.
+
+### Read the graph
+
+```bash
+coderadar explore [SYMBOL]... [-q TEXT] [--direction both|upstream|downstream] [--max-files 8]
+coderadar search QUERY [--kind function|class|type_alias|constant|module|import] [--top-k 10]
+coderadar node ENTITY_ID [--neighbors]
+coderadar query 'functions where caller_count == 0' [--format text|table|json]
+coderadar traverse ENTITY_ID [--direction both|upstream|downstream] \
+                    [--edge-kinds calls,imports,extends,implements,decorates,instantiates,references,overrides] [--max-depth 3]
+coderadar callers ENTITY_ID                  # one hop up; transitive = affected
+coderadar callees ENTITY_ID                  # one hop down
+coderadar affected ENTITY_ID [--max-depth 5] # transitive callers, the blast radius
+coderadar resolve '/users/:id' [--limit 5]   # routes, *Model / *View names
+coderadar as-of [TIMESTAMP] [SYMBOL]... [-q TEXT] [--at SHA|BRANCH|BRANCH#N] [--branch NAME] [--valid] [--strict]  # names at T or at an address (then TIMESTAMP is omitted), either axis
+coderadar verify-history [--from TS --to TS] [--generations 25 | --all]  # can the past be reconstructed
+coderadar ingest-status [--store PATH]   # the store's own ingest state: cursors, horizons, tips, commits vs completions
+coderadar changes-between --t1 TS --t2 TS [--scope FILE|PREFIX] [--valid]  # what changed, hash-based
+coderadar history FILE                   # every content FILE ever had, newest first
+coderadar ingest-history --repo PATH --store PATH [--branch main] [--lineage NAME] [--parent-ref main] [--from SHA] [--to SHA] [--dry-run]  # commit-driven history ingest (P5a.3/P5a.4); --to backfills a window
+coderadar migrate-to-commit-time --repo PATH --store NEW [--branches a,b] [--parent-ref main] [--no-embed] [--no-verify]  # new commit-time store: trunk, branches, one embedding pass, coverage (P5a.5)
+coderadar annotate ABOUT BODY  # mint an enforced-list annotation on a concept (BODY '-' reads stdin; P6a)
+coderadar comment ABOUT BODY   # mint a freeform comment on a concept (P6a)
+coderadar revise-annotation ID BODY  # supersede a row (toggle = one item flipped; BODY '-' reads stdin)
+coderadar retire-annotation ID  # soft-retire a row, audit trail kept
+coderadar annotations-on TARGET   # every annotation version on a concept, newest first
+coderadar comments-on TARGET      # every comment version on a concept, newest first
+coderadar annotation-history ID   # every version of one annotation row
+coderadar comment-history ID      # every version of one comment row
+coderadar open-items [--scope PREFIX]   # every unchecked task item; PREFIX covers `a.py::f` and `a.py::C.m` (P6b)
+coderadar export-annotations [--out FILE] [--store PATH]  # the store's own rows as one JSON document (P8, A-9)
+coderadar import-annotations FILE [--on-conflict error|skip] [--store PATH]  # chains replayed and read back, all-or-nothing validation
+coderadar rebuild-store [--repo PATH] [--store PATH] [--branches a,b] [--export FILE] [--embed]  # fresh store from git + the export; the old one moves to .pre-rebuild-<stamp> (P8, INV-18)
+coderadar module-children MODULE_ID          # e.g. 'pkg/app.py::module'
+coderadar diagnose [--unresolved] [--low-confidence]
+```
+
+`traverse` caps `--max-depth` at 10; `--edge-kinds` is comma-separated and
+accepts `inherits` for `extends`.
+
+`search`, `search-similar` and `search-hybrid` hits may carry `notes` — the
+annotations and comments anchored to the entity, to an enclosing id
+(`a.py::C` for a method) or to its file — so a result says why the code is
+the way it is, not just that it exists. `open-items` is the same data
+aggregated: every item still unchecked, annotations only.
+
+`export-annotations` without `--out` prints the document and nothing else, so
+`coderadar export-annotations > a.json` is the plain form. `rebuild-store` is
+one-shot per process (it moves the store it reads, so the CLI's fresh
+invocation is the supported shape) and refuses when a graph is loaded; the old
+store is never deleted.
+
+### Quality and search
+
+```bash
+coderadar get-smells [--entity-id ID] [--rule-id RULE] [--strictness strict|normal|loose]
+coderadar dead-code [--min-confidence 0.6] [--include-test-reachable] [--max-findings 100]
+coderadar find-clones [--min-lines 10] [--min-similarity 0.8] [--max-groups 100]
+coderadar find-scaffolding [--include-secrets] [--max-findings 100]
+coderadar search-similar 'error handling' [--top-k 10]   # needs embeddings
+coderadar search-hybrid 'error handling' [--top-k 10]    # RRF keyword+semantic, needs embeddings
+coderadar compute-embeddings [--model NAME] [--batch-size 32] [--recompute]
+coderadar status [--format json]
+```
+
+Rule ids for `--rule-id`: `god-class`, `long-method`,
+`long-parameter-list`, `deep-nesting`, `data-class`,
+`high-cyclomatic-complexity`, `brain-method`, `excessive-returns`,
+`too-many-fields`, `dead-code`, `dead-branch`, `intra-dead-statements`.
+`--recompute` is required when switching embedding models. Keyword search
+over symbol text is API-only (`ops.search_symbols`); this surface has
+`search` (name/description) and `search-similar` (semantic).
+
+### Index and store
+
+```bash
+coderadar init [PATH] [--force]
+coderadar reindex [--full] [--exclude PATTERN]... [--with-embeddings]
+coderadar update-file FILE [--content TEXT|-]     # deleted file: dropped from graph
+coderadar exclude add|remove PATTERN              # writes [project] exclude
+coderadar exclude list                            # user patterns + baseline
+coderadar load-snapshot SNAPSHOT [--root PATH]
+coderadar store-repair [--db PATH] [--delete]
+coderadar watch [PATH]... [--debounce 100]
+```
+
+`--exclude` is one-shot and implies `--full`. `--with-embeddings` also
+builds vectors for `search-similar`. `init` is the only command that
+creates the store; everything else assumes it exists.
+
+### Mutations
+
+```bash
+coderadar replace-body ID BODY|'-' [--expected-hash H] [--apply]
+coderadar update-signature ID 'def f(x, y=1)' [--inject-defaults] [--apply]
+coderadar rename ID NEW_NAME [--apply]
+coderadar create-entity FILE LANGUAGE KIND NAME BODY|'-' [--decorator D]... \
+                         [--anchor end|top|ENTITY_ID] [--signature 'def f(x)'] [--apply]
+```
+
+Without `--apply` each mutation prints the diff and writes nothing;
+`--expected-hash` refuses the edit if the entity changed since you read
+it. `replace-body` replaces the body only (no `def` line, no decorators)
+and re-bases indentation. `update-signature` edits the definition and
+lists call sites as unverified — it cannot rewrite argument spans.
+`create-entity` renders the header from `--signature` when given,
+otherwise from `name`.
+
+Mutation results use the same six public statuses as the Python/MCP
+surfaces (`Applied`, `RolledBack`, `RejectedStale`, `RejectedPolicy`,
+`ApplyIncomplete`, `RollbackIncomplete`). `--format json` preserves the
+complete `failure`, per-file, `sync`, and recovery-path structure. Exit
+codes are 0 for `Applied`/dry-run, 2 for stale/policy refusals, and 1 for
+rollback and incomplete outcomes.
+
+### Local process
+
+```bash
+coderadar shell
+coderadar visualize hierarchy|dependencies|call-graph [ARGS]... [-o FILE] \
+                    [--format mermaid|graphviz|dot]   # default: mermaid
+coderadar mcp serve [--path DIR]
+coderadar git blame FILE [--repo DIR]
+coderadar git is-clean [REPO]
+coderadar git diff [REPO] [--old OID] [--new OID]
+coderadar docs [NAME]
+coderadar skills list|show NAME|install [--dest DIR]... [--project] [--skill NAME]... [--force]
+```
+
+`coderadar --help` lists the full surface; `coderadar <command> --help`
+gives the exact flags for one command. `coderadar docs query-language`
+prints the full query language and every selectable field (also the MCP
+resource `docs://query-language`).
+
+## Removed in 0.13 (do not use)
+
+The pre-0.13 aliases `analyze`, `rebuild`, `update`, `stats`, bare `blame`,
+`git-clean`, and `git-diff` no longer exist, along with the traverse flag
+aliases `--edges`/`--depth` and direction aliases `in`/`out`. Use the
+canonical commands and flags above.
+
+## Notes
+
+- Entity ids are root-relative (`a.py::alpha`); the walk root sets the prefix.
+- MCP `coderadar_set_project` has no separate CLI command: use `-C/--project`
+  (`coderadar -C ../other status`). One process serves one root.
+- Keep using normal file tools for raw reads; use the graph for structure.
+- History reads are CLI-first-class: `as-of` for names at T,
+  `verify-history` for whether the bytes exist at all, `changes-between`
+  for what changed between two instants. Retention
+  (`archive`) stays API/MCP-first.

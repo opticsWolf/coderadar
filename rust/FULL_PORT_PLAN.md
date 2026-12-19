@@ -3,12 +3,11 @@
 > The remaining work is tracked in `rust/CLOSURE_PLAN.md` (G1–G9);
 > when the two disagree, the closure plan wins.
 
-Status: **in progress**. P0, P1 and R0 landed; P2/P3 partially landed
-(measured below). Canonical decisions: [`PORT.md`](PORT.md).
+Status: **complete** on `dev_okf` — all contract gates including the D5
+cutover flip are landed. Canonical decisions: [`PORT.md`](PORT.md).
 Forward plan for the original gap set: [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
-This document supersedes both as the *completion* plan: it lists every
-measured gap between the Rust product and the Python reference, and the
-units that close them.
+The measured gap list below is historical; see `CLOSURE_PLAN.md` for the final
+record.
 
 Baseline evidence: CodeRadar store refreshed by `coderadar reindex --full`
 (345 modules, 5,548 functions, 12,243 call edges, 0 unresolved structural
@@ -28,13 +27,14 @@ are partially done.
 | **D2 CLI contract** | Every Python command accepts the same options, defaults, exit codes and output formats. | ✅ inventory, `--help`, exit codes, `--format` and 15/15 payloads green |
 | **D3 Python surface** | `import coderadar.<module>` resolves the same public names, all delegating to Rust. | ✅ 342/342 (100%) public names; **0 modules absent** |
 | **D4 Numeric fidelity** | Embedding vectors match Python exactly, or a recorded tolerance is enforced by a test. | ✅ 4.328e-4 max drift, identical ranking, tolerance test committed |
-| **D5 Cutover** | Rust binary is installed as `coderadar`; Python survives only as a shim; packaging reproducible. | ⚠️ `cutover.py` exists, never applied |
+| **D5 Cutover** | Rust binary is installed as `coderadar`; Python survives only as a shim; packaging reproducible. | ✅ flipped on `dev_okf`: Rust facade wheel + installed binary + cutover helper |
 | **D6 Closeout** | A committed audit script reports zero gaps; full verification matrix green. | ✅ `rust/audit.py` runs 9 checks green |
 
 **Non-goals** (documented, so they don't reopen): private Python helpers with
 no caller edge (`_render_row`, `_print_effective_excludes`, …) are not ported
 by name; they are covered by the front doors. `py_agent` stays in-tree as the
-reference implementation until D3 lands, then moves to `reference/`.
+reference implementation for differential tests and is not shipped in the
+wheel.
 
 ---
 
@@ -406,10 +406,13 @@ error text when the model is unavailable.
 - Shadow mode: both binaries available, `coderadar` still Python; run 2
   weeks of parity logs (`rust/cli_parity.py --shadow`).
 - Flip only on explicit approval. Provide `--uninstall`.
-- **Status:** `--build --verify` passes (`4/4`, 55 shared commands, 0
-  local-only) and `--install DIR` works, but **nothing has been installed on
-  PATH**: replacing the Python CLI is the one step that needs explicit
-  approval. The launcher path is the only supported cutover.
+- **Status:** flipped on `dev_okf`: `pyproject.toml` packages
+  `rust/coderadar/python` with `coderadar._native`; the console entry point
+  runs `_native.cli_run`; `rust/cutover.py --build --release --verify` is
+  4/4 and `--install-binary DIR` installs the real executable (launcher path
+  still available with `--install DIR`). `--uninstall` removes only helper
+  artifacts and restores a backed-up Windows launcher. Rollback is documented
+  in `docs/INSTALL.md`.
 
 ### Unit R3 — Packaging matrix **(done)**
 
@@ -425,10 +428,9 @@ error text when the model is unavailable.
 - **Done:** the checksum/LTO item is unnecessary in the current shape (one
   binary, statically linked ORT); record a SHA-256 in release notes when a
   release pipeline exists.
-- **Gap:** CI exists (`.github/workflows/ci.yml`) but only runs
-  `cargo test --package core_indexer` plus fmt/clippy; it does not build the
-  `coderadar` crate, run `rust/audit.py`, or run `smoke.py`. `release.yml`
-  publishes Python wheels only — no standalone binary artifact.
+- **Gap addressed on `dev_okf`:** CI now runs the workspace tests and the
+  port-contract smoke/audit, and `release.yml` publishes standalone binary
+  artifacts with checksums alongside the Rust-facade wheel.
 
 **Effort:** R1 0.5, R2 1, R3 1. **Phase total: 2.5 days.**
 
@@ -537,7 +539,9 @@ worker.
 - [ ] C3: 55/55 `--help` exit 0 and run no work; `--version` exits 0.
 - [ ] C4: CLI parity harness green.
 - [ ] S1–S3: 169 missing names resolved; `tests/test_import_surface.py` green.
-- [ ] S4: `py_agent` moved to `reference/`; bridge is the installed `coderadar`.
+- [x] S4: the wheel is the Rust bridge/shim (installed `coderadar`);
+  `py_agent` stays under its original path as the in-repo reference only and
+  is not shipped.
 - [ ] E1/E2: embedding drift ≤ 1e-6 or recorded tolerance enforced by a test.
 - [x] R1–R3: `coderadar --version` = `0.16.0 (spec v3.6)`; clean-machine smoke green.
 - [x] A1–A2: `rust/audit.py` reports zero gaps; full verification matrix green.
@@ -771,9 +775,9 @@ load-bearing guarantee is the ranking identity, not the float ceiling.
   `tests/test_import_surface.py`, `tests/test_mcp_conformance.py`.
 - Done since: binary renamed to `coderadar`, `docs/INSTALL.md`, `rust/smoke.py`,
   a single `rust/audit.py` entry point.
-- **Still open:** shadow cutover (needs approval), a standalone binary release
-  artifact (CI publishes wheels only), and pinning the embedding reference
-  environment as a reproducible dependency.
+- **Closed on `dev_okf`:** the flip (Rust facade wheel + real binary
+  install), shadow/cutover verification, packaging and the embedding reference
+  pin all landed. See `CLOSURE_PLAN.md` §9 for the flip record.
 
 ---
 

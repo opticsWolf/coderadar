@@ -4,6 +4,23 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## Unreleased — Rust switchover (`dev_okf`)
+
+- **Full Rust cutover.** The `coderadar-rs` wheel now packages the Rust shim
+  (`rust/coderadar/python` + `_native`); its `coderadar` console script runs
+  the Rust CLI in-process (`_native.cli_run`). The standalone binary remains
+  the primary product install and now reports the product name in `--help`.
+- **Packaging/CI/release.** Wheel and sdist build from `rust/coderadar`; the
+  bundled skills and query reference live in the shim package and are checked
+  in release artifacts. CI builds the reference `_core` extension beside
+  `py_agent/src` for differential tests; release version checks cover the
+  Cargo workspace too.
+- **Cutover helper.** `rust/cutover.py` verifies against a fixture store,
+  supports `--release`/`--bin`, can install the real binary with
+  `--install-binary DIR`, detects Windows `.exe` launcher shadowing, backs up
+  and restores foreign installs on `--force`/`--uninstall`, and refuses
+  foreign files without `--force`.
+
 ## 0.16.0 (2026-11-14)
 
 Two axes you can address, a prefix you can backfill, and a store that says whether

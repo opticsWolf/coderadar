@@ -1637,6 +1637,32 @@ cases (`tests/test_facade_coldstart.py`).
 
 ---
 
-**Open work:** `rust/CLOSURE_PLAN.md` is the authoritative list of
-remaining gaps (G1–G9) with acceptance criteria and effort. It supersedes the
-"remaining" sections of this file and of `FULL_PORT_PLAN.md`.
+## Rust switchover (Unit 66, closure D5, `dev_okf`)
+
+- **The product wheel is the Rust shim.** `pyproject.toml` builds
+  `rust/coderadar` with `python-source = "rust/coderadar/python"` and
+  `module-name = "coderadar._native"`; `py_agent/` remains only as the
+  reference package for differential tests and is not shipped.
+- **One CLI implementation.** `cli::execute` is shared by the standalone
+  binary and the `_native.cli_run` binding the wheel's console script calls;
+  the standalone binary now uses the product name in usage (`coderadar`).
+- **Bundled assets.** The skills and query-language reference are package data
+  in the shim (keeping sdist/wheel self-contained because `assets.rs` embeds
+  from there); `tests/test_skill_drift.py` pins the reference copies in sync.
+- **Cutover helper.** `rust/cutover.py --verify` now validates against a temp
+  fixture store (never the repo's live store), supports `--release`/`--bin`,
+  installs the real executable with `--install-binary DIR` (hash-marked), and
+  keeps the launcher path with Windows `.exe` shadow detection, backup and
+  restore. `--uninstall` removes only helper artifacts.
+- **Release/CI.** `release.yml` builds the facade wheel/sdist (and checks
+  bundled assets); `check_tag_version.py` also compares the Cargo workspace
+  version; CI builds `_core` beside `py_agent/src` for differential tests and
+  `_native` beside the shim for port tests.
+- **Flip applied.** Release binary built; `cutover.py --verify` 4/4; install
+  binary into the PATH directory after removing the legacy uv-tool launcher;
+  rollback recorded in `docs/INSTALL.md`.
+
+---
+
+**Open work:** none — `rust/CLOSURE_PLAN.md` records the completed G1–G9
+units and the D5 flip in §9.

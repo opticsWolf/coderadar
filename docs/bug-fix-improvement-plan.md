@@ -1,6 +1,7 @@
 # Bug-fix / improvement plan (from `docs/open-items.md` audit)
 
-Status: implemented (working tree on `dev_0.17`; no commit made).
+Status: implemented and committed at `314179e`; the D5 cutover flip is now
+applied on `dev_okf`.
 
 Scope: the six older open/deferred items in `docs/open-items.md` (§2.3, §2.6,
 §2.7, §2.8, §2.9, plus §3.2 test debt) were verified against `dev_0.17`

@@ -56,13 +56,24 @@ visualizers = [
 [project.scripts]
 coderadar = "coderadar.cli:main"
 
+# The installed product is the Rust facade (`rust/coderadar`): the wheel
+# ships the Python shim plus `_native`, and its console entry point runs the
+# Rust CLI in-process. `py_agent/` stays in the tree only as the reference
+# implementation the differential harnesses and legacy test suite compare
+# against (not a wheel payload).
 [tool.maturin]
-manifest-path = "core_indexer/Cargo.toml"
-features = ["pyo3/extension-module"]
-python-source = "py_agent/src"
-module-name = "coderadar._core"
+manifest-path = "rust/coderadar/Cargo.toml"
+python-source = "rust/coderadar/python"
+module-name = "coderadar._native"
 bindings = "pyo3"
-include = ["LICENSE"]
+# The engine embeds the MCP catalogue and the CLI embeds its usage table;
+# keep those include_str! inputs in the sdist/wheel so a built sdist compiles.
+include = [
+    "LICENSE",
+    "rust/golden/mcp_tools.json",
+    "rust/golden/mcp_extra_tools.json",
+    "rust/golden/cli_usage.json",
+]
 
 [tool.ruff]
 target-version = "py310"

@@ -72,16 +72,30 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v2
 
-      - name: Build + install
+      - name: Build the Rust core extension for the reference tests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup"
+          fi
+          cargo build -p core_indexer
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/debug/libcore_indexer.so py_agent/src/coderadar/_core.so
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp target/debug/libcore_indexer.dylib py_agent/src/coderadar/_core.so
+          else
+            cp target/debug/core_indexer.dll py_agent/src/coderadar/_core.pyd
+          fi
+
+      - name: Build + install the Rust facade wheel
         run: |
           uv venv
           uv pip install maturin
-          uv run maturin develop --release --manifest-path core_indexer/Cargo.toml
           uv pip install -e ".[dev]"
 
       # The port's facade tests need the `coderadar` cdylib beside the Python
       # package (`from . import _native`). macOS is skipped: the same crate's
-      # pyo3 cdylib does not link there (see the matrix comment above), and the
+      # pyo3 cdylib does not link there (see the matrix comment above); the
       # wheel that is shipped from macOS builds the extension separately.
       - name: Build the Rust facade for the port tests
         if: runner.os != 'macOS'
@@ -132,9 +146,16 @@ jobs:
         run: python -m pip install click rich "grep-ast<0.9"
 
       - name: Build the binaries under test
+        shell: bash
         run: |
           cargo build --bin coderadar
           cargo build --release --bin coderadar
+          cargo build -p coderadar
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/debug/libcoderadar.so rust/coderadar/python/coderadar/_native.so
+          else
+            cp target/debug/coderadar.dll rust/coderadar/python/coderadar/_native.pyd
+          fi
 
       - name: Port audit
         run: python rust/audit.py --quick --skip gate
@@ -209,16 +230,28 @@ jobs:
         uses: astral-sh/setup-uv@v2
 
       - name: Build + install
+        shell: bash
         run: |
           uv venv
           uv pip install maturin
-          uv run maturin develop --release --manifest-path core_indexer/Cargo.toml
+          cargo build -p core_indexer
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp target/debug/libcore_indexer.so py_agent/src/coderadar/_core.so
+          else
+            cp target/debug/core_indexer.dll py_agent/src/coderadar/_core.pyd
+          fi
           uv pip install -e ".[dev]"
 
       - name: Run round-2 battery
+        # Batteries exercise the reference Python API + the Rust CLI binary;
+        # the installed `coderadar` script is the Rust-backed facade entry point.
+        env:
+          PYTHONPATH: py_agent/src
         run: uv run python tests/cr_edit_tests/battery_round2.py
 
       - name: Run self-contained mutation and slop batteries
+        env:
+          PYTHONPATH: py_agent/src
         run: |
           uv run python tests/cr_edit_tests/battery_mutation.py
           uv run python tests/cr_edit_tests/battery_slop.py

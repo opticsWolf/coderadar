@@ -1,10 +1,11 @@
 //! Bundled docs and agent skills, embedded so the Rust binary is standalone.
 
-const QUERY_LANGUAGE: &str = include_str!("../../../py_agent/src/coderadar/docs/query-language.md");
-const CLI_SKILL: &str =
-    include_str!("../../../py_agent/src/coderadar/skills/coderadar-cli/SKILL.md");
-const MCP_SKILL: &str =
-    include_str!("../../../py_agent/src/coderadar/skills/coderadar-mcp/SKILL.md");
+// The packaged Python shim carries the same files as package data; sourcing
+// the binary from there keeps the sdist self-contained (py_agent is not
+// shipped). `tests/test_skill_drift.py` pins the reference copy in sync.
+const QUERY_LANGUAGE: &str = include_str!("../python/coderadar/docs/query-language.md");
+const CLI_SKILL: &str = include_str!("../python/coderadar/skills/coderadar-cli/SKILL.md");
+const MCP_SKILL: &str = include_str!("../python/coderadar/skills/coderadar-mcp/SKILL.md");
 
 pub const DOC_NAMES: &[&str] = &["query-language"];
 pub const DOC_DESCRIPTIONS: &[&str] =

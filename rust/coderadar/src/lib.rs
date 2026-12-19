@@ -2890,9 +2890,20 @@ fn watch_changes_op(
     )
 }
 
+/// Run the Rust CLI in-process and return the process exit code.
+///
+/// The Python shim's console entry point calls this when the built wheel is
+/// installed, so `coderadar` no longer needs a sibling standalone binary.
+#[pyfunction]
+#[pyo3(name = "cli_run", signature = (args))]
+fn cli_run(args: Vec<String>) -> PyResult<u8> {
+    Ok(crate::cli::execute(args))
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(cli_run, m)?)?;
     m.add_function(wrap_pyfunction!(friendly_entity_id, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_entity_id, m)?)?;
     m.add_function(wrap_pyfunction!(display_file, m)?)?;

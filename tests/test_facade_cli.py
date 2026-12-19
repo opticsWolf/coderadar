@@ -174,6 +174,39 @@ raise SystemExit(main(sys.argv[1:]))
 """
 
 
+def test_the_shim_main_runs_the_native_cli_without_a_sibling_binary(tmp_path: Path):
+    if not list((FACADE / "coderadar").glob("_native.*")):
+        import pytest
+
+        pytest.skip("the Rust facade extension is not built")
+    project = tmp_path / "project"
+    shutil.copytree(
+        FIXTURE, project, ignore=shutil.ignore_patterns(".coderadar", ".coderadar.toml")
+    )
+    env = facade_env()
+    env.pop("CODERADAR_BIN", None)
+    script = "import sys; from coderadar.cli import main; raise SystemExit(main(sys.argv[1:]))"
+
+    def run_native(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", script, *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            check=False,
+        )
+
+    init = run_native(["-C", str(project), "init"])
+    assert init.returncode == 0, init.stderr[-2000:]
+    status = run_native(["-C", str(project), "status", "--format", "json"])
+    assert status.returncode == 0, status.stderr[-2000:]
+    payload = json.loads(status.stdout[status.stdout.index("{") :])
+    assert payload["loaded"] is True
+
+
 def test_the_delegating_main_runs_the_binary_and_returns_its_exit_code(tmp_path: Path):
     project = tmp_path / "project"
     shutil.copytree(
