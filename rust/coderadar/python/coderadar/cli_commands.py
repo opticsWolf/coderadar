@@ -182,7 +182,7 @@ def search_hybrid(ctx, query_text: str, top_k: int, fmt: str):
 
 
 @cli.command(name='compute-embeddings')
-@click.option('--model', 'model_name', default=None, help='fastembed model (default: [embeddings] model in .coderadar.toml).')
+@click.option('--model', 'model_name', default=None, help='embedding model (default: [embedding] model in .coderadar.toml).')
 @click.option('--batch-size', default=32, show_default=True)
 @click.option('--recompute', is_flag=True, default=False, help='Clear stored vectors first (required for a model switch).')
 @_format_option
@@ -382,7 +382,7 @@ def import_annotations(ctx, source: str, on_conflict: str, store_path: str | Non
 
 @cli.command(name='rebuild-store')
 @click.option('--repo', default='.', show_default=True, help='Git repository the history is read from.')
-@click.option('--store', 'store_path', default=None, help='Store file to rebuild (default: <repo>/.coderadar/store/coderadar.db).')
+@click.option('--store', 'store_path', default=None, help='Cache file to rebuild (default: <repo>/.coderadar/cache/graph.bin).')
 @click.option('--branches', default=None, help='Comma-separated branches (default: the D-6 c selection, trunk first).')
 @click.option('--parent-ref', default='main', show_default=True, help='Trunk ref fork points are computed against.')
 @click.option('--export', 'export_path', default=None, help='Where the annotation export lands (default: beside the store).')

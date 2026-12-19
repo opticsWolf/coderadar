@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// Wrapper around Vec<f64> that defaults to empty.
 /// Embedding vector with content-hash for deduplication.
-/// Hash is xxHash64 hex of entity body; empty = no embedding stored.
+/// Dedup key `{model}#pp{version}#{blake3}`; empty = no embedding stored.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EmbeddingVec {
     pub vec: Vec<f64>,

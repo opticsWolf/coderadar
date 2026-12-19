@@ -9,7 +9,8 @@ The gates are the committed harnesses, not a reimplementation of them:
 - `mcp` — protocol conformance (49 tools, 3 resources).
 - `surface` — Python import surface against the recorded baseline.
 - `cutover` — reference CLI parity and command coverage (D5).
-- `embedding` — the E2 drift contract (loads the ONNX model).
+- `embedding` — deterministic Gemma-2 512d INT8 / BLAKE3 contract check
+  (real-model vectors are opt-in and never load PyTorch/fastembed).
 - `smoke` — release binary end to end without Python.
 
 Usage::
@@ -56,10 +57,7 @@ def checks(quick: bool) -> list[Check]:
     ]
     if not quick:
         rows.append(
-            Check(
-                "embedding",
-                ["cargo", "test", "-p", "core_indexer", "embedding_parity", "--", "--ignored"],
-            )
+            Check("embedding", [PY, "rust/embedding_parity.py", "--check"])
         )
         rows.append(Check("smoke", [PY, "rust/smoke.py"]))
     return rows
@@ -80,7 +78,7 @@ def summarize(name: str, stdout: str) -> str:
     if name == "embedding":
         results = [line for line in lines if line.startswith("test result:")]
         passed = [line for line in results if "ok." in line and " 0 passed" not in line]
-        return passed[0] if passed else (results[-1] if results else "")
+        return passed[0] if passed else (lines[-1] if lines else "")
     return lines[-1] if lines else ""
 
 

@@ -350,70 +350,6 @@ fn test_update_file_removes_entities() {
     assert!(!snap.classes.contains_key(&canon_id("animals.py", "Cat")));
 }
 
-// ── Retirement reaches the ledger (plan §1.1) ────────────────────────
-
-/// Live concept ids in the attached store, so a removal can be checked
-/// where it used never to land: the projection dropped the entity and the
-/// ledger kept claiming it was still there.
-fn live_ids(graph: &CodeGraph) -> Vec<String> {
-    let store = graph.store.as_ref().expect("store attached");
-    store.live_concept_ids().unwrap()
-}
-
-#[test]
-fn test_update_file_retires_removed_entities_in_the_store() {
-    let (graph, _dir) = graph_with_temp_store();
-    graph
-        .update_file(
-            "animals.py",
-            Some("class Dog: pass\nclass Cat: pass\n"),
-            None,
-        )
-        .unwrap();
-    assert!(live_ids(&graph).contains(&canon_id("animals.py", "Cat")));
-
-    graph
-        .update_file("animals.py", Some("class Dog: pass\n"), None)
-        .unwrap();
-
-    let live = live_ids(&graph);
-    assert!(
-        !live.contains(&canon_id("animals.py", "Cat")),
-        "the deleted class must not stay current: {:?}",
-        live
-    );
-    assert!(
-        live.contains(&canon_id("animals.py", "Dog")),
-        "the surviving class must stay current: {:?}",
-        live
-    );
-}
-
-#[test]
-fn test_remove_file_entities_retires_the_whole_file() {
-    let (graph, _dir) = graph_with_temp_store();
-    index_source(&graph, "def a(): pass\ndef b(): pass\n", "gone.py");
-    index_source(&graph, "def c(): pass\n", "kept.py");
-
-    let mut projection = (*graph.snapshot()).clone();
-    let removed = graph.remove_file_entities(
-        &mut projection,
-        "gone.py",
-        &crate::storage::now_iso8601(),
-        None,
-    );
-    graph.commit_projection(projection);
-
-    assert!(!removed.is_empty());
-    let live = live_ids(&graph);
-    assert!(
-        live.iter().all(|id| !id.starts_with("gone.py")),
-        "nothing from the deleted file stays current: {:?}",
-        live
-    );
-    assert!(live.contains(&"kept.py::c".to_string()), "{:?}", live);
-}
-
 /// A graph with no store must not panic or complain when entities go.
 #[test]
 fn test_removal_without_a_store_is_silent() {
@@ -435,7 +371,7 @@ fn test_removal_without_a_store_is_silent() {
 
 #[test]
 fn test_remove_file_drops_entities_and_retires_them() {
-    let (graph, _dir) = graph_with_temp_store();
+    let graph = CodeGraph::new(GraphConfig::default());
     index_source(&graph, "def a(): pass\ndef b(): pass\n", "gone.py");
     index_source(&graph, "def c(): pass\n", "kept.py");
 
@@ -445,12 +381,6 @@ fn test_remove_file_drops_entities_and_retires_them() {
     let snap = graph.snapshot();
     assert!(!snap.functions.contains_key("gone.py::a"));
     assert!(snap.functions.contains_key("kept.py::c"));
-    let live = graph.store.as_ref().unwrap().live_concept_ids().unwrap();
-    assert!(
-        live.iter().all(|id| !id.starts_with("gone.py")),
-        "{:?}",
-        live
-    );
 }
 
 /// The file→module mapping outlived the module, so a recreated file

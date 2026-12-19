@@ -16,7 +16,6 @@ impl CodeGraph {
     }
 
     /// Index a single source file: parse → tag → walk → extract → insert.
-    /// Persists entities to Macrame immediately (used by update_file / tests).
     /// Returns the number of entities extracted and added to the graph.
     pub fn index_file(
         &self,
@@ -24,27 +23,8 @@ impl CodeGraph {
         file_path: &str,
         language: &Language,
     ) -> Result<usize, String> {
-        let (count, units) = self.index_file_inner(source, file_path, language)?;
-        let lang_str = format!("{:?}", language).to_lowercase();
-        let _ = self.persist_entities(&units, file_path, &lang_str);
+        let (count, _units) = self.index_file_inner(source, file_path, language)?;
         Ok(count)
-    }
-
-    /// Index without persisting — returns (count, concepts) for batched persistence.
-    /// Used by `analyze` to collect all concepts and flush via `write_concepts` once.
-    pub fn index_file_accumulate(
-        &self,
-        source: &str,
-        file_path: &str,
-        language: &Language,
-    ) -> Result<(usize, Vec<macrame::ConceptUpsert>), String> {
-        let (count, units) = self.index_file_inner(source, file_path, language)?;
-        let lang_str = format!("{:?}", language).to_lowercase();
-        let concepts: Vec<macrame::ConceptUpsert> = units
-            .iter()
-            .map(|u| crate::storage::build_concept(u, file_path, &lang_str))
-            .collect();
-        Ok((count, concepts))
     }
 
     /// Synthesize the file-level Module unit. The single-pass extractor emits
@@ -84,8 +64,7 @@ impl CodeGraph {
     }
 
     /// Parse+extract only — no projection mutation, no persistence.
-    /// Returns (units, concepts) for later batch insert. Thread-safe:
-    /// creates its own tree-sitter Parser per invocation.
+    /// Thread-safe: creates its own tree-sitter Parser per invocation.
     /// Technique: parallel extraction across files adopted from CodeGraph's
     /// ParseWorkerPool pattern (src/extraction/index.ts). MIT license.
     /// https://github.com/opticsWolf/codegraph
@@ -93,7 +72,7 @@ impl CodeGraph {
         source: &str,
         file_path: &str,
         language: &Language,
-    ) -> Result<(Vec<ExtractedUnit>, Vec<macrame::ConceptUpsert>), String> {
+    ) -> Result<Vec<ExtractedUnit>, String> {
         let ts_lang = Self::ts_language(language)
             .ok_or_else(|| format!("No tree-sitter grammar for {:?}", language))?;
         let compiled_query = crate::extract::tagger::CompiledQuery::new(*language, &ts_lang)
@@ -119,13 +98,7 @@ impl CodeGraph {
             Self::synthesize_module_unit(file_path, language, source, root_node),
         );
 
-        let lang_str = format!("{:?}", language).to_lowercase();
-        let concepts: Vec<macrame::ConceptUpsert> = units
-            .iter()
-            .map(|u| crate::storage::build_concept(u, file_path, &lang_str))
-            .collect();
-
-        Ok((units, concepts))
+        Ok(units)
     }
 
     /// Build a standalone ProjectedGraph fragment from one file's extracted units.

@@ -44,13 +44,16 @@ class ResolutionConfig:
 
 @dataclass
 class EmbeddingConfig:
-    model: str = "BAAI/bge-small-en-v1.5"
-    dimension: int = 384
+    model: str = "google/embeddinggemma-2"
+    dimension: int = 512
+    precision: str = "int8"
+    device: str = "cpu"
+    store: str = "okfgraph"
 
 
 @dataclass
 class DatabaseConfig:
-    path: str = ".coderadar/store/coderadar.db"
+    path: str = ".coderadar/cache/graph.bin"
 
 
 @dataclass

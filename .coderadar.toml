@@ -17,17 +17,20 @@
 # Gitignore-syntax globs skipped by the walk, on top of .gitignore itself.
 exclude = ["**/migrations/**", "**/__pycache__/**", "**/.venv/**"]
 
-[database]
-# Where the Macrame store file goes, relative to the project root unless
-# absolute. Read by `analyze`.
-path = ".coderadar/store/coderadar.db"
+# Phase 3: runtime state lives in the disposable `.coderadar/cache/graph.bin`;
+# legacy `[database] path` is accepted with a deprecation warning and mapped
+# to that cache.
 
 [embedding]
 # Index-time and query-time must name the same model: a dimension mismatch
-# produces confident nonsense rather than an error. Read by
+# produces confident nonsense rather than an error. CodeRadar's one model is
+# Gemma-2 512d INT8 on CPU (fp16 on CUDA when explicitly configured). Read by
 # `compute_embeddings` and by the MCP search path, via `embedding_settings`.
-model = "BAAI/bge-small-en-v1.5"
-dimension = 384
+model = "google/embeddinggemma-2"
+dimension = 512
+precision = "int8"
+device = "cpu"
+store = "okfgraph"
 max_body_tokens = 2000
 batch_size = 32
 

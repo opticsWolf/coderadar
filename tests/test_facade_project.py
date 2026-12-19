@@ -142,28 +142,22 @@ def test_ingest_history_validates_its_arguments(tmp_path):
         module.ingest_history(str(tmp_path), "main")
 
 
-def test_ingest_history_dry_run_creates_nothing(tmp_path):
+def test_ingest_history_dry_run_is_explicitly_unavailable(tmp_path):
     module = ops()
     repo = git_repo(tmp_path / "repo")
     store = tmp_path / "store" / "coderadar.db"
-    report = module.ingest_history(str(repo), "main", store_path=store, dry_run=True)
-    assert report["dry_run"] is True
-    assert report["commits_ingested"] == 0
+    with pytest.raises(module.EngineError, match="Macrame commit-time ledger was removed"):
+        module.ingest_history(str(repo), "main", store_path=store, dry_run=True)
     assert not store.exists()
 
 
-def test_ingest_history_walks_the_trunk(tmp_path):
+def test_ingest_history_walk_is_explicitly_unavailable(tmp_path):
     module = ops()
     repo = git_repo(tmp_path / "repo")
     store = tmp_path / "store" / "coderadar.db"
-    report = module.ingest_history(str(repo), "main", store_path=store)
-    assert report["branch"] == "main"
-    assert report["commits_ingested"] == 2
-    assert report["files_parsed"] >= 2
-    assert store.is_file()
-
-    resumed = module.ingest_history(str(repo), "main", store_path=store)
-    assert resumed["commits_ingested"] == 0
+    with pytest.raises(module.EngineError, match="Macrame commit-time ledger was removed"):
+        module.ingest_history(str(repo), "main", store_path=store)
+    assert not store.exists()
 
 
 def git_repo(path: Path) -> Path:

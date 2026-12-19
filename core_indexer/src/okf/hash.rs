@@ -62,8 +62,13 @@ pub fn file_hash_hex(bytes: &[u8]) -> String {
 }
 
 /// Embedding body dedup digest (`coderadar.embed_body.v1`).
+pub fn embed_body_hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    derive_32(EMBED_BODY_DOMAIN, bytes)
+}
+
+/// Embedding body dedup digest (`coderadar.embed_body.v1`).
 pub fn embed_body_hash_hex(text: &str) -> String {
-    hex_lower(&derive_32(EMBED_BODY_DOMAIN, text.as_bytes()))
+    hex_lower(&embed_body_hash_bytes(text.as_bytes()))
 }
 
 /// Disposable cache header/config fingerprint (`coderadar.cache.v1`).

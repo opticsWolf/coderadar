@@ -27,8 +27,15 @@ try:
 except ImportError:  # pragma: no cover - CI without the extension
     _core = None  # type: ignore[assignment]
 
-pytestmark = pytest.mark.skipif(
-    _core is None, reason="Rust _core extension not built")
+pytestmark = [
+    pytest.mark.skipif(
+        _core is None, reason="Rust _core extension not built"
+    ),
+    pytest.mark.skipif(
+        os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
+        reason="legacy store-boundary/rebuild suite requires removed Macrame ledger + live OKFgraph; covered by Phase 3 migration E2E",
+    ),
+]
 
 NL = chr(10)
 SRC = str(Path(__file__).parent.parent / "py_agent" / "src")

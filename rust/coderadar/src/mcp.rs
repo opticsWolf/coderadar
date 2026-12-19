@@ -320,7 +320,7 @@ fn compute_embeddings_error_text(error: &str) -> String {
         return op_error_text(error, None);
     }
     format!(
-        "Embedding generation failed: {}\n\nEnsure fastembed is installed: pip install fastembed",
+        "Embedding generation failed: {}\n\nUses the native Gemma-2 INT8 model (google/embeddinggemma-2, 512d); ensure the model artifact is cached or fetchable and the precision pin is explicit",
         error_detail(error)
     )
 }

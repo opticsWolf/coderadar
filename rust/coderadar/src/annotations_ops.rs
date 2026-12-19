@@ -33,8 +33,7 @@ fn json_of<T: serde::Serialize>(value: T, op: &str) -> Result<Value, String> {
 /// Mint an enforced-list annotation on a concept.
 pub fn annotate(about: &str, body: &str) -> Result<Value, String> {
     require_inputs(about, body, "annotate")?;
-    let store = crate::state::store()?;
-    notes::create(&store, ann::ANNOTATION_KIND, about, body)
+    notes::create(ann::ANNOTATION_KIND, about, body)
         .map_err(err)
         .and_then(|c| json_of(c, "annotate"))
 }
@@ -42,30 +41,26 @@ pub fn annotate(about: &str, body: &str) -> Result<Value, String> {
 /// Mint a freeform comment on a concept.
 pub fn comment(about: &str, body: &str) -> Result<Value, String> {
     require_inputs(about, body, "comment on")?;
-    let store = crate::state::store()?;
-    notes::create(&store, ann::COMMENT_KIND, about, body)
+    notes::create(ann::COMMENT_KIND, about, body)
         .map_err(err)
         .and_then(|c| json_of(c, "comment"))
 }
 
 /// Supersede one annotation/comment row.
 pub fn revise_annotation(id: &str, body: &str) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    notes::revise(&store, id, body)
+    notes::revise(id, body)
         .map_err(err)
         .and_then(|r| json_of(r, "revise_annotation"))
 }
 
 /// Soft-retire one row, keeping its audit trail.
 pub fn retire_annotation(id: &str) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let retired = notes::retire(&store, id).map_err(err)?;
+    let retired = notes::retire(id).map_err(err)?;
     Ok(json!({"id": id, "retired": retired}))
 }
 
 fn versions(kind: &str, target: &str) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let rows = notes::versions_for_chain(&store, kind, target).map_err(err)?;
+    let rows = notes::versions_for_chain(kind, target).map_err(err)?;
     let versions = json_of(rows, "versions")?;
     let count = versions.as_array().map_or(0, Vec::len);
     Ok(json!({"target": target, "versions": versions, "count": count}))
@@ -82,8 +77,7 @@ pub fn comments_on(target: &str) -> Result<Value, String> {
 }
 
 fn history(id: &str) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let rows = notes::history(&store, id).map_err(err)?;
+    let rows = notes::history(id).map_err(err)?;
     let versions = json_of(rows, "history")?;
     let count = versions.as_array().map_or(0, Vec::len);
     Ok(json!({"id": id, "versions": versions, "count": count}))
@@ -101,8 +95,7 @@ pub fn comment_history(id: &str) -> Result<Value, String> {
 
 /// Every unchecked task item, optionally scoped to one id/prefix.
 pub fn open_items(scope: Option<&str>) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let rows = notes::open_items(&store, scope).map_err(err)?;
+    let rows = notes::open_items(scope).map_err(err)?;
     let count = rows.len();
     let items = json_of(rows, "open_items")?;
     Ok(json!({"scope": scope, "count": count, "items": items}))
@@ -110,14 +103,12 @@ pub fn open_items(scope: Option<&str>) -> Result<Value, String> {
 
 /// The store's own rows as one JSON document.
 pub fn export_annotations() -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let file = notes::export_all(&store).map_err(err)?;
+    let file = notes::export_all().map_err(err)?;
     json_of(file, "export_annotations")
 }
 
 /// Replay an export document into the store.
 pub fn import_annotations(payload: &str, on_conflict: &str) -> Result<Value, String> {
-    let store = crate::state::store()?;
-    let report = notes::import_all(&store, payload, on_conflict).map_err(err)?;
+    let report = notes::import_all(payload, on_conflict).map_err(err)?;
     json_of(report, "import_annotations")
 }

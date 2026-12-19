@@ -11,30 +11,23 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The default store location, matching `graph::DatabaseConfig::default`.
-pub const DEFAULT_DB_PATH: &str = ".coderadar/store/coderadar.db";
+/// The disposable runtime cache location (Phase 3; legacy `[database] path`
+/// is accepted with a deprecation warning and mapped here).
+pub const DEFAULT_DB_PATH: &str = ".coderadar/cache/graph.bin";
 
 /// Grace period that absorbs the seconds between the last file an analyze
 /// walked and the ledger commit that recorded it.
 pub const DEFAULT_GRACE_SECONDS: f64 = 2.0;
 
-/// Where the Macrame store file lives for `root`.
-///
-/// A `[database] path` that is absolute is used as-is, a relative one is
-/// root-relative, and a missing or broken config falls back to
-/// [`DEFAULT_DB_PATH`]. The config is read without activating it: asking
-/// where the store lives must not become a project switch.
+/// Runtime state path for `root`: the disposable cache. A legacy
+/// `[database] path` is accepted for compatibility but mapped to the cache
+/// (never opened as a database); the deprecation warning is emitted during
+/// config activation / CLI load.
 pub fn store_db_path(root: &Path) -> PathBuf {
-    let configured = configured_database_path(root)
-        .unwrap_or_else(|| DEFAULT_DB_PATH.to_string())
-        .trim()
-        .to_string();
-    let candidate = PathBuf::from(&configured);
-    if candidate.is_absolute() {
-        candidate
-    } else {
-        root.join(candidate)
+    if let Some(configured) = configured_database_path(root) {
+        crate::config_activation::warn_deprecated_database_path(&configured);
     }
+    root.join(DEFAULT_DB_PATH)
 }
 
 fn configured_database_path(root: &Path) -> Option<String> {
@@ -105,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn store_db_path_honours_relative_and_absolute_config() {
+    fn store_db_path_maps_legacy_database_path_to_cache() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         assert_eq!(store_db_path(root), root.join(DEFAULT_DB_PATH));
@@ -114,7 +107,7 @@ mod tests {
             &root.join(".coderadar.toml"),
             "[database]\npath = \"store/x.db\"\n",
         );
-        assert_eq!(store_db_path(root), root.join("store/x.db"));
+        assert_eq!(store_db_path(root), root.join(DEFAULT_DB_PATH));
 
         let absolute = std::env::temp_dir().join("coderadar-coldstart-absolute.db");
         write(
@@ -124,7 +117,7 @@ mod tests {
                 absolute.to_string_lossy().as_ref()
             ),
         );
-        assert_eq!(store_db_path(root), absolute);
+        assert_eq!(store_db_path(root), root.join(DEFAULT_DB_PATH));
     }
 
     #[test]

@@ -14,51 +14,28 @@ use serde_json::{json, Map, Value};
 use crate::graph::CodeGraph;
 use crate::query::exec::{execute_query, QueryValue};
 use crate::query::grammar::parse_query;
-use crate::storage::{now_iso8601, CodeGraphStore};
 use crate::types::{Function, ProjectedGraph};
 
-/// Load a Macrame store into the same projection the Python cold start uses.
+/// Load a project's projection from Git/worktree + the disposable cache.
 ///
-/// # Errors
-/// Returns a message when the store cannot be opened, predates the canonical
-/// id format, or its ledger cannot be reconstructed.
-pub fn load_projection(db_path: &str, root: Option<&str>) -> Result<Arc<ProjectedGraph>, String> {
-    use crate::graph::cold_start::projection_from_state;
-
-    let store = CodeGraphStore::open(db_path)
-        .map_err(|e| format!("failed to open Macrame store {db_path}: {e:?}"))?;
-    let legacy = crate::legacy_spelled_concept_ids(&store)
-        .map_err(|e| format!("failed to inspect Macrame store {db_path}: {e:?}"))?;
-    if !legacy.is_empty() {
-        return Err(format!(
-            "store {db_path} predates the 0.10 canonical id format: {} live id(s) are misspelled; re-analyze",
-            legacy.len()
-        ));
-    }
-    let state = store
-        .reconstruct(&now_iso8601())
-        .map_err(|e| format!("ledger reconstruct failed for {db_path}: {e:?}"))?;
-    let (mut projection, _stats) = projection_from_state(&state)?;
+/// Phase 3 removed Macrame cold start. `root` names the project directory;
+/// `_db_path` is retained only for call-site compatibility (a legacy
+/// `.coderadar/store/coderadar.db` is never opened by the runtime).
+pub fn load_projection(_db_path: &str, root: Option<&str>) -> Result<Arc<ProjectedGraph>, String> {
+    let root = root.ok_or_else(|| {
+        "InvalidRequest: load_projection needs a project root (Git/cache rebuild)".to_string()
+    })?;
+    let root_path = Path::new(root);
     let config = crate::active_config();
-    let graph = CodeGraph::new((*config).clone()).with_store(store);
-    if let Some(r) = root {
-        projection.path_maps = crate::graph::path_maps::PathMaps::discover(r, &config.project, &[]);
-    }
-    graph.resolve_imports(&mut projection);
-    graph.populate_class_methods(&mut projection);
-    graph.compute_all_mro(&mut projection);
-    graph.resolve_class_hierarchy(&mut projection);
-    graph.resolve_overrides(&mut projection);
-    graph.resolve_decorators(&mut projection);
-    graph.resolve_instantiations(&mut projection);
-    graph.resolve_references(&mut projection);
-    graph.commit_projection(projection);
-    if let Some(r) = root {
-        *crate::INDEXED_ROOT.write() =
-            Some(std::fs::canonicalize(r).unwrap_or_else(|_| std::path::PathBuf::from(r)));
-    }
+    crate::config_activation::activate_root(root_path).ok();
+    let projection = crate::git_graph::projection_for_worktree(root_path)?.graph;
+    let graph = CodeGraph::new((*crate::active_config()).clone());
+    graph.commit_projection((*projection).clone());
+    *crate::INDEXED_ROOT.write() =
+        Some(std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf()));
     let snapshot = graph.snapshot();
     *crate::GLOBAL_GRAPH.write() = Some(graph);
+    let _ = config;
     Ok(snapshot)
 }
 
@@ -1274,239 +1251,77 @@ pub fn scaffolding(
     Ok(rows)
 }
 
-/// Raw blob bytes by digest, encoded as the wrapper's `$bytes` JSON marker.
+/// Raw blob bytes by digest from the process-local Git byte cache.
 ///
-/// # Errors
-/// Returns `InvalidRequest` for a malformed digest and the engine's message
-/// for a store failure.
-pub fn blob_get(store: &CodeGraphStore, digest: &str) -> Result<Option<Value>, String> {
-    if macrame::blob::validate_digest(digest).is_err() {
+/// The Macrame blob store was removed in Phase 3. Git-backed history reads
+/// populate the cache with the verified SHA-256 digest; `None` still means a
+/// valid address with no cached bytes.
+pub fn blob_get(digest: &str) -> Result<Option<Value>, String> {
+    if !crate::okf::hash::is_digest_hex(digest) {
         return Err(format!(
             "InvalidRequest: malformed blob digest {digest:?}: expected 64 lowercase hex characters"
         ));
     }
-    match store
-        .blob_get(digest)
-        .map_err(|e| format!("EngineError: {e:?}"))?
-    {
-        Some(bytes) => Ok(Some(json!({"$bytes": bytes}))),
-        None => Ok(None),
-    }
+    Ok(crate::git_graph::cached_blob(digest).map(|bytes| json!({"$bytes": bytes})))
 }
 
-/// Archive cold blobs and ledger rows before a canonical UTC cutoff.
-///
-/// # Errors
-/// Returns `InvalidRequest` for a bad timestamp and `EngineError` for a store
-/// failure.
-pub fn archive(store: &CodeGraphStore, cutoff: &str) -> Result<Value, String> {
-    let ts = macrame::util::timestamp::normalize(cutoff).map_err(|e| {
-        format!(
-            "InvalidRequest: invalid timestamp {cutoff:?}: expected Macrame canonical UTC (YYYY-MM-DDTHH:MM:SS.ffffffZ); {e:?}"
-        )
-    })?;
-    let report = store
-        .archive(&ts)
-        .map_err(|e| format!("EngineError: {e:?}"))?;
-    Ok(json!({
-        "links_archived": report.links_archived,
-        "concepts_archived": report.concepts_archived,
-        "log_entries_archived": report.log_entries_archived,
-        "horizon": report.horizon,
-        "blobs_archived": report.blobs_archived,
-        "blobs_restored": report.blobs_restored,
-        "blob_scan_bytes": report.blob_scan_bytes,
-        "cutoff": ts,
-    }))
+/// Legacy Macrame blob archival was removed in Phase 3.
+pub fn archive(_cutoff: &str) -> Result<Value, String> {
+    Err(
+        "InvalidRequest: blob archive is unavailable — the Macrame ledger/blob store was removed in Phase 3"
+            .to_string(),
+    )
 }
 
-// ── Unit 7b: store-level temporal primitives ─────────────────────────────
-
-/// Normalize a free-form timestamp to Macrame's canonical UTC spelling.
-///
-/// # Errors
-/// Returns the engine's `InvalidTimestamp` detail.
+/// Normalize a timestamp to canonical UTC microsecond form.
 pub fn normalize_timestamp(value: &str) -> Result<String, String> {
-    macrame::util::timestamp::normalize(value).map_err(|e| {
+    crate::storage::zulu_valid_from(value).ok_or_else(|| {
         format!(
-            "InvalidRequest: invalid timestamp {value:?}: expected Macrame canonical UTC (YYYY-MM-DDTHH:MM:SS.ffffffZ); {e:?}"
+            "InvalidRequest: invalid timestamp {value:?}: expected RFC3339 UTC (YYYY-MM-DDTHH:MM:SS.ffffffZ)"
         )
     })
 }
 
-/// Every lineage the ledger knows, trunk first.
-///
-/// # Errors
-/// Returns the store's message when the ledger cannot be read.
-pub fn branches(store: &CodeGraphStore) -> Result<Vec<Value>, String> {
-    let infos = store
-        .branches()
-        .map_err(|e| format!("EngineError: branches() failed: {e:?}"))?;
-    Ok(infos
-        .into_iter()
-        .map(|b| {
-            json!({
-                "name": b.name,
-                "parent": b.parent,
-                "forked_at": b.forked_at,
-                "created_at": b.created_at,
-            })
-        })
-        .collect())
+/// Ledger branch lineages were removed with Macrame in Phase 3.
+pub fn branches() -> Result<Vec<Value>, String> {
+    Err(
+        "InvalidRequest: ledger branch lineages are unavailable — Macrame was removed in Phase 3"
+            .to_string(),
+    )
 }
 
-/// The content spine of one file, plus versions reached through renames.
-///
-/// # Errors
-/// Returns the store's message when the ledger cannot be read.
-pub fn history_of(store: &CodeGraphStore, file: &str) -> Result<Value, String> {
-    let module_id = crate::canonical_lookup_id(&format!("{file}::module"));
-    let path = module_id
-        .strip_suffix("::module")
-        .unwrap_or(file)
-        .to_string();
-    let chain = store
-        .history_of(&path)
-        .map_err(|e| format!("EngineError: history_of({file:?}) failed: {e:?}"))?;
-    let predecessors = store
-        .rename_predecessors(&module_id)
-        .map_err(|e| format!("EngineError: history_of({file:?}) rename chain failed: {e:?}"))?;
-    let mut versions = Vec::new();
-    for version in &chain {
-        versions.push(json!({
-            "digest": version.digest,
-            "valid_from": version.valid_from,
-            "valid_to": version.valid_to,
-            "open": version.open,
-            "parent_digest": version.parent_digest,
-            "size_bytes": version.size_bytes,
-            "line_count": version.line_count,
-        }));
+/// The content spine of one file from Git history.
+pub fn history_of(file: &str) -> Result<Value, String> {
+    let root = crate::git_graph::history_root();
+    if !crate::git_graph::is_git_root(&root) {
+        return Err(format!(
+            "EngineError: history_of({file:?}) needs a Git repository (Macrame ledger was removed)"
+        ));
     }
-    for link in predecessors.iter().rev() {
-        let old_path = link
-            .old_id
-            .strip_suffix("::module")
-            .unwrap_or(&link.old_path)
-            .to_string();
-        let older = store
-            .history_of(&old_path)
-            .map_err(|e| format!("EngineError: history_of({old_path:?}) failed: {e:?}"))?;
-        for version in older {
-            versions.push(json!({
-                "digest": version.digest,
-                "valid_from": version.valid_from,
-                "valid_to": version.valid_to,
-                "open": version.open,
-                "parent_digest": version.parent_digest,
-                "size_bytes": version.size_bytes,
-                "line_count": version.line_count,
-                "file": old_path,
-                "via_rename": {
-                    "from": link.old_id,
-                    "to": link.new_id,
-                    "commit": link.commit,
-                    "similarity": link.similarity,
-                },
-            }));
-        }
-    }
-    let count = versions.len();
-    Ok(json!({"file": path, "versions": versions, "count": count}))
+    history_of_git(&root, file)
 }
 
-/// The store's own ingest cursors, horizons and completion counts.
-///
-/// # Errors
-/// Returns `InvalidRequest` for an unreadable store and `EngineError` when
-/// the report cannot be serialized.
-pub fn ingest_status(store: &CodeGraphStore) -> Result<Value, String> {
-    let report = crate::graph::ingest::store_status(store)
-        .map_err(|e| format!("EngineError: store_status failed: {e}"))?;
-    serde_json::to_value(report).map_err(|e| format!("EngineError: store_status report JSON: {e}"))
+/// Legacy ingest state was removed with the Macrame ledger.
+pub fn ingest_status() -> Result<Value, String> {
+    Err(
+        "InvalidRequest: ingest status is unavailable — the Macrame commit-time ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
-// ── Unit 7c: recorded-axis fold primitives ───────────────────────────────
-
-fn arm_error(e: crate::graph::ingest::ReadArmError) -> String {
-    match e {
-        crate::graph::ingest::ReadArmError::Store(_) => format!("EngineError: {e}"),
-        other => format!("InvalidRequest: {other}"),
-    }
-}
-
-fn temporal_error(e: macrame::DbError) -> String {
-    match e {
-        macrame::DbError::UnknownBranch(name) => {
-            format!("InvalidRequest: unknown branch {name:?}: fork it first")
-        }
-        macrame::DbError::InvalidBranchId(name) => {
-            format!("InvalidRequest: invalid branch name {name:?}")
-        }
-        other => format!("EngineError: {other:?}"),
-    }
-}
-
-fn resolved_read_json(r: &crate::graph::ingest::ResolvedRead) -> Value {
-    json!({
-        "fold_ts": r.fold_ts,
-        "basis": r.basis,
-        "sha": r.sha,
-        "horizon": r.horizon,
-        "dirty_at_commit": r.dirty_at_commit,
-        "address": r.address,
-        "parent_drift": r.parent_drift,
-        "lineage": r.fold_branch,
-    })
-}
-
-struct Fold {
-    snap: Arc<ProjectedGraph>,
-    predates: bool,
-    resolved: crate::graph::ingest::ResolvedRead,
-}
-
-fn fold_projection(
-    store: &CodeGraphStore,
-    ts: &str,
-    branch: &str,
-    strict: bool,
-    at: Option<&str>,
-    valid: bool,
-) -> Result<Fold, String> {
-    let resolved = if valid {
-        crate::graph::ingest::resolve_valid_read(store, branch, ts, at).map_err(arm_error)?
+fn require_git_root(what: &str) -> Result<PathBuf, String> {
+    let root = crate::git_graph::history_root();
+    if crate::git_graph::is_git_root(&root) {
+        Ok(root)
     } else {
-        let lineage = if branch == "main" { "main" } else { branch };
-        crate::graph::ingest::resolve_temporal_read(store, lineage, ts, strict, at)
-            .map_err(arm_error)?
-    };
-    let state = if valid {
-        store.reconstruct_valid(&resolved.fold_ts)
-    } else {
-        store.reconstruct_on(&resolved.fold_ts, &resolved.fold_branch)
+        Err(format!(
+            "EngineError: {what} needs a Git repository — the Macrame ledger was removed in Phase 3"
+        ))
     }
-    .map_err(temporal_error)?;
-    let predates = state.predates_recorded_history;
-    let (projection, _) = crate::graph::cold_start::projection_from_state(&state).map_err(|e| {
-        format!(
-            "EngineError: projection at {:?} failed: {e}",
-            resolved.fold_ts
-        )
-    })?;
-    Ok(Fold {
-        snap: Arc::new(projection),
-        predates,
-        resolved,
-    })
 }
 
-/// Batched entity fold at one recorded instant.
-///
-/// # Errors
-/// Returns the arm's refusal or a store failure.
+/// Batched entity fold at one instant over Git history.
 pub fn lookup_at(
-    store: &CodeGraphStore,
     ids: &[String],
     timestamp: &str,
     branch: &str,
@@ -1514,42 +1329,37 @@ pub fn lookup_at(
     at: Option<&str>,
     valid: bool,
 ) -> Result<Value, String> {
-    let ts = if at.is_none() {
-        normalize_timestamp(timestamp)?
-    } else {
-        timestamp.to_string()
-    };
-    let fold = fold_projection(store, &ts, branch, strict, at, valid)?;
-    let snap = fold.snap;
-    let predates = fold.predates;
-    let resolved = fold.resolved;
-    let mut entities = Map::new();
-    for id in ids {
-        let canon = crate::canonical_lookup_id(id);
-        let found = entity_json(&snap, id)
-            .or_else(|| {
-                if canon != *id {
-                    entity_json(&snap, &canon)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                crate::resolve_qualified_name(&snap, &canon)
-                    .and_then(|resolved_id| entity_json(&snap, &resolved_id))
-            });
-        entities.insert(id.clone(), found.unwrap_or(Value::Null));
-    }
-    let mut out = Map::new();
-    insert(&mut out, "entities", entities);
-    insert(&mut out, "predates_recorded_history", predates);
-    for (key, value) in resolved_read_json(&resolved)
-        .as_object()
-        .unwrap_or(&Map::new())
-    {
-        out.insert(key.clone(), value.clone());
-    }
-    Ok(Value::Object(out))
+    let root = require_git_root("lookup_at")?;
+    lookup_at_git(&root, ids, timestamp, branch, strict, at, valid)
+}
+
+/// Per-entity content hashes at one instant over Git history.
+pub fn content_hashes_at(
+    ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    valid: bool,
+) -> Result<Value, String> {
+    let root = require_git_root("content_hashes_at")?;
+    content_hashes_at_git(&root, ids, timestamp, branch, valid)
+}
+
+/// Source refs for a set of entity ids at one instant over Git history.
+pub fn source_refs_at(
+    ids: &[String],
+    timestamp: &str,
+    branch: &str,
+    strict: bool,
+    at: Option<&str>,
+    valid: bool,
+) -> Result<Value, String> {
+    let root = require_git_root("source_refs_at")?;
+    source_refs_at_git(&root, ids, timestamp, branch, strict, at, valid)
+}
+
+/// Whether history reads for `root` use the Git-backed full-graph path.
+pub fn git_backed_project(root: &Path) -> bool {
+    crate::git_graph::is_git_root(root)
 }
 
 type HashSpan = (String, Option<u64>, Option<u64>, Option<u64>);
@@ -1586,111 +1396,6 @@ fn hash_span(snap: &ProjectedGraph, id: &str) -> Option<HashSpan> {
     snap.routes
         .get(id)
         .map(|r| (r.id.clone(), None, None, None))
-}
-
-/// Per-entity content hashes at one instant, keyed by requested id.
-///
-/// # Errors
-/// Returns the engine's refusal for a bad stamp or lineage.
-pub fn content_hashes_at(
-    store: &CodeGraphStore,
-    ids: &[String],
-    timestamp: &str,
-    branch: &str,
-    valid: bool,
-) -> Result<Value, String> {
-    let ts = normalize_timestamp(timestamp)?;
-    if valid && branch != "main" {
-        return Err("InvalidRequest: valid-axis reads on a branch need U-2".to_string());
-    }
-    let fold = fold_projection(store, &ts, branch, false, None, valid)?;
-    let snap = fold.snap;
-    let predates = fold.predates;
-    let mut hashes = Map::new();
-    for id in ids {
-        let canon = crate::canonical_lookup_id(id);
-        let found = hash_span(&snap, id)
-            .or_else(|| {
-                if canon != *id {
-                    hash_span(&snap, &canon)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                crate::resolve_qualified_name(&snap, &canon).and_then(|r| hash_span(&snap, &r))
-            });
-        let value = match found {
-            Some((actual, hash, start, end)) => json!({
-                "id": actual,
-                "content_hash": hash,
-                "start_line": start,
-                "end_line": end,
-            }),
-            None => Value::Null,
-        };
-        hashes.insert(id.clone(), value);
-    }
-    Ok(json!({"hashes": hashes, "predates_recorded_history": predates}))
-}
-
-/// Source refs for a set of entity ids at one instant.
-///
-/// # Errors
-/// Returns the arm's refusal or a store failure.
-pub fn source_refs_at(
-    store: &CodeGraphStore,
-    ids: &[String],
-    timestamp: &str,
-    branch: &str,
-    strict: bool,
-    at: Option<&str>,
-    valid: bool,
-) -> Result<Value, String> {
-    let ts = if at.is_none() {
-        normalize_timestamp(timestamp)?
-    } else {
-        timestamp.to_string()
-    };
-    let resolved = fold_projection(store, &ts, branch, strict, at, valid)?.resolved;
-    let (refs, predates) = store
-        .source_refs_at(ids, &resolved.fold_ts, &resolved.fold_branch)
-        .map_err(temporal_error)?;
-    let mut by_id = Map::new();
-    for (id, r) in refs {
-        by_id.insert(
-            id,
-            json!({
-                "id": r.id,
-                "file_path": r.file_path,
-                "digest": r.digest,
-                "span_start": r.span_start,
-                "span_end": r.span_end,
-                "has_span": r.has_span,
-                "full_file": r.full_file,
-                "start_line": r.start_line,
-                "end_line": r.end_line,
-                "handler_id": r.handler_id,
-            }),
-        );
-    }
-    let mut out = Map::new();
-    insert(&mut out, "refs", by_id);
-    insert(&mut out, "predates_recorded_history", predates);
-    for (key, value) in resolved_read_json(&resolved)
-        .as_object()
-        .unwrap_or(&Map::new())
-    {
-        out.insert(key.clone(), value.clone());
-    }
-    Ok(Value::Object(out))
-}
-
-/// Whether history reads for `root` should use the Git-backed full-graph
-/// path: a Git repository whose loaded store has no Macrame commit-history
-/// index (a plain `analyze`/storeless project).
-pub fn git_backed_project(root: &Path, store: Option<&CodeGraphStore>) -> bool {
-    crate::git_graph::is_git_root(root) && !crate::git_graph::store_has_commit_history(store)
 }
 
 fn git_read_err(message: String) -> String {
@@ -1929,34 +1634,24 @@ pub fn changes_between_git(
     crate::git_graph::changes_between_git(root, t1, t2, scope, branch, valid).map_err(git_read_err)
 }
 
-/// Every recorded generation in a window, oldest first.
-///
-/// # Errors
-/// Returns a bad-stamp or store error.
+/// Legacy ledger generation listing was removed with Macrame in Phase 3.
 pub fn recorded_generations(
-    store: &CodeGraphStore,
-    from: Option<&str>,
-    to: Option<&str>,
-    branch: &str,
+    _from: Option<&str>,
+    _to: Option<&str>,
+    _branch: &str,
 ) -> Result<Vec<String>, String> {
-    let lo = from.map(normalize_timestamp).transpose()?;
-    let hi = to.map(normalize_timestamp).transpose()?;
-    store
-        .recorded_generations(lo.as_deref(), hi.as_deref(), branch)
-        .map_err(|e| format!("EngineError: recorded_generations failed: {e:?}"))
+    Err(
+        "InvalidRequest: recorded generations are unavailable — the Macrame ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
-/// Every concept id visible on a lineage.
-///
-/// # Errors
-/// Returns the store's message for an unknown lineage.
-pub fn visible_all_concept_ids(
-    store: &CodeGraphStore,
-    branch: &str,
-) -> Result<Vec<String>, String> {
-    store
-        .visible_all_concept_ids(branch)
-        .map_err(temporal_error)
+/// Every concept id visible on a lineage (legacy ledger; removed in Phase 3).
+pub fn visible_all_concept_ids(_branch: &str) -> Result<Vec<String>, String> {
+    Err(
+        "InvalidRequest: ledger visibility sets are unavailable — Macrame was removed in Phase 3"
+            .to_string(),
+    )
 }
 
 /// Canonical id for a possibly old-spelled entity id.
@@ -1964,18 +1659,12 @@ pub fn canonical_id(id: &str) -> String {
     crate::canonical_lookup_id(id)
 }
 
-/// Every module id visible on a lineage — the universe `verify_history`
-/// sweeps (modules only, not every concept kind).
-///
-/// # Errors
-/// Returns the store's message for an unknown lineage.
-pub fn visible_module_concept_ids(
-    store: &CodeGraphStore,
-    branch: &str,
-) -> Result<Vec<String>, String> {
-    store
-        .visible_module_concept_ids(branch)
-        .map_err(temporal_error)
+/// Every module id visible on a lineage (legacy ledger; removed in Phase 3).
+pub fn visible_module_concept_ids(_branch: &str) -> Result<Vec<String>, String> {
+    Err(
+        "InvalidRequest: ledger visibility sets are unavailable — Macrame was removed in Phase 3"
+            .to_string(),
+    )
 }
 
 // ── Unit 8: write-side ingest ────────────────────────────────────────────
@@ -2058,28 +1747,20 @@ pub fn reingest_merged_commits(
     serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
 }
 
-/// Rebuild a lineage's commit index from its ledger completions.
-///
-/// # Errors
-/// Returns a store-open refusal or an ingest failure.
-pub fn backfill_commit_index(store_path: &str, branch: &str) -> Result<Value, String> {
-    let store = CodeGraphStore::open(store_path).map_err(|e| {
-        format!("InvalidRequest: backfill_commit_index cannot open {store_path:?}: {e:?}")
-    })?;
-    let lineage = if branch == "main" { "main" } else { branch };
-    let report =
-        crate::graph::ingest::backfill_commit_index(&store, lineage, true).map_err(ingest_error)?;
-    serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
+/// Legacy commit index backfill was removed with the Macrame ledger.
+pub fn backfill_commit_index(_store_path: &str, _branch: &str) -> Result<Value, String> {
+    Err(
+        "InvalidRequest: backfill_commit_index is unavailable — the Macrame commit-time ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
-/// Rebuild commit messages from their git objects.
-///
-/// # Errors
-/// Returns a repo/store refusal or an ingest failure.
-pub fn backfill_commit_messages(store_path: &str, repo: &str) -> Result<Value, String> {
-    let report = crate::graph::ingest::backfill_commit_messages(store_path, repo)
-        .map_err(|e| format!("InvalidRequest: {e}"))?;
-    serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
+/// Legacy commit message backfill was removed with the Macrame ledger.
+pub fn backfill_commit_messages(_store_path: &str, _repo: &str) -> Result<Value, String> {
+    Err(
+        "InvalidRequest: backfill_commit_messages is unavailable — the Macrame commit-time ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
 // ── Unit 9: mutation planners and single-file sync ───────────────────────
@@ -2539,56 +2220,115 @@ pub fn watch_changes(paths: &[String], previous: &Value, max_bytes: u64) -> Valu
     json!({ "changed": changed, "stamps": Value::Object(current) })
 }
 
-// ── Unit 41: fastembed-backed text vectors ───────────────────────────────
+// ── Gemma-2 INT8 text vectors via embroider 0.17.1 ───────────────────────
 
-static FASTEMBED_MODELS: OnceLock<
-    parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<fastembed::TextEmbedding>>>>,
-> = OnceLock::new();
+/// CodeRadar's contract model/precision defaults (for its own OKFgraph DB).
+pub const EMBED_MODEL: &str = "google/embeddinggemma-2";
+pub const EMBED_DIMENSION: usize = 512;
+pub const EMBED_PRECISION: &str = "int8";
 
-fn embedding_model_variant(name: &str) -> Result<fastembed::EmbeddingModel, String> {
-    let model = match name {
-        // Python fastembed 0.7 resolves this HF id to the quantized
-        // `qdrant/bge-small-en-v1.5-onnx-q / model_optimized.onnx` pair. The
-        // Rust variant with that exact source is BGESmallENV15Q; the
-        // non-quantized BGESmallENV15 differs by ~4e-4, which is not parity.
-        "BAAI/bge-small-en-v1.5" => fastembed::EmbeddingModel::BGESmallENV15Q,
-        "BAAI/bge-small-en-v1.5-q" | "BAAI/bge-small-en-v1.5-Q" => {
-            fastembed::EmbeddingModel::BGESmallENV15Q
-        }
-        "BAAI/bge-base-en-v1.5" => fastembed::EmbeddingModel::BGEBaseENV15,
-        "BAAI/bge-large-en-v1.5" => fastembed::EmbeddingModel::BGELargeENV15,
-        "sentence-transformers/all-MiniLM-L6-v2" => fastembed::EmbeddingModel::AllMiniLML6V2,
-        "sentence-transformers/all-MiniLM-L12-v2" => fastembed::EmbeddingModel::AllMiniLML12V2,
-        other => {
+type EmbedEngine = Arc<parking_lot::Mutex<embroider::JinaV5>>;
+
+static EMBROIDER_MODELS: OnceLock<parking_lot::Mutex<HashMap<String, EmbedEngine>>> =
+    OnceLock::new();
+
+fn embedding_runtime_pins() -> (String, String, String, usize) {
+    let pins = crate::vector_store::active_pins();
+    (
+        pins.model,
+        pins.precision.trim().to_string(),
+        pins.device.trim().to_string(),
+        pins.dimension,
+    )
+}
+
+fn resolve_embedding_precision(
+    device: &str,
+    configured: &str,
+) -> Result<embroider::Precision, String> {
+    let requested = if configured.trim().is_empty() {
+        "int8"
+    } else {
+        configured.trim()
+    };
+    if requested == "auto" {
+        return Err(
+            "InvalidRequest: CodeRadar embeddings require an explicit precision pin \
+             (int8 on CPU, fp16 on CUDA); 'auto' is refused rather than silently \
+             falling back to fp32"
+                .to_string(),
+        );
+    }
+    let precision = embroider::Precision::parse(requested).map_err(|error| {
+        format!("InvalidRequest: invalid embedding precision {requested:?}: {error}")
+    })?;
+    if matches!(precision, embroider::Precision::Fp32) && requested == "fp32" {
+        // Explicit fp32 is never CodeRadar's requested CPU contract on the
+        // default model; refuse quietly downgrading int8 to fp32.
+        return Err(
+            "InvalidRequest: CodeRadar's embedding contract requires int8 on CPU \
+             (or fp16 on CUDA), not fp32; set [okfgraph.embedding] precision \
+             explicitly to int8/fp16 for the target device"
+                .to_string(),
+        );
+    }
+    let _ = device;
+    Ok(precision)
+}
+
+fn open_embedding_engine(model_name: &str, dimension: usize) -> Result<EmbedEngine, String> {
+    if model_name != EMBED_MODEL {
+        // Support registry models only when explicitly configured; the
+        // CodeRadar contract default is EmbeddingGemma-2, and unsupported
+        // ids are an actionable error without fallback.
+        if embroider::resolve_model(model_name).is_none() {
             return Err(format!(
-                "MissingDependency: fastembed model {other:?} has no Rust variant; \
-                 use BAAI/bge-small-en-v1.5 or supply vectors directly"
+                "MissingDependency: embedding model {model_name:?} is not in the \
+                 embroider registry; use {EMBED_MODEL:?} (512d int8 on CPU)"
             ));
         }
-    };
-    Ok(model)
-}
-
-fn fastembed_model(
-    name: &str,
-) -> Result<Arc<parking_lot::Mutex<fastembed::TextEmbedding>>, String> {
-    let models = FASTEMBED_MODELS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
-    if let Some(model) = models.lock().get(name) {
-        return Ok(Arc::clone(model));
     }
-    let variant = embedding_model_variant(name)?;
-    let model = fastembed::TextEmbedding::try_new(fastembed::TextInitOptions::new(variant))
-        .map_err(|error| {
-            format!("MissingDependency: fastembed could not load {name:?}: {error}")
-        })?;
-    let model = Arc::new(parking_lot::Mutex::new(model));
-    models.lock().insert(name.to_string(), Arc::clone(&model));
-    Ok(model)
+    let (_pinned_model, precision_setting, device_setting, _pinned_dimension) =
+        embedding_runtime_pins();
+    let device_str = if device_setting.is_empty() {
+        "cpu".to_string()
+    } else {
+        device_setting
+    };
+    let precision = resolve_embedding_precision(&device_str, &precision_setting)?;
+    let device = embroider::DeviceReq::parse(&device_str).map_err(|error| {
+        format!("InvalidRequest: invalid embedding device {device_str:?}: {error}")
+    })?;
+    let cache_dir = std::env::var_os("CODERADAR_MODEL_CACHE")
+        .or_else(|| std::env::var_os("HF_HOME"))
+        .map(PathBuf::from);
+    let key = format!("{model_name}|{dimension}|{precision_setting}|{device_str}");
+    let models = EMBROIDER_MODELS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    if let Some(engine) = models.lock().get(&key) {
+        return Ok(Arc::clone(engine));
+    }
+    let engine = embroider::JinaV5::open(
+        model_name, None, cache_dir, dimension, device, None, precision, false,
+    )
+    .map_err(|error| {
+        format!(
+            "MissingDependency: embroider could not load {model_name:?} \
+             ({dimension}d, precision {precision_setting}, device {device_str}): {error:#}; \
+             ensure the pinned model artifact is cached or fetchable"
+        )
+    })?;
+    let engine = Arc::new(parking_lot::Mutex::new(engine));
+    models.lock().insert(key, Arc::clone(&engine));
+    Ok(engine)
 }
 
-/// DR-11 preprocessing version. Bump when the embedded text or the cache
-/// key format changes: every stored key then misses once, by design.
-pub const EMBED_PREPROCESS_VERSION: u32 = 1;
+fn embedding_model_checked(model_name: &str, dimension: usize) -> Result<EmbedEngine, String> {
+    open_embedding_engine(model_name, dimension)
+}
+
+/// DR-11 preprocessing version. Bumped to 2 for Gemma-2/BLAKE3 keys: old
+/// `#pp1#` keys miss and re-embed once, never silently reuse old vectors.
+pub const EMBED_PREPROCESS_VERSION: u32 = 2;
 
 /// The text that gets embedded for one entity (DR-11 embed-what).
 ///
@@ -2622,7 +2362,7 @@ pub fn embed_body(entity: &Value, kind: &str) -> String {
     }
 }
 
-/// The dedup key stored as `embedding_hash`: `{model}#pp{N}#{body_xxh3}`.
+/// The dedup key stored as `embedding_hash`: `{model}#pp{N}#{blake3_hex}`.
 pub fn embed_cache_key(body_hash: &str, model_id: &str) -> String {
     format!("{model_id}#pp{EMBED_PREPROCESS_VERSION}#{body_hash}")
 }
@@ -2637,9 +2377,10 @@ pub fn stored_key_model(stored_hash: &str) -> Option<String> {
     }
 }
 
-/// xxHash3-64 of the bytes, as the 16-digit hex Python's `xxhash` returns.
+/// BLAKE3 embed-body dedup digest (`coderadar.embed_body.v1`) in lowercase
+/// 64-char hex. Used for DR-11 embedding cache keys.
 pub fn content_hash(data: &[u8]) -> String {
-    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(data))
+    crate::okf::hash::hex_lower(&crate::okf::hash::embed_body_hash_bytes(data))
 }
 
 /// Embed a batch with content-addressed dedup (DR-11 §13.1).
@@ -2666,6 +2407,21 @@ pub fn embedding_batch(
     max_body_tokens: usize,
     deterministic: bool,
 ) -> Result<Value, String> {
+    let pins = crate::vector_store::active_pins();
+    if model_name != pins.model {
+        return Err(format!(
+            "InvalidRequest: embedding model {model_name:?} differs from configured pin {:?}; \
+             refusing mixed vector spaces",
+            pins.model
+        ));
+    }
+    if dimension != pins.dimension {
+        return Err(format!(
+            "InvalidRequest: embedding dimension mismatch: requested {dimension}-dim, \
+             configured {} (model switch? recompute from clean)",
+            pins.dimension
+        ));
+    }
     let mut slots: Vec<Option<Vec<f64>>> = vec![None; ids.len()];
     let mut misses: Vec<usize> = Vec::new();
     let mut hits = 0usize;
@@ -2711,31 +2467,74 @@ pub fn embedding_batch(
     }))
 }
 
-/// Embed text with the same model Python fastembed loads.
+/// Embed text with the CodeRadar-pinned Gemma-2 model via embroider.
 ///
-/// Vectors are produced as `f32` by fastembed and widened to `f64` for the
-/// in-memory projection, matching the store's persisted `f32` values exactly.
+/// Vectors are produced as `f32` by embroider and widened to `f64` for the
+/// in-memory projection. Default pins are `google/embeddinggemma-2`, 512d,
+/// CPU `int8` (CUDA `fp16` when explicitly configured); there is no PyTorch
+/// or silent fp32 fallback.
 ///
 /// # Errors
-/// Returns an explicit error for an unsupported model or an unavailable
-/// model download; it never substitutes zero vectors.
+/// Returns an explicit error for an unsupported model, missing/invalid
+/// precision pin, or an unavailable model artifact; never substitutes zero
+/// vectors.
 pub fn embed_texts(
     model_name: &str,
     texts: &[String],
     batch_size: usize,
 ) -> Result<Vec<Vec<f64>>, String> {
+    let dimension = crate::vector_store::active_pins().dimension;
+    embed_texts_with_dimension(model_name, texts, batch_size, dimension)
+}
+
+/// Like [`embed_texts`] with an explicit expected width.
+pub fn embed_texts_with_dimension(
+    model_name: &str,
+    texts: &[String],
+    batch_size: usize,
+    dimension: usize,
+) -> Result<Vec<Vec<f64>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    let model = fastembed_model(model_name)?;
-    let vectors = model
+    let engine = embedding_model_checked(model_name, dimension)?;
+    let mut all: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
+    let chunk = batch_size.max(1);
+    for slice in texts.chunks(chunk) {
+        let vectors = engine
+            .lock()
+            .encode_many(slice, "Document")
+            .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
+        for vector in vectors {
+            all.push(vector.into_iter().map(f64::from).collect());
+        }
+    }
+    Ok(all)
+}
+
+/// Embed a search query using the same engine and the `Query` task prompt
+/// (matching OKFgraph's Gemma-2 text contract). When
+/// `CODERADAR_DETERMINISTIC_EMBEDDINGS=1` is set, returns the deterministic
+/// hashing vector instead of loading the model.
+pub fn embed_query_text(
+    model_name: &str,
+    query: &str,
+    dimension: usize,
+) -> Result<Vec<f64>, String> {
+    if deterministic_embeddings_enabled() {
+        return Ok(deterministic_vector(query, dimension));
+    }
+    let engine = embedding_model_checked(model_name, dimension)?;
+    let vector = engine
         .lock()
-        .embed(texts, Some(batch_size))
-        .map_err(|error| format!("EngineError: fastembed failed: {error}"))?;
-    Ok(vectors
-        .into_iter()
-        .map(|vector| vector.into_iter().map(f64::from).collect())
-        .collect())
+        .encode_one(query, "Query")
+        .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
+    Ok(vector.into_iter().map(f64::from).collect())
+}
+
+/// Whether the explicit deterministic hashing fallback is enabled.
+pub fn deterministic_embeddings_enabled() -> bool {
+    std::env::var("CODERADAR_DETERMINISTIC_EMBEDDINGS").as_deref() == Ok("1")
 }
 
 fn deterministic_vector(text: &str, dimension: usize) -> Vec<f64> {
@@ -2778,7 +2577,7 @@ pub fn embed_texts_checked(
             .map(|text| deterministic_vector(text, dimension))
             .collect());
     }
-    let vectors = embed_texts(model_name, texts, batch_size)?;
+    let vectors = embed_texts_with_dimension(model_name, texts, batch_size, dimension)?;
     for vector in &vectors {
         if vector.len() != dimension {
             return Err(format!(
@@ -2793,32 +2592,21 @@ pub fn embed_texts_checked(
 
 // ── Unit 12: embedding-backed search (pure Rust) ─────────────────────────
 
-fn cosine(query: &[f64], vector: &[f64]) -> f64 {
-    if query.len() != vector.len() || query.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f64;
-    let mut q_norm = 0.0f64;
-    let mut v_norm = 0.0f64;
-    for (q, v) in query.iter().zip(vector.iter()) {
-        dot += q * v;
-        q_norm += q * q;
-        v_norm += v * v;
-    }
-    if q_norm == 0.0 || v_norm == 0.0 {
-        0.0
-    } else {
-        dot / (q_norm.sqrt() * v_norm.sqrt())
-    }
-}
-
-fn materialize_scored(snap: &ProjectedGraph, scored: Vec<(f64, String)>, top_k: usize) -> Value {
-    let mut scored = scored;
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+fn materialize_scored_ids(
+    snap: &ProjectedGraph,
+    mut scored: Vec<(String, f64)>,
+    top_k: usize,
+) -> Value {
+    // Deterministic order: similarity desc, id asc.
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     scored.truncate(top_k);
     let rows: Vec<Value> = scored
         .into_iter()
-        .filter_map(|(similarity, id)| {
+        .filter_map(|(id, similarity)| {
             let mut row = entity_json(snap, &id)?;
             if let Some(map) = row.as_object_mut() {
                 insert(map, "similarity", similarity);
@@ -2829,82 +2617,35 @@ fn materialize_scored(snap: &ProjectedGraph, scored: Vec<(f64, String)>, top_k: 
     json!(rows)
 }
 
-/// Search the persisted model table (or in-memory vectors) with a ready query vector.
+fn search_similar_scored(query: &[f64], top_k: usize) -> Result<Vec<(String, f64)>, String> {
+    let pins = crate::vector_store::active_pins();
+    let kind = crate::vector_store::store_kind(&pins)?;
+    let top_k = top_k.clamp(1, 50);
+    match kind {
+        crate::vector_store::StoreKind::Okfgraph => {
+            let bridge = crate::vector_store::required_bridge(Some(&crate::indexed_root()))?;
+            crate::vector_store::search_okfgraph(&bridge, query, top_k)
+        }
+        crate::vector_store::StoreKind::Local => {
+            crate::vector_store::search_local(&crate::indexed_root(), query, top_k)
+        }
+    }
+}
+
+/// Search the configured vector store (OKFgraph or local disposable cache)
+/// with a ready query vector, returning materialized entity rows.
 pub fn search_similar_vec(query: &[f64], top_k: usize) -> Result<Value, String> {
     let guard = crate::GLOBAL_GRAPH.read();
     let graph = guard
         .as_ref()
         .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
     let snap = graph.snapshot();
-    if let Some(store) = graph.store.as_ref() {
-        let tables = store
-            .model_tables_at_dim(query.len())
-            .map_err(|e| format!("{e:?}"))?;
-        if tables.len() > 1 {
-            return Err(format!(
-                "embedding dimension {} matches {} model tables — one model per store is the contract. Recompute from clean with a single model.",
-                query.len(),
-                tables.len()
-            ));
-        }
-        if let Some(model) = tables.first() {
-            let vectors = store
-                .read_model_vectors(model)
-                .map_err(|e| format!("{e:?}"))?;
-            if vectors.dimension != query.len() {
-                return Err(format!(
-                    "embedding dimension mismatch: query is {}-dim but {} holds {}-dim vectors",
-                    query.len(),
-                    vectors.model_table,
-                    vectors.dimension
-                ));
-            }
-            let scored = vectors
-                .rows
-                .iter()
-                .map(|(id, vector)| {
-                    let vector: Vec<f64> = vector.iter().map(|v| *v as f64).collect();
-                    (cosine(query, &vector), id.clone())
-                })
-                .collect();
-            return Ok(materialize_scored(&snap, scored, top_k));
-        }
-    }
-    let mut scored = Vec::new();
-    for (id, entity) in &snap.functions {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    for (id, entity) in &snap.classes {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    for (id, entity) in &snap.modules {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    for (id, entity) in &snap.imports {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    for (id, entity) in &snap.constants {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    for (id, entity) in &snap.type_aliases {
-        if !entity.embedding.vec.is_empty() {
-            scored.push((cosine(query, &entity.embedding.vec), id.to_string()));
-        }
-    }
-    Ok(materialize_scored(&snap, scored, top_k))
+    let scored = search_similar_scored(query, top_k)?;
+    Ok(materialize_scored_ids(&snap, scored, top_k.clamp(1, 50)))
 }
 
-/// Fuse keyword and vector ranks with reciprocal rank fusion.
+/// Fuse the in-memory BM25 lexical arm and the configured vector store arm
+/// with reciprocal rank fusion (RRF_K=60, depth max(5*top_k,50)).
 pub fn search_hybrid_vec(
     model: &str,
     text: &str,
@@ -2916,20 +2657,61 @@ pub fn search_hybrid_vec(
         .as_ref()
         .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
     let snap = graph.snapshot();
-    let store = graph.store.as_ref().ok_or_else(|| {
-        "search_hybrid needs a stored graph (hybrid search reads the ledger's FTS and vector tables)".to_string()
-    })?;
-    let hits = store
-        .search_hybrid(model, text, query, top_k)
-        .map_err(|e| format!("{e:?}"))?;
-    let rows: Vec<Value> = hits
+    let pins = crate::vector_store::active_pins();
+    if model != pins.model {
+        return Err(format!(
+            "InvalidRequest: search_hybrid model {model:?} differs from configured pin {:?}; \
+             refusing mixed embedding spaces",
+            pins.model
+        ));
+    }
+    let top_k = top_k.clamp(1, 50);
+    let depth = (top_k * 5).max(50);
+    let keyword: Vec<String> = graph
+        .lexical_index()
+        .search(text, depth, false)
         .into_iter()
-        .filter_map(|hit| {
-            let mut row = entity_json(&snap, &hit.concept_id)?;
+        .map(|(id, _)| id)
+        .collect();
+    let vector: Vec<String> = search_similar_scored(query, depth)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    const RRF_K: usize = 60;
+    let mut scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut vector_rank: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut keyword_rank: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (rank, id) in vector.iter().enumerate() {
+        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / ((RRF_K + rank + 1) as f64);
+        vector_rank.entry(id.clone()).or_insert(rank + 1);
+    }
+    for (rank, id) in keyword.iter().enumerate() {
+        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / ((RRF_K + rank + 1) as f64);
+        keyword_rank.entry(id.clone()).or_insert(rank + 1);
+    }
+    let mut fused: Vec<(String, f64)> = scores.into_iter().collect();
+    fused.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    fused.truncate(top_k);
+    let rows: Vec<Value> = fused
+        .into_iter()
+        .filter_map(|(id, score)| {
+            let mut row = entity_json(&snap, &id)?;
             if let Some(map) = row.as_object_mut() {
-                insert(map, "score", hit.score);
-                insert(map, "vector_rank", hit.vector_rank);
-                insert(map, "keyword_rank", hit.keyword_rank);
+                insert(map, "score", score);
+                match vector_rank.get(&id) {
+                    Some(rank) => insert(map, "vector_rank", *rank as u64),
+                    None => insert(map, "vector_rank", Value::Null),
+                }
+                match keyword_rank.get(&id) {
+                    Some(rank) => insert(map, "keyword_rank", *rank as u64),
+                    None => insert(map, "keyword_rank", Value::Null),
+                }
             }
             Some(row)
         })
@@ -2958,26 +2740,15 @@ pub fn clear_embeddings() -> Result<Value, String> {
     Ok(json!({"cleared": graph.clear_all_embeddings()}))
 }
 
-/// Persist vector keys to the ledger's per-model table.
+/// Persist vector rows to the configured store (OKFgraph default, or the
+/// local disposable `.coderadar/cache/vectors.bin` with `embedding.store = "local"`).
 pub fn persist_embeddings(model: &str, entries: Vec<(String, String)>) -> Result<Value, String> {
     let guard = crate::GLOBAL_GRAPH.read();
     let graph = guard
         .as_ref()
-        .ok_or_else(|| "No stored graph — vectors stay memory-only".to_string())?;
-    let store = graph
-        .store
-        .as_ref()
-        .ok_or_else(|| "No stored graph — vectors stay memory-only".to_string())?;
+        .ok_or_else(|| "No graph loaded — run coderadar analyze first".to_string())?;
     let snap = graph.snapshot();
-    let report = store
-        .persist_projection_embeddings(model, &snap, &entries)
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(json!({
-        "persisted": report.persisted,
-        "model": report.model_table,
-        "dimension": report.dimension,
-        "healed": report.healed
-    }))
+    crate::vector_store::persist_vectors(model, &entries, &snap)
 }
 
 /// Collect `(id, embed_text, content_hash)` for every indexable entity.
@@ -2987,59 +2758,33 @@ pub fn embedding_targets() -> Result<Vec<(String, String, String)>, String> {
         .as_ref()
         .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
     let snap = graph.snapshot();
+    let model = crate::vector_store::active_pins().model;
     let mut out = Vec::new();
-    let mut collect = |id: &crate::types::EntityId, value: &Value| {
-        let text = [
-            value
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            value
-                .get("signature")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            value
-                .get("docstring")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ]
-        .join(" ");
-        let hash = value
-            .get("content_hash")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        out.push((id.to_string(), text, hash));
+    let mut collect = |id: &crate::types::EntityId, kind: &str| {
+        let Some(value) = entity_json(&snap, id) else {
+            return;
+        };
+        let body = embed_body(&value, kind);
+        let key = embed_cache_key(&crate::okf::hash::embed_body_hash_hex(&body), &model);
+        out.push((id.to_string(), body, key));
     };
     for id in snap.functions.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "function");
     }
     for id in snap.classes.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "class");
     }
     for id in snap.modules.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "module");
     }
     for id in snap.imports.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "import");
     }
     for id in snap.constants.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "constant");
     }
     for id in snap.type_aliases.keys() {
-        if let Some(value) = entity_json(&snap, id) {
-            collect(id, &value);
-        }
+        collect(id, "type_alias");
     }
     Ok(out)
 }
@@ -3108,48 +2853,27 @@ pub fn git_blob_text(repo: &str, sha: &str, path: &str) -> Result<String, String
     String::from_utf8(bytes).map_err(|_| format!("{path} at {sha} is not UTF-8"))
 }
 
-pub fn git_marks(store_path: &str) -> Result<Value, String> {
-    let store =
-        crate::storage::CodeGraphStore::open(std::path::Path::new(store_path)).map_err(|e| {
-            format!("git_marks cannot open {store_path:?}: {e:?} — ingest_history builds stores")
-        })?;
-    let marks = store
-        .git_marks()
-        .map_err(|e| format!("cannot read sync marks: {e:?}"))?;
-    Ok(json!({"checkout": marks.0, "head": marks.1, "dirty": marks.2}))
+/// Sync marks lived in the removed Macrame store; report empty marks.
+pub fn git_marks(_store_path: &str) -> Result<Value, String> {
+    Ok(json!({"checkout": null, "head": null, "dirty": "{}"}))
 }
 
+/// Sync marks lived in the removed Macrame store; compatibility no-op.
 pub fn record_git_marks(
-    store_path: &str,
-    checkout: Option<&str>,
-    head: Option<&str>,
-    dirty: &str,
+    _store_path: &str,
+    _checkout: Option<&str>,
+    _head: Option<&str>,
+    _dirty: &str,
 ) -> Result<(), String> {
-    let store = crate::storage::CodeGraphStore::open(std::path::Path::new(store_path))
-        .map_err(|e| format!("record_git_marks cannot open {store_path:?}: {e:?}"))?;
-    store
-        .record_git_marks(checkout, head, dirty)
-        .map_err(|e| format!("cannot write sync marks: {e:?}"))
+    Ok(())
 }
 
+/// Branch addresses lived in the removed Macrame store; compatibility no-op.
 pub fn record_branch_addresses(
-    store_path: &str,
-    entries: Vec<(String, String)>,
+    _store_path: &str,
+    _entries: Vec<(String, String)>,
 ) -> Result<usize, String> {
-    let store = crate::storage::CodeGraphStore::open(std::path::Path::new(store_path))
-        .map_err(|e| format!("cannot open store {store_path:?}: {e:?}"))?;
-    let mut written = 0usize;
-    for (name, tip) in entries {
-        match store.kv_get_sync(&crate::graph::ingest::commit_lineage_key(&tip)) {
-            Ok(Some(_)) => {}
-            _ => continue,
-        }
-        store
-            .kv_put_sync(&crate::graph::ingest::branch_tip_key(&name), &tip)
-            .map_err(|e| format!("{e:?}"))?;
-        written += 1;
-    }
-    Ok(written)
+    Ok(0)
 }
 
 /// Sync one file as an observation write (source + lineage preserved).
@@ -3255,36 +2979,11 @@ pub fn stats_full(snap: &ProjectedGraph) -> Value {
 /// Mirrors `ops.store_repair` without a Python interpreter: reports live v1
 /// leftovers, live unreadable rows, edges closed by retirement and legacy
 /// id spellings. The caller owns the `--delete` policy.
-pub fn store_repair(db_path: &str) -> Result<Value, String> {
-    use crate::storage::{classify_v2_concept, CodeGraphStore, V2ConceptClass};
-
-    let store = CodeGraphStore::open(db_path)
-        .map_err(|e| format!("store repair failed for {db_path}: {e:?}"))?;
-    let live = store
-        .live_concept_contents()
-        .map_err(|e| format!("store repair failed for {db_path}: {e:?}"))?;
-    let mut v1 = 0usize;
-    let mut unreadable = 0usize;
-    for (_, content) in &live {
-        match classify_v2_concept(content) {
-            V2ConceptClass::V1Leftover => v1 += 1,
-            V2ConceptClass::Unreadable => unreadable += 1,
-            _ => {}
-        }
-    }
-    let (retired, edges) = store
-        .retire_v1_leftovers()
-        .map_err(|e| format!("store repair failed for {db_path}: {e:?}"))?;
-    let legacy_ids = crate::legacy_spelled_concept_ids(&store)
-        .map_err(|e| format!("store repair failed for {db_path}: {e:?}"))?
-        .len();
-    Ok(json!({
-        "v1_found": v1,
-        "v1_retired": retired,
-        "edges_retired": edges,
-        "unreadable_live": unreadable,
-        "legacy_ids": legacy_ids,
-    }))
+pub fn store_repair(_db_path: &str) -> Result<Value, String> {
+    Err(
+        "InvalidRequest: store-repair is unavailable — the Macrame ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
 /// Every call site in one function, with the resolver's verdict.
@@ -3308,22 +3007,9 @@ pub fn call_sites(snap: &ProjectedGraph, entity_id: &str) -> Option<Value> {
         .collect::<Vec<Value>>()))
 }
 
-/// Record the branch for bare observation writes on the loaded graph's store.
-pub fn record_checkout(branch: Option<&str>) -> Result<(), String> {
-    let guard = crate::GLOBAL_GRAPH.read();
-    let graph = guard
-        .as_ref()
-        .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
-    let store = graph
-        .store
-        .as_ref()
-        .ok_or_else(|| "no store behind the loaded graph".to_string())?;
-    store
-        .kv_put_sync(
-            crate::graph::ingest::CHECKOUT_KEY,
-            branch.unwrap_or("").trim(),
-        )
-        .map_err(|e| format!("cannot record checkout: {e:?}"))
+/// The checkout pointer lived in the removed Macrame store; no-op in Phase 3.
+pub fn record_checkout(_branch: Option<&str>) -> Result<(), String> {
+    Ok(())
 }
 
 /// Whether a path is excluded by config, extra patterns and the baseline.
@@ -3418,20 +3104,8 @@ pub fn config_json() -> Value {
 
 /// The effective embedding settings: configured model and dimension.
 pub fn embedding_settings() -> Value {
-    let config = config_json();
-    let section = config
-        .get("embedding")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let model = section
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("BAAI/bge-small-en-v1.5");
-    let dimension = section
-        .get("dimension")
-        .and_then(Value::as_u64)
-        .unwrap_or(384);
-    json!({"model": model, "dimension": dimension})
+    let pins = crate::vector_store::active_pins();
+    json!({"model": pins.model, "dimension": pins.dimension})
 }
 
 /// The engine's built-in exclusion baseline, used by `exclude list`.
@@ -3489,7 +3163,6 @@ const INDEXABLE_EXTS: &[&str] = &[
 ];
 
 struct ColdConfig {
-    raw: String,
     excludes: Vec<String>,
     db: std::path::PathBuf,
     present: bool,
@@ -3500,9 +3173,8 @@ fn cold_config(root: &std::path::Path) -> ColdConfig {
     let path = root.join(".coderadar.toml");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return ColdConfig {
-            raw: String::new(),
             excludes: Vec::new(),
-            db: root.join(".coderadar").join("store").join("coderadar.db"),
+            db: root.join(".coderadar").join("cache").join("graph.bin"),
             present: false,
             mtime: None,
         };
@@ -3513,7 +3185,7 @@ fn cold_config(root: &std::path::Path) -> ColdConfig {
         .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_secs_f64());
     let mut excludes = Vec::new();
-    let mut db = root.join(".coderadar").join("store").join("coderadar.db");
+    let db = root.join(".coderadar").join("cache").join("graph.bin");
     if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
         if let Some(rows) = parsed
             .get("project")
@@ -3527,21 +3199,8 @@ fn cold_config(root: &std::path::Path) -> ColdConfig {
                 .map(str::to_string)
                 .collect();
         }
-        if let Some(configured) = parsed
-            .get("database")
-            .and_then(|section| section.get("path"))
-            .and_then(toml::Value::as_str)
-        {
-            let configured = std::path::PathBuf::from(configured);
-            db = if configured.is_absolute() {
-                configured
-            } else {
-                root.join(configured)
-            };
-        }
     }
     ColdConfig {
-        raw,
         excludes,
         db,
         present: true,
@@ -3673,62 +3332,23 @@ fn stale_cold_files(
     found
 }
 
-fn rehydrate_cold_embeddings(config: &ColdConfig) {
-    let mut model = "sentence-transformers/all-MiniLM-L6-v2".to_string();
-    if let Ok(parsed) = toml::from_str::<toml::Value>(&config.raw) {
-        if let Some(name) = parsed
-            .get("embedding")
-            .and_then(|section| section.get("model"))
-            .and_then(toml::Value::as_str)
-        {
-            model = name.to_string();
-        }
-    }
-    let mut entries = Vec::new();
-    {
+fn rehydrate_cold_embeddings(_config: &ColdConfig) {
+    let pins = crate::vector_store::active_pins();
+    let Ok(crate::vector_store::StoreKind::Local) = crate::vector_store::store_kind(&pins) else {
+        return;
+    };
+    let root_dir = crate::git_graph::history_root();
+    let entries = {
         let guard = crate::GLOBAL_GRAPH.read();
         let Some(graph) = guard.as_ref() else {
             return;
         };
-        let Some(store) = graph.store.as_ref() else {
-            return;
-        };
-        let Ok(vectors) = store.read_model_vectors(&model) else {
-            return;
-        };
-        let by_id: std::collections::HashMap<&str, &[f32]> = vectors
-            .rows
-            .iter()
-            .map(|(id, vector)| (id.as_str(), vector.as_slice()))
-            .collect();
-        let mut consider = |id: &String, vector: &[f64], hash: &str| {
-            if vector.is_empty() && !hash.is_empty() {
-                if let Some(persisted) = by_id.get(id.as_str()) {
-                    entries.push((
-                        id.clone(),
-                        persisted.iter().map(|value| f64::from(*value)).collect(),
-                        hash.to_string(),
-                    ));
-                }
-            }
-        };
         let snap = graph.snapshot();
-        for entity in snap.functions.values() {
-            consider(&entity.id, &entity.embedding.vec, &entity.embedding.hash);
+        match crate::vector_store::local_rehydrate_entries(&snap, &pins.model, &root_dir) {
+            Ok((entries, ..)) => entries,
+            Err(_) => return,
         }
-        for entity in snap.classes.values() {
-            consider(&entity.id, &entity.embedding.vec, &entity.embedding.hash);
-        }
-        for entity in snap.modules.values() {
-            consider(&entity.id, &entity.embedding.vec, &entity.embedding.hash);
-        }
-        for entity in snap.imports.values() {
-            consider(&entity.id, &entity.embedding.vec, &entity.embedding.hash);
-        }
-        for entity in snap.constants.values() {
-            consider(&entity.id, &entity.embedding.vec, &entity.embedding.hash);
-        }
-    }
+    };
     if !entries.is_empty() {
         let _ = set_embeddings(entries);
     }
@@ -3744,7 +3364,7 @@ fn coldstart_analyze(
     let config = cold_config(root);
     record_cold_config(root, &config);
     if config.db.is_file() {
-        let _ = load_projection(&config.db.to_string_lossy(), Some(&root.to_string_lossy()));
+        let _ = load_projection("", Some(&root.to_string_lossy()));
         rehydrate_cold_embeddings(&config);
     }
     let mut report = json!({
@@ -3781,18 +3401,18 @@ pub fn coldstart_build_graph(root: &str, create_store: bool) -> Result<Value, St
     );
     let config = cold_config(&root);
     if !config.db.is_file() {
-        return coldstart_analyze(&root, create_store, "no-store", None);
+        return coldstart_analyze(&root, create_store, "no-cache", None);
     }
     let root_text = root.to_string_lossy().to_string();
-    if let Err(error) = load_projection(&config.db.to_string_lossy(), Some(&root_text)) {
-        return coldstart_analyze(&root, create_store, "store-load-failed", Some(error));
+    if let Err(error) = load_projection("", Some(&root_text)) {
+        return coldstart_analyze(&root, create_store, "cache-load-failed", Some(error));
     }
     if cold_config_changed(&root, &config) {
         return coldstart_analyze(&root, create_store, "config-changed", None);
     }
     let stamp = std::fs::metadata(&config.db)
         .and_then(|meta| meta.modified())
-        .map_err(|e| format!("cannot stat store: {e}"))?;
+        .map_err(|e| format!("cannot stat cache: {e}"))?;
     let stale = stale_cold_files(&root, stamp, &config.excludes);
     let mut updated = Vec::new();
     let mut failed = Vec::new();
@@ -3814,7 +3434,7 @@ pub fn coldstart_build_graph(root: &str, create_store: bool) -> Result<Value, St
         .unwrap_or(Value::Null);
     Ok(json!({
         "path": "load",
-        "reason": "warm-store",
+        "reason": "warm-cache",
         "root": root_text,
         "store": config.db.to_string_lossy(),
         "fresh": stale.is_empty(),
@@ -3935,15 +3555,67 @@ mod embedding_model_tests {
     use super::*;
 
     #[test]
-    fn default_hf_model_maps_to_fastembed_variant() {
-        let variant = embedding_model_variant("BAAI/bge-small-en-v1.5").expect("known model");
-        assert!(format!("{variant:?}").contains("BGESmallENV15"));
+    fn contract_defaults_are_gemma2_512_int8() {
+        assert_eq!(EMBED_MODEL, "google/embeddinggemma-2");
+        assert_eq!(EMBED_DIMENSION, 512);
+        assert_eq!(EMBED_PRECISION, "int8");
+        assert_eq!(EMBED_PREPROCESS_VERSION, 2);
+        assert_eq!(
+            embed_cache_key("00".repeat(32).as_str(), EMBED_MODEL)
+                .split("#")
+                .next(),
+            Some(EMBED_MODEL)
+        );
     }
 
     #[test]
     fn unknown_model_is_an_explicit_error() {
-        let error = embedding_model_variant("not/a/model").expect_err("unknown");
+        let Err(error) = embedding_model_checked("not/a/model", 512) else {
+            panic!("unknown model must be refused");
+        };
         assert!(error.contains("MissingDependency"), "{error}");
+    }
+
+    #[test]
+    fn auto_and_fp32_precision_are_refused_explicitly() {
+        assert!(resolve_embedding_precision("cpu", "auto").is_err());
+        assert!(resolve_embedding_precision("cpu", "fp32").is_err());
+        assert!(resolve_embedding_precision("cpu", "int8").is_ok());
+    }
+
+    #[test]
+    fn embed_body_and_dedup_match_hash_contract() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/okf/embeddings/hash_contract.json"
+        ))
+        .expect("hash contract fixture");
+        let config = &fixture["coderadar_config"];
+        assert_eq!(config["model"], EMBED_MODEL);
+        assert_eq!(config["dimension"], EMBED_DIMENSION);
+        assert_eq!(config["precision"], EMBED_PRECISION);
+        assert_eq!(config["preprocess_version"], EMBED_PREPROCESS_VERSION);
+        for case in fixture["embed_body_cases"].as_array().unwrap() {
+            let kind = case["kind"].as_str().unwrap();
+            let body = embed_body(&case["entity"], kind);
+            assert_eq!(
+                body,
+                case["embed_text"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+        for case in fixture["embedding_hash_cases"].as_array().unwrap() {
+            let text = case["embed_text"].as_str().unwrap();
+            let digest = content_hash(text.as_bytes());
+            assert_eq!(
+                digest,
+                case["blake3_hex"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+            let key = embed_cache_key(&digest, EMBED_MODEL);
+            assert_eq!(key, case["dedup_key"].as_str().unwrap(), "{}", case["name"]);
+        }
     }
 }
 
@@ -3969,7 +3641,7 @@ mod coldstart_tests {
         .expect("config");
         let config = cold_config(&root);
         assert_eq!(config.excludes, vec!["vendor/**"]);
-        assert_eq!(config.db, root.join("custom/store.db"));
+        assert_eq!(config.db, root.join(".coderadar/cache/graph.bin"));
         assert!(config.present);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3993,7 +3665,8 @@ mod coldstart_tests {
     #[test]
     fn stale_cold_files_uses_mtime_and_extensions() {
         let root = temp_root("stale");
-        let db = root.join(".coderadar").join("coderadar.db");
+        let db = root.join(".coderadar/cache/graph.bin");
+        std::fs::create_dir_all(db.parent().unwrap()).expect("cache dir");
         std::fs::write(&db, "store").expect("store");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         std::fs::OpenOptions::new()

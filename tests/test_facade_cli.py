@@ -215,7 +215,8 @@ def test_the_delegating_main_runs_the_binary_and_returns_its_exit_code(tmp_path:
 
     init = run_script(DELEGATE_SCRIPT, tmp_path, ["-C", str(project), "init"])
     assert init.returncode == 0, init.stderr[-2000:]
-    assert (project / ".coderadar" / "store" / "coderadar.db").is_file()
+    assert (project / ".coderadar" / "cache" / "graph.bin").is_file()
+    assert not (project / ".coderadar" / "store").exists()
 
     status = run_script(DELEGATE_SCRIPT, tmp_path, ["-C", str(project), "status", "--format", "json"])
     assert status.returncode == 0, status.stderr[-2000:]

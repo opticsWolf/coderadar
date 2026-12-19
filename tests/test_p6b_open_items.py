@@ -20,6 +20,8 @@ The invariants these tests hold:
 
 from __future__ import annotations
 
+import os
+
 import coderadar
 import pytest
 from coderadar import _core, ops
@@ -30,8 +32,14 @@ try:
 except ImportError:  # pragma: no cover
     _CORE = False
 
-pytestmark = pytest.mark.skipif(
-    not _CORE, reason="Rust _core extension not built")
+pytestmark = [
+    pytest.mark.skipif(
+        not _CORE, reason="Rust _core extension not built"),
+    pytest.mark.skipif(
+        os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
+        reason="requires a live OKFgraph 0.19 `okf serve` owner (annotation note join)",
+    ),
+]
 
 
 @pytest.fixture()

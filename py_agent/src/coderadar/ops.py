@@ -875,19 +875,32 @@ def query(query: str) -> list[dict]:
 
 # ── Embeddings ────────────────────────────────────────────────────────────
 
-# Cached fastembed model for semantic search (lazy-loaded, reused across queries)
+# Native Gemma-2 embedding shim for query-time embedding.
 _EMBED_MODEL = None
 
 
+class _NativeEmbeddingModel:
+    """Query-embedding shim over the Rust embroider stack (no PyTorch)."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+
+    def embed(self, texts):
+        from coderadar._core import embed_query_text
+        from .embedding import embedding_settings
+
+        _configured, dimension = embedding_settings()
+        return [embed_query_text(self.model_name, str(text), dimension)
+                for text in texts]
+
+
 def _embedding_model():
-    """Lazily load and cache the fastembed model (avoid reload per query)."""
+    """Lazily create the native query-embedding shim."""
     global _EMBED_MODEL
     if _EMBED_MODEL is None:
-        from fastembed import TextEmbedding
-
         from coderadar.embedding import embedding_settings
         model_name, _dimension = embedding_settings()
-        _EMBED_MODEL = TextEmbedding(model_name=model_name)
+        _EMBED_MODEL = _NativeEmbeddingModel(model_name)
     return _EMBED_MODEL
 
 
@@ -968,9 +981,10 @@ def compute_embeddings(model_name: str | None = None, batch_size: int = 32,
                        recompute: bool = False) -> dict[str, int]:
     """Compute and store embeddings for all indexable entities.
 
-    Uses fastembed locally; unchanged entities are skipped by keyed content
-    hash (`{model}#pp{version}#{xxh3}` — a model switch or embed-text
-    change retires vectors by missing, never by silent reuse).
+    Uses the native embroider Gemma-2 INT8 stack; unchanged entities are
+    skipped by keyed content hash (`{model}#pp{version}#{blake3}` — a model
+    switch or embed-text change retires vectors by missing, never by silent
+    reuse).
     `model_name` None takes the configured model, which is also what the
     search path loads.
 
@@ -1078,7 +1092,7 @@ def compute_embeddings(model_name: str | None = None, batch_size: int = 32,
 def search_similar(query: str | Sequence[float], top_k: int = 10) -> list[dict]:
     """Semantic search: entities whose embedding is nearest the query.
 
-    `query` is natural language (embedded locally with fastembed; at most
+    `query` is natural language (embedded locally with native Gemma-2; at most
     20 results, and embeddings are computed on first use) or a ready
     embedding vector. Candidates come from the persisted model table, so a
     fresh analyze (empty in-memory vectors) answers without a recompute;
@@ -1095,8 +1109,6 @@ def search_similar(query: str | Sequence[float], top_k: int = 10) -> list[dict]:
     _require_index()
     try:
         embedding = list(next(iter(_embedding_model().embed([query]))))
-    except ImportError:
-        raise MissingDependency("fastembed") from None
     except Exception as e:  # noqa: BLE001 - surfaced as EngineError
         raise EngineError(f"Embedding failed: {e}") from None
 
@@ -1123,7 +1135,7 @@ def search_hybrid(query: str | Sequence[float], top_k: int = 10,
                   query_text: str = "") -> list[dict]:
     """Hybrid keyword+vector search: RRF fusion of BM25 and cosine arms.
 
-    `query` is natural language (embedded locally with fastembed; the same
+    `query` is natural language (embedded locally with native Gemma-2; the same
     text feeds the keyword arm) or a ready embedding vector (then
     `query_text` feeds the keyword arm, and empty text means vector-only
     ranking). Results carry ``score`` (fused RRF — scale-free, ranks are
@@ -1139,8 +1151,6 @@ def search_hybrid(query: str | Sequence[float], top_k: int = 10,
         text = query
         try:
             embedding = list(next(iter(_embedding_model().embed([query]))))
-        except ImportError:
-            raise MissingDependency("fastembed") from None
         except Exception as e:  # noqa: BLE001 - surfaced as EngineError
             raise EngineError(f"Embedding failed: {e}") from None
     else:
@@ -1413,7 +1423,7 @@ def verify_history(from_ts: str | None = None, to_ts: str | None = None,
             "sample with a smaller generations count or a narrower window.")
     g = graph or _graph()
     root = getattr(g, "_root", None) or os.getcwd()
-    db_path = getattr(g, "_db_path", None) or ".coderadar/store/coderadar.db"
+    db_path = getattr(g, "_db_path", None) or ".coderadar/cache/graph.bin"
     db = Path(db_path)
     store = str((Path(root) / db).resolve() if not db.is_absolute() else db.resolve())
     verdicts: dict[str, str] = {}
@@ -3228,7 +3238,7 @@ def changes_between(t1: str, t2: str, scope: str | None = None,
         })
     g = graph or _graph()
     root = getattr(g, "_root", None) or os.getcwd()
-    db_path = getattr(g, "_db_path", None) or ".coderadar/store/coderadar.db"
+    db_path = getattr(g, "_db_path", None) or ".coderadar/cache/graph.bin"
     db = Path(db_path)
     store = str((Path(root) / db).resolve() if not db.is_absolute() else db.resolve())
     counts = {
@@ -3374,7 +3384,7 @@ def store_repair(db_path: str | Path | None = None, delete: bool = False) -> dic
     """
     from pathlib import Path as _Path
 
-    p = _Path(db_path) if db_path else _Path(".coderadar/store/coderadar.db")
+    p = _Path(db_path) if db_path else _Path(".coderadar/cache/graph.bin")
     if not p.exists():
         return {"missing": str(p)}
     if delete:
@@ -3759,7 +3769,7 @@ def status(root: str | Path | None = None) -> dict:
 
     root_path = Path(root or os.getcwd()).resolve()
     config = root_path / ".coderadar.toml"
-    store = root_path / ".coderadar" / "store"
+    store = root_path / ".coderadar" / "cache" / "graph.bin"
     out: dict[str, Any] = {
         "root": str(root_path),
         "config": str(config) if config.exists() else None,

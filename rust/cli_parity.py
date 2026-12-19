@@ -69,7 +69,6 @@ PROBES: dict[str, list[str]] = {
     "explore": ["--query", "Stock"],
     "traverse": ["app.py::Stock.add"],
     "query": ["functions where name == 'total'"],
-    "open-items": [],
     "dead-code": [],
     "get-smells": [],
     "find-clones": [],
@@ -80,11 +79,16 @@ PROBES: dict[str, list[str]] = {
     "as-of": ["--at", "HEAD"],
     "history": ["app.py"],
     "branches": [],
-    "ingest-status": [],
     "diagnose": [],
     "module-children": ["app.py::module"],
     "resolve": ["/health"],
 }
+
+# Phase 3 removed the Macrame commit-time ledger; `ingest-status` remains as
+# an explicit unsupported surface name until Phase 4 removes the command.
+# Annotation ops (`open-items`) require a live OKFgraph owner and are covered
+# by the live bridge E2E instead of this offline fixture harness.
+PHASE3_SKIPPED_PROBES = {"ingest-status", "open-items"}
 
 #: Commands whose text output is compared too. `update-file` writes and
 #: `verify-history` needs a commit-time store, so they are covered by their
@@ -285,7 +289,11 @@ def first_difference(left: object, right: object, path: str = "") -> str | None:
 
 
 def prepare_fixture(binary: str | list[str]) -> tuple[Path | None, list[str]]:
-    """Index the fixture once; return the initialized copy."""
+    """Index the fixture once; return the initialized copy.
+
+    The copy is a one-commit Git repository so the Git-backed history reads
+    (`history`, `as-of --at HEAD`) have a real repository to answer from.
+    """
     problems: list[str] = []
     work = Path(tempfile.mkdtemp(prefix="clI-parity-"))
     target = work / "project"
@@ -294,6 +302,27 @@ def prepare_fixture(binary: str | list[str]) -> tuple[Path | None, list[str]]:
         target,
         ignore=shutil.ignore_patterns(".coderadar", ".coderadar.toml"),
     )
+    for git_args in (
+        ["init", "-q"],
+        ["config", "user.email", "fixture@example.invalid"],
+        ["config", "user.name", "CodeRadar Fixture"],
+        ["add", "."],
+        ["commit", "-q", "-m", "parity fixture"],
+    ):
+        git = subprocess.run(
+            ["git", *git_args],
+            cwd=target,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if git.returncode != 0:
+            problems.append(f"fixture git {git_args[0]} failed: {git.stderr.strip()[:200]}")
+            break
+    if problems:
+        return None, problems
     init = run(binary, ["-C", str(target), "init"], timeout=300)
     if init.returncode != 0:
         problems.append(f"fixture init failed: {init.stderr.strip()[:200]}")
@@ -356,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
             if "--format" not in py_help:
                 continue
             probe = PROBES.get(command)
-            if probe is None:
+            if probe is None or command in PHASE3_SKIPPED_PROBES:
                 continue
             side = Path(tempfile.mkdtemp(prefix=f"parity-{command}-"))
             rust_root = side / "rust"

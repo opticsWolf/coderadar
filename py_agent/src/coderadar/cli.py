@@ -176,15 +176,15 @@ def main(ctx: click.Context, project: str | None):
 def init(path: str, force: bool):
     """Initialize CodeRadar in a project directory.
 
-    Writes .coderadar.toml, creates .coderadar/store/, and runs the first
-    analysis.
+    Writes .coderadar.toml, creates the disposable cache directory, and
+    runs the first analysis.
     """
     from datetime import datetime, timezone
     from pathlib import Path
 
     root = Path(path).resolve()
     coderadar_dir = root / ".coderadar"
-    store_dir = coderadar_dir / "store"
+    cache_dir = coderadar_dir / "cache"
     # The loader reads `.coderadar.toml` at the project root and nothing else.
     # This used to write `.coderadar/config.toml` in a schema no code had ever
     # parsed ([languages], [indexing], [mcp] — none of them exist), so an
@@ -196,9 +196,9 @@ def init(path: str, force: bool):
         console.print("Use --force to re-initialize.")
         return
 
-    # Create directory structure
+    # Create directory structure (runtime cache only; no database file)
     coderadar_dir.mkdir(exist_ok=True)
-    store_dir.mkdir(exist_ok=True)
+    cache_dir.mkdir(exist_ok=True)
 
     # F6/E2: --force on an existing project used to silently overwrite a
     # hand-tuned .coderadar.toml AND re-analyze into the same (possibly
@@ -209,10 +209,10 @@ def init(path: str, force: bool):
         backup.write_text(config_file.read_text(encoding="utf-8"), encoding="utf-8")
         console.print(f"  Backed up existing config to {backup}")
     if force:
-        store_db = store_dir / "coderadar.db"
-        if store_db.exists():
-            store_db.unlink()
-            console.print(f"  Removed existing store {store_db} (fresh ledger)")
+        for name in ("graph.bin", "vectors.bin"):
+            cached = cache_dir / name
+            if cached.exists():
+                cached.unlink()
 
     # Write default config
     config_content = f'''# CodeRadar project configuration
@@ -226,14 +226,15 @@ def init(path: str, force: bool):
 # roots = ["src/", "tests/"]
 exclude = ["**/__pycache__/**", "**/.venv/**", "**/node_modules/**"]
 
-[database]
-path = ".coderadar/store/coderadar.db"
-
 [embedding]
 # Index-time and query-time must name the same model: a dimension mismatch
 # produces confident nonsense rather than an error.
-model = "BAAI/bge-small-en-v1.5"
-dimension = 384
+# CodeRadar's one model: Gemma-2 512d, int8 on CPU (fp16 on CUDA).
+model = "google/embeddinggemma-2"
+dimension = 512
+precision = "int8"
+device = "cpu"
+store = "okfgraph"
 batch_size = 32
 
 [watch]
@@ -252,6 +253,22 @@ min_confidence = 0.3
 [resolution.import_graph]
 max_import_depth = 3
 include_same_package = true
+
+[okfgraph]
+# OKFgraph 0.19.0 bridge. Start the single-writer owner with
+# `okf --db-path okfgraph.db serve`, then set enabled = true.
+enabled = false
+repo_id = "{root.as_posix()}"
+db_path = "okfgraph.db"
+
+[okfgraph.embedding]
+# CodeRadar-owned pins for its own OKFgraph database.
+model = "google/embeddinggemma-2"
+dimension = 512
+precision = "int8"
+device = "cpu"
+preprocess_version = 2
+store = "okfgraph"
 '''
     config_file.write_text(config_content, encoding="utf-8")
 
@@ -268,7 +285,7 @@ include_same_package = true
 
     console.print(f"[green]OK  Initialized CodeRadar in {root}[/green]")
     console.print(f"  Config:    {config_file}")
-    console.print(f"  Store:     {store_dir}")
+    console.print(f"  Cache:     {cache_dir}")
     if gitignore.exists():
         console.print(f"  Gitignore: .coderadar/ added to {gitignore}")
 
@@ -564,7 +581,7 @@ def search_hybrid(query_text: str, top_k: int, fmt: str):
 
 @main.command(name="compute-embeddings")
 @click.option("--model", "model_name", default=None,
-              help="fastembed model (default: [embeddings] model in .coderadar.toml).")
+              help="embedding model (default: [embedding] model in .coderadar.toml).")
 @click.option("--batch-size", default=32, show_default=True)
 @click.option("--recompute", is_flag=True, default=False,
               help="Clear stored vectors first (required for a model switch).")
@@ -837,7 +854,7 @@ def _store_arg(store_path: str | None) -> str | None:
 
     if store_path:
         return str(_Path(store_path).resolve())
-    candidate = _Path.cwd() / ".coderadar" / "store" / "coderadar.db"
+    candidate = _Path.cwd() / ".coderadar" / "cache" / "graph.bin"
     return str(candidate) if candidate.exists() else None
 
 
@@ -1232,7 +1249,7 @@ def status(fmt: str):
     Loads the graph when the project has a store; never indexes.
     """
     _enter_project()
-    _status(fmt, load=(Path(".coderadar") / "store").exists())
+    _status(fmt, load=(Path(".coderadar") / "cache" / "graph.bin").exists())
 
 
 def _status(fmt: str, load: bool) -> None:
@@ -1444,7 +1461,7 @@ def store_repair(db_path: str | None, delete: bool):
     With --delete, removes the store file so the next analyze starts clean.
     """
     (db_path,) = _enter_project(db_path)
-    db_path = db_path or ".coderadar/store/coderadar.db"
+    db_path = db_path or ".coderadar/cache/graph.bin"
     from . import ops, render
     try:
         result = ops.store_repair(db_path, delete=delete)

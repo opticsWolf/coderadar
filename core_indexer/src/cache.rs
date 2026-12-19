@@ -11,7 +11,7 @@
 //! magic            8 bytes  b"CRGRAPH\0"
 //! format_version   u16      1
 //! extractor_version u32
-//! config_fingerprint [u8; 32]  BLAKE3("coderadar.cache.v1" || canonical config)
+//! config_fingerprint [u8; 32]  BLAKE3 derive_key("coderadar.cache.v1", canonical JSON bytes)
 //! payload          postcard-serialized CachePayload
 //! checksum         [u8; 32]  BLAKE3 of every preceding byte
 //! ```
@@ -120,10 +120,28 @@ pub struct CachedFile {
     pub line_count: u64,
 }
 
+/// Framework route node persisted alongside the disposable extraction cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRoute {
+    pub id: String,
+    pub pattern: String,
+    pub file_path: String,
+    pub handler_id: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub framework: String,
+}
+
 /// The postcard payload of `graph.bin`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CachePayload {
     pub files: BTreeMap<ContentKey, CachedFile>,
+    /// Synthetic framework route nodes (Phase 3; absent in older caches).
+    #[serde(default)]
+    pub routes: BTreeMap<String, CachedRoute>,
+    /// Synthetic projection edges as `(source, target)` pairs.
+    #[serde(default)]
+    pub synthetic_edges: std::collections::BTreeSet<(String, String)>,
 }
 
 impl CachePayload {
@@ -228,13 +246,20 @@ fn canonical_json(value: &Value) -> Value {
 }
 
 /// BLAKE3 fingerprint over the active project/resolution/framework config.
+///
+/// Encoding contract: recursively sort every JSON object key (arrays keep
+/// their order), then serialize compactly with `serde_json::to_vec` (UTF-8,
+/// no insignificant whitespace), and hash with `BLAKE3(derive_key(
+/// "coderadar.cache.v1"), canonical_bytes)` (32 bytes, lowercase hex in
+/// fixtures). The empty config case hashes zero bytes.
+pub fn config_fingerprint_bytes(canonical_bytes: &[u8]) -> [u8; 32] {
+    crate::okf::hash::derive_32(crate::okf::hash::CACHE_CONFIG_DOMAIN, canonical_bytes)
+}
+
 pub fn config_fingerprint_for(config: &Value) -> [u8; 32] {
     let canonical = canonical_json(config);
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"coderadar.cache.v1\0");
-    hasher.update(&bytes);
-    *hasher.finalize().as_bytes()
+    config_fingerprint_bytes(&bytes)
 }
 
 /// Fingerprint of the process's currently active configuration.
@@ -749,6 +774,46 @@ mod config_fingerprint_tests {
     }
 
     #[test]
+    fn fingerprint_matches_hash_contract_fixture_cases() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/okf/embeddings/hash_contract.json"
+        ))
+        .expect("hash contract fixture");
+        let cases = fixture["config_fingerprint_cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        for case in cases {
+            let bytes = case["canonical_bytes_utf8"].as_str().unwrap().as_bytes();
+            let want = case["blake3_hex"].as_str().unwrap();
+            let got = crate::okf::hash::hex_lower(&config_fingerprint_bytes(bytes));
+            assert_eq!(got, want, "{}", case["name"]);
+        }
+        // The JSON canonical encoding produces the same bytes as the
+        // fixture's recorded strings for the two JSON cases.
+        let minimal = config_fingerprint_for(&json!({"roots": [], "exclude": []}));
+        assert_eq!(
+            crate::okf::hash::hex_lower(&minimal),
+            "043d9b47412d29e25b78681f86df706262bc8568a42f751a21c78e7b0d2bf887"
+        );
+        let project = config_fingerprint_for(&json!({
+            "exclude": ["**/__pycache__/**"],
+            "roots": ["src", "tests"],
+            "embedding": {
+                "model": "google/embeddinggemma-2",
+                "dimension": 512,
+            },
+        }));
+        assert_eq!(
+            crate::okf::hash::hex_lower(&project),
+            "34a66dbe41446a43afffa346f64b4f2dccf2832de338e1285a69ed0001d518cf"
+        );
+        // Empty config: canonical bytes are empty, not "{}".
+        assert_eq!(
+            crate::okf::hash::hex_lower(&config_fingerprint_bytes(b"")),
+            "1ce2141437173b25b57732c1c7f0e510d65cca4ab9478e36df9d5ef16701aada"
+        );
+    }
+
+    #[test]
     fn root_cache_roundtrips_with_active_fingerprint_and_clears() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = CachePayload::default();
@@ -789,11 +854,21 @@ mod config_fingerprint_tests {
                 line_count: 1,
             },
         );
-        write(dir.path(), &p).unwrap();
-        let loaded = load(dir.path()).expect("matching fingerprint loads");
+        let path = cache_path(dir.path());
+        let fingerprint = config_fingerprint();
+        write_to(
+            &path,
+            &p,
+            fingerprint,
+            EXTRACTOR_VERSION,
+            CACHE_FORMAT_VERSION,
+        )
+        .unwrap();
+        let loaded =
+            load_from(&path, fingerprint, EXTRACTOR_VERSION).expect("matching fingerprint loads");
         assert_eq!(loaded.files.len(), 1);
         clear(dir.path());
-        assert!(load(dir.path()).is_none());
-        assert!(!cache_path(dir.path()).exists());
+        assert!(load_from(&path, fingerprint, EXTRACTOR_VERSION).is_none());
+        assert!(!path.exists());
     }
 }

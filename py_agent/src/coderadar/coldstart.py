@@ -52,20 +52,12 @@ STALENESS_SKIP_DIRS = frozenset(
 
 
 def store_db_path(project_root: Path) -> Path | None:
-    """Where the Macrame store file lives for this project.
+    """Runtime state path for this project: the disposable graph cache.
 
-    Mirrors `store_path_for` (core_indexer/src/lib.rs): an absolute
-    `[database] path` is used as-is, a relative one is root-relative, and
-    the default is `.coderadar/store/coderadar.db`.
+    Legacy `[database] path` is accepted with a deprecation warning and
+    mapped here to `.coderadar/cache/graph.bin`.
     """
-    from .config import load_config
-    try:
-        configured = Path(load_config(project_root).database.path)
-    except Exception:  # noqa: BLE001 - broken config falls back to default path
-        configured = Path(".coderadar/store/coderadar.db")
-    if configured.is_absolute():
-        return configured
-    return project_root / configured
+    return project_root / ".coderadar" / "cache" / "graph.bin"
 
 
 def store_is_fresh(project_root: Path, db_path: Path,

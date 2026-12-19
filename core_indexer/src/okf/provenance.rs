@@ -913,9 +913,7 @@ pub fn capture_post_files(files: &[String]) -> BTreeMap<String, Option<Vec<u8>>>
 /// enabled, a failed recording never erases the applied mutation outcome:
 /// both `provenance_warning` and `provenance_error` carry the explicit
 /// failure string (and the batch remains inspectable via
-/// [`pending_batches`]). `allow_macrame_fallback` is the annotation fallback
-/// flag only. With `[okfgraph]` disabled legacy behavior is unchanged: no
-/// field is added.
+/// [`pending_batches`]). With `[okfgraph]` disabled no field is added.
 pub fn attach_report(
     result: &mut Value,
     outcome: Result<Option<ProvenanceReport>, BridgeError>,

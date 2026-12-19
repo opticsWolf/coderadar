@@ -25,57 +25,14 @@ pub enum RetireScope<'a> {
 }
 
 impl CodeGraph {
-    /// Close removed entities in the persistent ledger and report failures.
-    ///
-    /// Best-effort by design: the projection is the source of truth for
-    /// queries, and a ledger write that fails must not fail the update. It is
-    /// reported, not swallowed. `valid_from` is the retirement stamp — the
-    /// clock on the live path, commit time on the P5 ingest path (DR-41).
-    /// [`Self::retire_in_store_on`] without the warning: close removed
-    /// entities in the ledger and report failures (P5d slice B adds the
-    /// lineage — a branch observation's removed entities retire on that
-    /// branch, through the branch's own act; `None` keeps the trunk's).
-    pub(crate) fn try_retire_in_store_on<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a EntityId>,
-        valid_from: &str,
-        lineage: Option<&str>,
-    ) -> Option<String> {
-        let store = self.store.as_ref()?;
-        let ids: Vec<String> = ids.into_iter().cloned().collect();
-        if ids.is_empty() {
-            return None;
-        }
-        let lineage = lineage.unwrap_or("main");
-        if let Err(e) = store.retire_entities_for_lineage_at(&ids, lineage, valid_from) {
-            return Some(format!(
-                "could not retire {} removed entities: {:?}",
-                ids.len(),
-                e
-            ));
-        }
-        None
-    }
-
-    pub(crate) fn retire_in_store_on<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a EntityId>,
-        valid_from: &str,
-        lineage: Option<&str>,
-    ) {
-        if let Some(message) = self.try_retire_in_store_on(ids, valid_from, lineage) {
-            eprintln!("Warning: {message}");
-        }
-    }
-
     /// Remove all entities belonging to a file from the projection.
     /// Returns set of entity IDs that were removed (for downstream resolution).
     pub fn remove_file_entities(
         &self,
         projection: &mut ProjectedGraph,
         file_path: &str,
-        valid_from: &str,
-        lineage: Option<&str>,
+        _valid_from: &str,
+        _lineage: Option<&str>,
     ) -> BTreeSet<EntityId> {
         let mut removed = BTreeSet::new();
 
@@ -173,7 +130,6 @@ impl CodeGraph {
             projection
                 .synthetic_edges
                 .retain(|(s, t)| !removed.contains(s) && !removed.contains(t));
-            self.retire_in_store_on(removed.iter(), valid_from, lineage);
             return removed;
         }
 
@@ -284,7 +240,6 @@ impl CodeGraph {
             .synthetic_edges
             .retain(|(s, t)| !removed.contains(s) && !removed.contains(t));
 
-        self.retire_in_store_on(removed.iter(), valid_from, lineage);
         removed
     }
 
@@ -322,6 +277,7 @@ impl CodeGraph {
         // would resolve imports to an id that no longer exists.
         super::module_resolution::rebuild_module_path_index(&mut projection);
         self.commit_projection(projection);
+        remove_file_cache(file_path);
         removed.into_iter().collect()
     }
 
@@ -339,8 +295,8 @@ impl CodeGraph {
         units: &[ExtractedUnit],
         file_path: &str,
         language: &Language,
-        valid_from: &str,
-        retire: RetireScope<'_>,
+        _valid_from: &str,
+        _retire: RetireScope<'_>,
     ) -> (usize, usize, Vec<EntityId>, Option<String>) {
         // 1. Collect old entity hashes from projection.
         //    Normalize entity IDs for cross-platform prefix matching.
@@ -854,13 +810,7 @@ impl CodeGraph {
         // - the branch ingest collects `removed_ids` and retires them on
         // its own lineage through the branch sweep; retiring here would
         // close an inherited id's trunk row for a branch-local delete.
-        let retirement_error = match retire {
-            RetireScope::Skip => None,
-            RetireScope::Trunk => self.try_retire_in_store_on(removed_ids.iter(), valid_from, None),
-            RetireScope::Branch(lineage) => {
-                self.try_retire_in_store_on(removed_ids.iter(), valid_from, Some(lineage))
-            }
-        };
+        let retirement_error = None;
 
         (inserted, removed, removed_ids.clone(), retirement_error)
     }
@@ -913,10 +863,11 @@ impl CodeGraph {
         // two generations and let the diff's close and the flush's open
         // disagree about the instant.
         let observed_at = crate::storage::now_iso8601();
-        let lineage = match self.store.as_ref() {
-            Some(store) => store.observation_lineage(observation.lineage),
-            None => "main".to_string(),
-        };
+        let lineage = observation
+            .lineage
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("main")
+            .to_string();
         // F14: mint the SAME form `analyze` writes (project-relative dot
         // prefix, native separators) — not `normalize_path_str`'s
         // forward-slash form, which forked every updated entity's id.
@@ -958,39 +909,11 @@ impl CodeGraph {
             None => std::fs::read_to_string(&disk_path)
                 .map_err(|e| format!("Failed to read file: {e}"))?,
         };
-        let source_hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(source.as_bytes()));
+        let source_hash = crate::okf::hash::file_hash_hex(source.as_bytes());
 
-        // §1.9 put-then-assert: the file's bytes hit the blob store BEFORE
-        // the v2 flush below asserts any digest (same ordering guarantee
-        // as the analyze path; degrade-with-eprintln on put failure).
-        let mut digests = crate::storage::SourceBlobDigests::new();
-        // Per-file report fields (0/1 + bytes); cumulative counters update
-        // inside `put_source_blob` regardless.
-        let (mut blob_stored, mut blob_oversize, mut blob_excluded, mut blob_bytes) =
-            (0u64, 0u64, 0u64, 0u64);
-        let mut blob_error: Option<String> = None;
-        if let Some(ref store) = self.store {
-            match store.put_source_blob(file_path, source.as_bytes()) {
-                Ok(crate::storage::BlobOutcome::Stored { digest, bytes }) => {
-                    digests.insert(file_path.to_string(), digest);
-                    blob_stored = 1;
-                    blob_bytes = bytes;
-                }
-                Ok(crate::storage::BlobOutcome::SkippedOversize { .. }) => {
-                    blob_oversize = 1;
-                }
-                Ok(crate::storage::BlobOutcome::SkippedExcluded) => {
-                    blob_excluded = 1;
-                }
-                Ok(crate::storage::BlobOutcome::Disabled) => {}
-                Err(e) => {
-                    blob_error = Some(format!("source blob put failed for {file_path}: {e:?}"));
-                    eprintln!(
-                        "[diag] blob put failed for {file_path}: {e:?} — continuing without blob"
-                    );
-                }
-            }
-        }
+        // Per-file report fields (0/1 + bytes); no blob store exists in Phase 3.
+        let (blob_stored, blob_oversize, blob_excluded, blob_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let blob_error: Option<String> = None;
 
         // Phase 1-2: Parse and extract
         let mut parser = tree_sitter::Parser::new();
@@ -1017,7 +940,7 @@ impl CodeGraph {
         let before = self.snapshot();
         let epoch_before = self.epoch();
         let mut projection = (*before).clone();
-        let (new_count, removed_count, _removed_ids, retirement_error) = self.apply_diff_update(
+        let (new_count, removed_count, _removed_ids, _retirement_error) = self.apply_diff_update(
             &mut projection,
             &units,
             file_path,
@@ -1042,79 +965,10 @@ impl CodeGraph {
         // the instantiation index rebuilds on current data.
         self.resolve_instantiations(&mut projection);
         self.resolve_references(&mut projection);
-        let mut persistence_errors: Vec<String> = Vec::new();
-        if let Some(error) = retirement_error {
-            persistence_errors.push(format!("retire removed entities: {error}"));
-        }
-        // Phase 4b (v0.8 P1): flush concept JSON v2 for this file AFTER the
-        // scoped cascade and BEFORE scoped edges (FK REFERENCES order) — v2
-        // concepts carry post-resolution state (e.g. `resolved_calls`) that
-        // cold start parses back. Replaces the old pre-cascade v1
-        // `persist_entities` flush.
-        if let Some(ref store) = self.store {
-            // P5d: the whole flush takes the observation's one instant —
-            // the unstamped builder reads the clock again, which would open
-            // the entity rows milliseconds after the spine and split one
-            // observed event into two generations.
-            let mut v2 = crate::storage::build_v2_concepts_for_file_at(
-                &projection,
-                file_path,
-                &digests,
-                &observed_at,
-            );
-            // P3 (DR-38): content-version spine for this file, appended
-            // to the SAME bulk — one flush, one commit, one generation
-            // (P1 `recorded_generations` counts DISTINCT `recorded_at`
-            // per commit). Concepts first is FK order; a spine-compute
-            // failure is loud but must not fail the entity flush.
-            if let Some(digest) = digests.get(file_path) {
-                match store.spine_upserts_for(
-                    &[(format!("{file_path}::module"), digest.clone())],
-                    &observed_at,
-                ) {
-                    Ok(extra) => v2.extend(extra),
-                    Err(e) => persistence_errors
-                        .push(format!("spine computation failed for {file_path}: {e:?}")),
-                }
-            }
-            // P5d (INV-17): every content row of an observation write says
-            // where it came from, then the store records how far ahead the
-            // recorded axis now sits (H-26's seed). A branch observation
-            // moves onto the branch's own row space (its mints as W1, the
-            // inherited ids as overlay versions) — Macrame's route reads the
-            // branch name, so the whole flush is retagged before the bulk.
-            crate::storage::tag_observation_rows(&mut v2, observation);
-            if lineage != "main" {
-                match macrame::BranchId::new(&lineage) {
-                    Ok(branch) => {
-                        v2 = v2
-                            .into_iter()
-                            .map(|row| row.on_branch(branch.clone()))
-                            .collect();
-                    }
-                    Err(e) => persistence_errors.push(format!(
-                        "observation lineage {lineage:?} is not a branch id: {e:?}"
-                    )),
-                }
-            }
-            if let Err(e) = store.upsert_concepts_bulk(&v2) {
-                persistence_errors.push(format!("concept flush failed for {file_path}: {e:?}"));
-            } else if let Err(e) = store.record_observation_instant(&lineage, &observed_at) {
-                persistence_errors.push(format!("observation mark failed for {file_path}: {e:?}"));
-            }
-        }
-        // Scoped: an edit to one file must not re-assert the project's whole
-        // edge set (plan §1.2). Branches persist no edges (P5a.4, the same
-        // rule the commit ingest keeps): a branch-local relation is not the
-        // trunk's, and the ownership question is deferred, not smuggled.
-        if lineage == "main" {
-            if let Err(e) = self.persist_edges_scoped(&projection, Some(file_path)) {
-                persistence_errors.push(format!(
-                    "scoped edge persistence failed for {file_path}: {e:?}"
-                ));
-            }
-        }
+        let persistence_errors: Vec<String> = Vec::new();
+        let _ = &lineage;
         self.commit_projection(projection);
+        update_file_cache(file_path, &source, &units, &lang);
 
         // Track affected files (this file + any callers)
         let mut affected_files = vec![file_path.to_string()];
@@ -1359,5 +1213,66 @@ impl CodeGraph {
             .entry(PathBuf::from(normalize_path_str(file_path)))
             .or_default()
             .push(module_id);
+    }
+}
+
+/// Update the disposable `.coderadar/cache/graph.bin` entry for one live file.
+/// Best-effort: the cache is never allowed to fail a live update.
+fn update_file_cache(file_path: &str, source: &str, units: &[ExtractedUnit], language: &Language) {
+    let root = crate::indexed_root();
+    if !root.is_dir() {
+        return;
+    }
+    let rel = crate::git_graph::normalize_rel(std::path::Path::new(file_path));
+    let mut payload = crate::cache::load(&root).unwrap_or_default();
+    payload
+        .files
+        .retain(|_, entry| entry.path != rel && entry.path != file_path);
+    let key = match crate::git_history::GitHistory::open(&root) {
+        Ok(hist) => {
+            match gix::objs::compute_hash(
+                hist.repo().object_hash(),
+                gix::objs::Kind::Blob,
+                source.as_bytes(),
+            ) {
+                Ok(oid) => crate::cache::ContentKey::git(oid.to_string(), rel.clone()),
+                Err(_) => return,
+            }
+        }
+        Err(_) => crate::cache::ContentKey::non_git(
+            crate::git_graph::blake3_hex(source.as_bytes()),
+            rel.clone(),
+        ),
+    };
+    let fragment = CodeGraph::build_fragment(units, file_path, language);
+    payload.insert(
+        key,
+        crate::cache::CachedFile {
+            path: rel,
+            fragment,
+            digest: crate::git_history::sha256_hex(source.as_bytes()),
+            size_bytes: source.len() as u64,
+            line_count: crate::git_graph::line_count_of(source.as_bytes()),
+        },
+    );
+    let _ = crate::cache::write(&root, &payload);
+}
+
+/// Drop a deleted file's disposable cache entries.
+fn remove_file_cache(file_path: &str) {
+    let root = crate::indexed_root();
+    if !root.is_dir() {
+        return;
+    }
+    let rel = crate::git_graph::normalize_rel(std::path::Path::new(file_path));
+    let Some(mut payload) = crate::cache::load(&root) else {
+        return;
+    };
+    let before = payload.files.len();
+    payload
+        .files
+        .retain(|_, entry| entry.path != rel && entry.path != file_path);
+    if payload.files.len() != before {
+        let _ = crate::cache::write(&root, &payload);
     }
 }

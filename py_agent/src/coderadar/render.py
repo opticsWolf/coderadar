@@ -781,11 +781,11 @@ def search_hybrid(query: str, results: list[dict]) -> str:
 
 
 def fastembed_missing(compute: str = "`coderadar_compute_embeddings`") -> str:
-    """Missing-dependency notice (MCP tool name by default, CLI spelling
-    at the CLI call site)."""
+    """Native-model notice; legacy name kept for surface compatibility."""
     return (
-        "Semantic search requires `fastembed` to be installed. "
-        "Run: pip install fastembed\n"
+        "Semantic search requires the native Gemma-2 INT8 embedding model "
+        "(google/embeddinggemma-2, 512d). Ensure the model artifact is cached "
+        "or fetchable.\n"
         f"Then run {compute} to index all entities."
     )
 

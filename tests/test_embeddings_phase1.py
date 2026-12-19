@@ -8,6 +8,8 @@ signature+docstring; enumeration is exact-count (no silent 10k cap).
 
 from __future__ import annotations
 
+import os
+
 import coderadar
 import pytest
 from coderadar import _core, ops
@@ -27,8 +29,9 @@ except ImportError:  # pragma: no cover
 pytestmark = [
     pytest.mark.skipif(not _CORE, reason="Rust _core extension not built"),
     pytest.mark.skipif(
-        __import__("importlib").util.find_spec("fastembed") is None,
-        reason="fastembed not installed"),
+        os.environ.get("CODERADAR_REAL_MODEL_TESTS") != "1",
+        reason="real Gemma-2 model artifact tests are opt-in (CODERADAR_REAL_MODEL_TESTS=1)",
+    ),
 ]
 
 
@@ -38,8 +41,12 @@ def tiny(tmp_path, monkeypatch):
     (tmp_path / "a.py").write_bytes(
         b'def alpha():\n    """Compute the alpha."""\n    return 1\n\n'
         b'def beta():\n    return 2\n')
-    coderadar.analyze(".", create_store=True)
-    return tmp_path
+    _core.set_config({"embedding": {"store": "local"}})
+    try:
+        coderadar.analyze(".", create_store=True)
+        yield tmp_path
+    finally:
+        _core.set_config({})
 
 
 class TestEmbedWhat:
@@ -79,7 +86,7 @@ class TestKeyedDedup:
         # Stage a legacy vector: right width (passes the dim gate), bare key.
         _core.clear_all_embeddings()
         _core.set_embeddings_bulk(
-            [("a.py::alpha", [0.1] * 384, "barelegacyhash")])
+            [("a.py::alpha", [0.1] * 512, "barelegacyhash")])
         regen = ops.compute_embeddings()
         assert regen["generated"] >= 1
         key_after = _core.lookup_entity("a.py::alpha")["embedding_hash"]
@@ -189,7 +196,7 @@ class TestRehydrate:
         # wipe stored hashes (gate annotations exclude derived state) —
         # so a cold load restores them and rehydrate refills the vecs.
         coderadar.analyze(".", create_store=True)
-        coderadar.load(str(tiny / ".coderadar" / "store" / "coderadar.db"), ".")
+        coderadar.load(str(tiny / ".coderadar" / "cache" / "graph.bin"), ".")
         assert _core.lookup_entity("a.py::alpha")["embedding_hash"]
         assert not _core.lookup_entity("a.py::alpha").get("has_embedding")
         rep = _core.rehydrate_embeddings(model)

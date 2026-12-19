@@ -548,7 +548,9 @@ pub fn query_usage() -> Result<String, String> {
 /// `fastembed_missing` (`render.py:783`).
 pub fn fastembed_missing(compute: String) -> Result<String, String> {
     Ok(format!(
-        "Semantic search requires `fastembed` to be installed. Run: pip install fastembed\nThen run {compute} to index all entities."
+        "Semantic search requires the native Gemma-2 INT8 embedding model \
+         (google/embeddinggemma-2, 512d). Ensure the model artifact is cached \
+         or fetchable.\nThen run {compute} to index all entities."
     ))
 }
 

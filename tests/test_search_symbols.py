@@ -1,9 +1,10 @@
-"""FTS5 keyword search E2E (plan §1.10, DR-34).
+"""In-memory BM25 keyword search E2E (Phase 3 lexical replacement).
 
-`ops.search_symbols` over a real analyzed+stored project: ranking pins,
+`ops.search_symbols` over a real analyzed project: ranking pins,
 order-determinism (same query twice, byte-identical), the `[]`/error
-edges, hostile-input safety, and the 1s latency gate (DR-33 lesson: catch
-pathological, never flake — FTS answers in ms at this scale).
+edges, hostile-input safety, storeless operation from the loaded projection,
+and the 1s latency gate (DR-33 lesson: catch pathological, never flake —
+BM25 answers in ms at this scale).
 """
 
 from __future__ import annotations
@@ -139,24 +140,30 @@ class TestEdges:
         assert "watch.py::start_watcher" in ids
         assert "svc.py::authenticate" in ids
 
-    def test_storeless_is_invalid_request(self, storeless_project):
-        with pytest.raises(ops.InvalidRequest, match="stored graph"):
-            ops.search_symbols("token")
+    def test_storeless_searches_from_loaded_projection(self, storeless_project):
+        hits = ops.search_symbols("token")
+        assert hits and hits[0]["id"] == "svc.py::authenticate", hits
 
     def test_no_graph_is_no_index(self, tmp_path):
         # GLOBAL_GRAPH is process-global, so the unloaded state needs a
         # fresh interpreter (same fresh-process pattern as determinism).
+        import os
         import subprocess
         import sys
+        from pathlib import Path
 
         probe = (
             "import os; os.chdir({work!r}); "
             "from coderadar import ops; "
             "ops.search_symbols('token')"
         )
+        env = os.environ.copy()
+        source = str(Path(__file__).resolve().parents[1] / "py_agent" / "src")
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = source if not existing else source + os.pathsep + existing
         proc = subprocess.run(
             [sys.executable, "-c", probe.format(work=str(tmp_path))],
-            capture_output=True, text=True, cwd=str(tmp_path),
+            capture_output=True, text=True, cwd=str(tmp_path), env=env,
             check=False,  # failure is the assertion (nonzero + NoIndex)
         )
         assert proc.returncode != 0

@@ -343,9 +343,10 @@ fn short_entity_name(id: &str) -> String {
     id.rsplit("::").next().unwrap_or(id).to_string()
 }
 
-/// xxh3_64 hex digest of a byte slice (used for stale-write rejection).
+/// BLAKE3 file-state digest (`coderadar.file.v1`) of a byte slice, used for
+/// stale-write rejection (plan §4.3).
 fn span_hash(bytes: &[u8]) -> String {
-    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
+    crate::okf::hash::file_hash_hex(bytes)
 }
 
 /// Hash the content of `bytes` within `span` (clamped to bounds).

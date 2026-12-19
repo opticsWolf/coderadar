@@ -146,7 +146,13 @@ def main(argv: list[str] | None = None) -> int:
     check("--version", version.returncode == 0 and version.stdout.startswith("coderadar "), version.stdout.strip() or version.stderr.strip()[:120])
 
     init = run(binary, project, ["init"])
-    check("init", init.returncode == 0 and (project / ".coderadar" / "store").exists(), init.stderr.strip()[:160])
+    cache_file = project / ".coderadar" / "cache" / "graph.bin"
+    legacy_store = project / ".coderadar" / "store" / "coderadar.db"
+    check(
+        "init",
+        init.returncode == 0 and cache_file.exists() and not legacy_store.exists(),
+        init.stderr.strip()[:160],
+    )
 
     status = run(binary, project, ["status", "--format", "json"])
     loaded = False

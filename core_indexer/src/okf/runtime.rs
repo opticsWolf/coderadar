@@ -109,10 +109,11 @@ pub fn bridge_with_transport(
     OkfBridge::with_transport(repo, transport)
 }
 
-/// Derive a project root from a store path (`<root>/.coderadar/store/*.db`).
+/// Derive a project root from a runtime path (`<root>/.coderadar/cache/graph.bin`
+/// or the legacy `<root>/.coderadar/store/*.db`).
 pub fn root_from_store_path(store_path: &Path) -> Option<PathBuf> {
     let store_dir = store_path.parent()?;
-    if store_dir.file_name()? != "store" {
+    if !matches!(store_dir.file_name()?.to_str()?, "store" | "cache") {
         return None;
     }
     let marker = store_dir.parent()?;
@@ -191,8 +192,10 @@ mod tests {
     #[test]
     fn derives_root_from_default_store_layout() {
         let root = Path::new("/work/app");
-        let store = root.join(".coderadar").join("store").join("coderadar.db");
-        assert_eq!(root_from_store_path(&store), Some(root.to_path_buf()));
+        let cache = root.join(".coderadar").join("cache").join("graph.bin");
+        assert_eq!(root_from_store_path(&cache), Some(root.to_path_buf()));
+        let legacy = root.join(".coderadar").join("store").join("coderadar.db");
+        assert_eq!(root_from_store_path(&legacy), Some(root.to_path_buf()));
         assert_eq!(root_from_store_path(Path::new("/work/app/other.db")), None);
     }
 }

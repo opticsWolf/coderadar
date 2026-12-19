@@ -422,9 +422,7 @@ fn lookup_entities_at_inner(
             valid,
         );
     }
-    let store = crate::state::store()?;
     core_indexer::api::lookup_at(
-        &store,
         &entity_ids,
         &timestamp,
         &branch,
@@ -515,9 +513,7 @@ fn entity_source_ref_at_inner(
             valid,
         )?
     } else {
-        let store = crate::state::store()?;
         core_indexer::api::source_refs_at(
-            &store,
             std::slice::from_ref(&entity_id),
             &timestamp,
             &branch,
@@ -1979,8 +1975,7 @@ fn apply_plan_op(py: Python<'_>, id: String) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(name = "open_items_op", signature = (scope=None))]
 fn open_items_op(py: Python<'_>, scope: Option<String>) -> PyResult<Py<PyAny>> {
-    let store = crate::state::store().map_err(error)?;
-    let items = core_indexer::okf::annotations::open_items(&store, scope.as_deref())
+    let items = core_indexer::okf::annotations::open_items(scope.as_deref())
         .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let rows = serde_json::to_value(items)
@@ -1992,10 +1987,9 @@ fn open_items_op(py: Python<'_>, scope: Option<String>) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(name = "ingest_status_op", signature = ())]
 fn ingest_status_op(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let store = crate::state::store().map_err(error)?;
     value_result(
         py,
-        core_indexer::api::ingest_status(&store).map_err(|e| format!("EngineError: {e:?}")),
+        core_indexer::api::ingest_status().map_err(|e| format!("EngineError: {e:?}")),
     )
 }
 
@@ -2055,8 +2049,7 @@ fn call_sites_op(py: Python<'_>, entity_id: String) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(name = "export_annotations_op", signature = (path=None))]
 fn export_annotations_op(py: Python<'_>, path: Option<String>) -> PyResult<Py<PyAny>> {
-    let store = crate::state::store().map_err(error)?;
-    let document = core_indexer::okf::annotations::export_all(&store)
+    let document = core_indexer::okf::annotations::export_all()
         .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let value = serde_json::to_value(document)
@@ -2147,8 +2140,7 @@ fn import_annotations_op(
             .map_err(|e| e.to_string())
             .map_err(error)?,
     };
-    let store = crate::state::store().map_err(error)?;
-    let report = core_indexer::okf::annotations::import_all(&store, &payload, &on_conflict)
+    let report = core_indexer::okf::annotations::import_all(&payload, &on_conflict)
         .map_err(|e| e.to_error_string())
         .map_err(error)?;
     let rows = serde_json::to_value(report)
@@ -2607,11 +2599,16 @@ fn plan_query_op(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
     value_result(py, Ok(core_indexer::api::plan_query(text)))
 }
 
-/// DR-11 preprocessing version shared with the Python facade.
 #[pyfunction]
 #[pyo3(name = "embed_preprocess_version")]
 fn embed_preprocess_version() -> u32 {
     core_indexer::api::EMBED_PREPROCESS_VERSION
+}
+
+#[pyfunction]
+#[pyo3(name = "embed_query_text", signature = (model, text, dimension=512))]
+fn embed_query_text_py(model: &str, text: &str, dimension: usize) -> PyResult<Vec<f64>> {
+    core_indexer::api::embed_query_text(model, text, dimension).map_err(PyRuntimeError::new_err)
 }
 
 /// The embedded text for one entity row (JSON in, text out).
@@ -2636,7 +2633,7 @@ fn stored_key_model_op(stored_hash: &str) -> Option<String> {
     core_indexer::api::stored_key_model(stored_hash)
 }
 
-/// xxHash3-64 of bytes, as the 16-digit hex the Python xxhash package prints.
+/// BLAKE3 `coderadar.embed_body.v1` digest of bytes, lowercase 64-char hex.
 #[pyfunction]
 #[pyo3(name = "content_hash")]
 fn content_hash_op(data: &[u8]) -> String {
@@ -2647,7 +2644,7 @@ fn content_hash_op(data: &[u8]) -> String {
 #[pyfunction]
 #[pyo3(
     name = "embedding_batch",
-    signature = (model, ids, bodies, hashes, batch_size=32, dimension=384,
+    signature = (model, ids, bodies, hashes, batch_size=32, dimension=512,
                  max_body_tokens=2000, deterministic=false)
 )]
 #[expect(
@@ -3085,6 +3082,7 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graphrag_build_context_op, m)?)?;
     m.add_function(wrap_pyfunction!(graphrag_execute_op, m)?)?;
     m.add_function(wrap_pyfunction!(embed_preprocess_version, m)?)?;
+    m.add_function(wrap_pyfunction!(embed_query_text_py, m)?)?;
     m.add_function(wrap_pyfunction!(embed_body_op, m)?)?;
     m.add_function(wrap_pyfunction!(embed_cache_key_op, m)?)?;
     m.add_function(wrap_pyfunction!(stored_key_model_op, m)?)?;

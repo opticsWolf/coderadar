@@ -1,9 +1,10 @@
 """Cold-start staleness helpers through the Rust bridge (G4 unit).
 
-Mirrors `py_agent/src/coderadar/coldstart.py`: the store path honours
-`[database] path` (absolute or root-relative), freshness is an mtime
-comparison with a grace period, and the walk reuses the engine's exclusion
-rules so a build directory can never make a store look stale.
+Mirrors `py_agent/src/coderadar/coldstart.py`: the runtime cache path is the
+disposable `.coderadar/cache/graph.bin` (legacy `[database] path` maps there
+with a deprecation warning), freshness is an mtime comparison with a grace
+period, and the walk reuses the engine's exclusion rules so a build directory
+can never make the cache look stale.
 """
 
 from __future__ import annotations
@@ -24,38 +25,38 @@ def coldstart():
 def indexed_tree(root):
     (root / "app.py").write_text("x = 1\n", encoding="utf-8")
     (root / "note.txt").write_text("not code\n", encoding="utf-8")
-    store = root / ".coderadar" / "store" / "coderadar.db"
+    store = root / ".coderadar" / "cache" / "graph.bin"
     store.parent.mkdir(parents=True)
     store.write_text("", encoding="utf-8")
     return store
 
 
-def test_store_path_defaults_to_the_marker_layout(tmp_path):
+def test_store_path_defaults_to_the_cache_layout(tmp_path):
     module = coldstart()
-    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "store" / "coderadar.db"
+    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "cache" / "graph.bin"
 
 
-def test_store_path_follows_a_relative_database_path(tmp_path):
+def test_store_path_maps_a_relative_database_path_to_the_cache(tmp_path):
     module = coldstart()
     (tmp_path / ".coderadar.toml").write_text(
         '[database]\npath = "build/radar.db"\n', encoding="utf-8"
     )
-    assert module.store_db_path(tmp_path) == tmp_path / "build" / "radar.db"
+    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "cache" / "graph.bin"
 
 
-def test_store_path_keeps_an_absolute_database_path(tmp_path):
+def test_store_path_maps_an_absolute_database_path_to_the_cache(tmp_path):
     module = coldstart()
     absolute = tmp_path / "elsewhere" / "radar.db"
     (tmp_path / ".coderadar.toml").write_text(
         f'[database]\npath = "{absolute.as_posix()}"\n', encoding="utf-8"
     )
-    assert module.store_db_path(tmp_path) == absolute
+    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "cache" / "graph.bin"
 
 
 def test_a_broken_config_falls_back_to_the_default_path(tmp_path):
     module = coldstart()
     (tmp_path / ".coderadar.toml").write_text("[database\npath = ", encoding="utf-8")
-    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "store" / "coderadar.db"
+    assert module.store_db_path(tmp_path) == tmp_path / ".coderadar" / "cache" / "graph.bin"
 
 
 def test_a_store_newer_than_the_tree_is_fresh(tmp_path):

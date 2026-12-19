@@ -14,7 +14,6 @@
 
 use fancy_regex::Regex;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Component, MAIN_SEPARATOR, Path};
 use std::sync::OnceLock;
 
@@ -51,10 +50,6 @@ pub fn project_root() -> Option<std::path::PathBuf> {
 pub fn git_history_project() -> Option<std::path::PathBuf> {
     let root = project_root()?;
     if !core_indexer::git_graph::is_git_root(&root) {
-        return None;
-    }
-    let store = crate::state::store().ok();
-    if core_indexer::git_graph::store_has_commit_history(store.as_ref()) {
         return None;
     }
     Some(root)
@@ -275,16 +270,11 @@ pub fn search_symbols(query: String, top_k: i64, raw: bool) -> Result<Vec<Value>
         return Ok(Vec::new());
     }
     let snap = graph()?;
-    // `raw` selects FTS5 power syntax in the Python engine; the Rust facade
-    // uses the same ranked token matcher as `search` (escaped by design).
-    let _ = raw;
-    let hits = core_indexer::api::search(&snap, &query, top_k.clamp(1, 50) as usize, None)?;
+    let top_k = top_k.clamp(1, 50) as usize;
+    let hits = core_indexer::lexical::LexicalIndex::build(&snap).search(&query, top_k, raw);
     Ok(hits
         .into_iter()
-        .enumerate()
-        .map(|(i, hit)| {
-            json!({"id": hit.get("id").cloned().unwrap_or(Value::Null), "rank": -(i as i64) - 1})
-        })
+        .map(|(id, rank)| json!({"id": id, "rank": rank}))
         .collect())
 }
 
@@ -700,13 +690,6 @@ pub fn canonical_file_path(file_path: String) -> Result<String, String> {
 
 const NO_GRAPH_ENGINE: &str = "EngineError: No graph loaded — run coderadar init first";
 
-fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn valid_stamp(value: &str) -> bool {
     let b = value.as_bytes();
     if b.len() != 27 {
@@ -732,32 +715,7 @@ fn valid_stamp(value: &str) -> bool {
 
 /// Port of `blob_get` (`py_agent/src/coderadar/ops.py:618`).
 pub fn blob_get(digest: String) -> Result<Option<Value>, String> {
-    if !valid_digest(&digest) {
-        return Err(format!(
-            "InvalidRequest: malformed blob digest {:?}: expected 64 lowercase hex characters",
-            digest
-        ));
-    }
-    if !backend_loaded() {
-        return Err(NO_GRAPH_ENGINE.to_string());
-    }
-    match crate::state::store() {
-        Ok(store) => {
-            if let Some(value) = core_indexer::api::blob_get(&store, &digest)? {
-                return Ok(Some(value));
-            }
-        }
-        Err(error) => {
-            if let Some(bytes) = core_indexer::git_graph::cached_blob(&digest) {
-                return Ok(Some(json!({"$bytes": bytes})));
-            }
-            return Err(error);
-        }
-    }
-    if let Some(bytes) = core_indexer::git_graph::cached_blob(&digest) {
-        return Ok(Some(json!({"$bytes": bytes})));
-    }
-    Ok(None)
+    core_indexer::api::blob_get(&digest)
 }
 
 /// `[retention] archive_after_days` → canonical cutoff stamp.
@@ -784,8 +742,7 @@ pub fn archive(cutoff: Option<String>) -> Result<Value, String> {
     if !backend_loaded() {
         return Err(NO_GRAPH_ENGINE.to_string());
     }
-    let store = crate::state::store()?;
-    core_indexer::api::archive(&store, &cutoff)
+    core_indexer::api::archive(&cutoff)
 }
 
 /// Line-numbered source for one entity, read from the indexed root.
@@ -1429,132 +1386,13 @@ fn py_str_clone(value: &Value) -> String {
     }
 }
 
-fn round_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let frac = value - floor;
-    if frac > 0.5 {
-        floor + 1.0
-    } else if frac < 0.5 || (floor as i64) % 2 == 0 {
-        floor
-    } else {
-        floor + 1.0
-    }
-}
-
-fn round2_even(value: f64) -> f64 {
-    round_even(value * 100.0) / 100.0
-}
-
-fn sample_generations(stamps: &[String], n: i64) -> Vec<String> {
-    if n <= 0 || stamps.len() as i64 <= n {
-        return stamps.to_vec();
-    }
-    if n == 1 {
-        return vec![stamps[stamps.len() - 1].clone()];
-    }
-    let step = (stamps.len() - 1) as f64 / (n - 1) as f64;
-    let mut picked = std::collections::BTreeSet::new();
-    picked.insert(0usize);
-    picked.insert(stamps.len() - 1);
-    for i in 0..n {
-        picked.insert(round_even(i as f64 * step) as usize);
-    }
-    picked
-        .into_iter()
-        .filter_map(|i| stamps.get(i).cloned())
-        .collect()
-}
-
-fn fold_store_path() -> (String, String) {
-    let root_buf = crate::state::root().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let root_abs = std::fs::canonicalize(&root_buf).unwrap_or_else(|_| {
-        if root_buf.is_absolute() {
-            root_buf.clone()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(&root_buf))
-                .unwrap_or_else(|_| root_buf.clone())
-        }
-    });
-    let root = core_indexer::fs::strip_verbatim_prefix(root_abs)
-        .to_string_lossy()
-        .to_string();
-    let db_buf = crate::state::store_path().unwrap_or_else(|| {
-        root_buf
-            .join(".coderadar")
-            .join("store")
-            .join("coderadar.db")
-    });
-    let db_abs = std::fs::canonicalize(&db_buf).unwrap_or_else(|_| {
-        if db_buf.is_absolute() {
-            db_buf.clone()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(&db_buf))
-                .unwrap_or_else(|_| db_buf.clone())
-        }
-    });
-    let store = core_indexer::fs::strip_verbatim_prefix(db_abs)
-        .to_string_lossy()
-        .to_string();
-    (root, store)
-}
-
-fn get_str(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(str::to_string)
-}
-
-fn get_bool(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn get_u64(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
-}
-
-fn span_of(entry: &Value) -> Option<Value> {
-    match (get_u64(entry, "start_line"), get_u64(entry, "end_line")) {
-        (Some(start), Some(end)) => Some(json!([start, end])),
-        _ => None,
-    }
-}
-
-fn hex_of(value: Option<u64>) -> Value {
-    value
-        .map(|v| json!(format!("{v:x}")))
-        .unwrap_or(Value::Null)
-}
-
-fn side_entry(raws: &[String], hashes: &Value) -> Option<Value> {
-    let found: Vec<(String, Value)> = raws
-        .iter()
-        .filter_map(|raw| {
-            hashes
-                .get(raw)
-                .filter(|v| !v.is_null())
-                .cloned()
-                .map(|entry| (raw.clone(), entry))
-        })
-        .collect();
-    if found.is_empty() {
-        return None;
-    }
-    for (raw, entry) in &found {
-        if get_str(entry, "id").as_deref() == Some(raw.as_str()) {
-            return Some(entry.clone());
-        }
-    }
-    Some(found[0].1.clone())
-}
-
 // ── Unit 7: temporal reads (gated surface) ────────────────────────────────
 
 /// Port of `branches` (`py_agent/src/coderadar/ops.py:1199`).
 pub fn branches(graph_arg: Option<Value>) -> Result<Vec<Value>, String> {
     require_index()?;
     let _ = graph_arg;
-    let store = crate::state::store()?;
-    core_indexer::api::branches(&store)
+    core_indexer::api::branches()
 }
 
 /// Port of `as_of` (`py_agent/src/coderadar/ops.py:1219`).
@@ -1612,49 +1450,7 @@ pub fn as_of(
             valid,
         );
     }
-    let store = crate::state::store()?;
-    let batch = core_indexer::api::lookup_at(
-        &store,
-        &names,
-        &timestamp,
-        &branch,
-        strict,
-        at.as_deref(),
-        valid,
-    )?;
-    let stamp = if at.is_some() {
-        String::new()
-    } else {
-        core_indexer::api::normalize_timestamp(&timestamp)?
-    };
-    let fold_ts = batch
-        .get("fold_ts")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| stamp.clone());
-    let mut entities = Map::new();
-    if let Some(found) = batch.get("entities").and_then(Value::as_object) {
-        for name in &names {
-            entities.insert(
-                name.clone(),
-                found.get(name).cloned().unwrap_or(Value::Null),
-            );
-        }
-    }
-    Ok(json!({
-        "timestamp": stamp,
-        "fold_ts": fold_ts,
-        "names": names,
-        "entities": entities,
-        "predates_recorded_history": get_bool(&batch, "predates_recorded_history"),
-        "basis": batch.get("basis").cloned().unwrap_or(json!("recorded")),
-        "horizon": batch.get("horizon").cloned().unwrap_or(Value::Null),
-        "commit": batch.get("sha").cloned().unwrap_or(Value::Null),
-        "dirty_at_commit": batch.get("dirty_at_commit").cloned().unwrap_or(json!([])),
-        "address": get_bool(&batch, "address"),
-        "parent_drift": batch.get("parent_drift").and_then(Value::as_u64).unwrap_or(0),
-    }))
+    core_indexer::api::lookup_at(&names, &timestamp, &branch, strict, at.as_deref(), valid)
 }
 
 /// Port of `verify_history` (`py_agent/src/coderadar/ops.py:1343`).
@@ -1663,17 +1459,16 @@ pub fn as_of(
     reason = "the Python API has these keyword parameters"
 )]
 pub fn verify_history(
-    from_ts: Option<String>,
-    to_ts: Option<String>,
+    _from_ts: Option<String>,
+    _to_ts: Option<String>,
     generations: i64,
-    all: bool,
-    branch: String,
+    _all: bool,
+    _branch: String,
     offenders: i64,
-    max_generations: Option<i64>,
-    graph_arg: Option<Value>,
+    _max_generations: Option<i64>,
+    _graph_arg: Option<Value>,
 ) -> Result<Value, String> {
     require_index()?;
-    let _ = graph_arg;
     if generations < 1 {
         return Err(format!(
             "InvalidRequest: generations must be a positive integer, got {generations}."
@@ -1684,170 +1479,10 @@ pub fn verify_history(
             "InvalidRequest: offenders must be a non-negative integer, got {offenders}."
         ));
     }
-    let store = crate::state::store()?;
-    let lo = from_ts
-        .as_deref()
-        .map(core_indexer::api::normalize_timestamp)
-        .transpose()?;
-    let hi = to_ts
-        .as_deref()
-        .map(core_indexer::api::normalize_timestamp)
-        .transpose()?;
-    if let (Some(lo), Some(hi)) = (&lo, &hi) {
-        if lo > hi {
-            return Err(format!(
-                "InvalidRequest: empty window: from {} sorts after to {} once normalized.",
-                from_ts
-                    .as_deref()
-                    .map(|value| format!("'{value}'"))
-                    .unwrap_or_else(|| "None".to_string()),
-                to_ts
-                    .as_deref()
-                    .map(|value| format!("'{value}'"))
-                    .unwrap_or_else(|| "None".to_string())
-            ));
-        }
-    }
-    let stamps =
-        core_indexer::api::recorded_generations(&store, lo.as_deref(), hi.as_deref(), &branch)?;
-    let ever = core_indexer::api::visible_module_concept_ids(&store, &branch)?;
-    if stamps.is_empty() {
-        let suffix = if branch != "main" {
-            format!(" for branch '{branch}'")
-        } else {
-            String::new()
-        };
-        return Err(format!(
-            "InvalidRequest: no recorded generations in that window{suffix}; the ledger has nothing to verify there."
-        ));
-    }
-    let picked = if all {
-        stamps.clone()
-    } else {
-        sample_generations(&stamps, generations)
-    };
-    if let Some(max) = max_generations {
-        if picked.len() as i64 > max {
-            return Err(format!(
-                "InvalidRequest: {} generations exceed max_generations={max}; sample with a smaller generations count or a narrower window.",
-                picked.len()
-            ));
-        }
-    }
-    let mut verdicts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut gens = Vec::new();
-    let mut offender_all: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for ts in &picked {
-        let batch =
-            core_indexer::api::source_refs_at(&store, &ever, ts, &branch, false, None, false)?;
-        let refs = batch
-            .get("refs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let described: Vec<(String, Option<String>)> = refs
-            .iter()
-            .map(|(id, value)| {
-                (
-                    id.clone(),
-                    get_str(value, "digest").filter(|d| !d.is_empty()),
-                )
-            })
-            .collect();
-        let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-        let mut full: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for (id, digest) in described {
-            let outcome = match digest {
-                None => "no_digest".to_string(),
-                Some(digest) => match verdicts.get(&digest) {
-                    Some(v) => v.clone(),
-                    None => {
-                        let verdict = match core_indexer::api::blob_get(&store, &digest) {
-                            Err(_) => "digest_malformed".to_string(),
-                            Ok(None) => "unresolvable".to_string(),
-                            Ok(Some(Value::Object(map))) => match map.get("$bytes") {
-                                Some(Value::Array(bytes)) => {
-                                    let raw: Vec<u8> = bytes
-                                        .iter()
-                                        .filter_map(Value::as_u64)
-                                        .map(|b| b as u8)
-                                        .collect();
-                                    let mut hasher = Sha256::new();
-                                    hasher.update(&raw);
-                                    let hex = format!("{:x}", hasher.finalize());
-                                    if hex == digest {
-                                        "ok".to_string()
-                                    } else {
-                                        "digest_mismatch".to_string()
-                                    }
-                                }
-                                _ => "unresolvable".to_string(),
-                            },
-                            Ok(_) => "unresolvable".to_string(),
-                        };
-                        verdicts.insert(digest, verdict.clone());
-                        verdict
-                    }
-                },
-            };
-            *counts.entry(outcome.clone()).or_insert(0) += 1;
-            if outcome != "ok" {
-                full.entry(outcome.clone()).or_default().push(id.clone());
-                offender_all.entry(outcome).or_default().insert(id);
-            }
-        }
-        let cap = offenders.max(0) as usize;
-        let offenders_map: std::collections::BTreeMap<String, Value> = full
-            .into_iter()
-            .map(|(k, v)| (k, json!(v.into_iter().take(cap).collect::<Vec<_>>())))
-            .collect();
-        gens.push(json!({
-            "timestamp": ts,
-            "modules": counts.values().sum::<u64>(),
-            "counts": counts,
-            "offenders": offenders_map,
-        }));
-    }
-    let mut totals: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for one in &gens {
-        if let Some(counts) = one.get("counts").and_then(Value::as_object) {
-            for (key, value) in counts {
-                *totals.entry(key.clone()).or_insert(0) += value.as_u64().unwrap_or(0);
-            }
-        }
-    }
-    let covered = totals.get("ok").copied().unwrap_or(0);
-    let total_files: u64 = totals.values().sum();
-    let (root, store_path) = fold_store_path();
-    let cap = offenders.max(0) as usize;
-    let offender_sample: std::collections::BTreeMap<String, Value> = offender_all
-        .iter()
-        .map(|(k, v)| {
-            let rows: Vec<String> = v.iter().take(cap).cloned().collect();
-            (k.clone(), json!(rows))
-        })
-        .collect();
-    let offender_distinct: std::collections::BTreeMap<String, usize> = offender_all
-        .iter()
-        .map(|(k, v)| (k.clone(), v.len()))
-        .collect();
-    Ok(json!({
-        "store": store_path,
-        "root": root,
-        "branch": branch,
-        "window": [stamps[0], stamps[stamps.len() - 1]],
-        "total_generations": stamps.len(),
-        "sampled": picked.len(),
-        "offenders_per_outcome": offenders,
-        "generations": gens,
-        "totals": totals,
-        "byte_coverage_pct": if total_files == 0 { 0.0 } else { round2_even(covered as f64 / total_files as f64 * 100.0) },
-        "distinct_digests": verdicts.len(),
-        "offender_sample": offender_sample,
-        "offender_distinct": offender_distinct,
-    }))
+    Err(
+        "InvalidRequest: verify_history is unavailable — the Macrame ledger was removed in Phase 3"
+            .to_string(),
+    )
 }
 
 /// Port of `history_of` (`py_agent/src/coderadar/ops.py:1496`).
@@ -1862,8 +1497,7 @@ pub fn history_of(file: String, graph_arg: Option<Value>) -> Result<Value, Strin
     if let Some(root) = git_history_project() {
         return core_indexer::api::history_of_git(&root, &file);
     }
-    let store = crate::state::store()?;
-    core_indexer::api::history_of(&store, &file)
+    core_indexer::api::history_of(&file)
 }
 
 /// Port of `changes_between` (`py_agent/src/coderadar/ops.py:3040`).
@@ -1884,207 +1518,16 @@ pub fn changes_between(
             "InvalidRequest: empty window: t1 '{t1}' sorts after t2 '{t2}' once normalized."
         ));
     }
-    if let Some(root) = git_history_project() {
-        return core_indexer::api::changes_between_git(
-            &root,
-            &start,
-            &end,
-            scope.as_deref(),
-            &branch,
-            valid,
-        );
-    }
-    let store = crate::state::store()?;
-    let ever = core_indexer::api::visible_all_concept_ids(&store, &branch)?;
-    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for raw in &ever {
-        groups
-            .entry(core_indexer::api::canonical_id(raw))
-            .or_default()
-            .push(raw.clone());
-    }
-    let normalized_groups = groups
-        .values()
-        .filter(|raws| {
-            let set: std::collections::BTreeSet<&String> = raws.iter().collect();
-            set.len() > 1
-        })
-        .count();
-    if let Some(scope) = &scope {
-        if scope.contains("::") {
-            let cscope = core_indexer::api::canonical_id(scope);
-            groups.retain(|cid, _| cid == &cscope || cid.starts_with(&cscope));
-        } else {
-            let head = scope.replace('\\', "/");
-            groups.retain(|cid, _| cid.split("::").next().unwrap_or_default() == head);
-        }
-    }
-    let raws: Vec<String> = groups.values().flatten().cloned().collect();
-    let first = core_indexer::api::content_hashes_at(&store, &raws, &start, &branch, valid)?;
-    let second = core_indexer::api::content_hashes_at(&store, &raws, &end, &branch, valid)?;
-    let first_hashes = first
-        .get("hashes")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let second_hashes = second
-        .get("hashes")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut modified = Vec::new();
-    let mut moved = Vec::new();
-    let mut uncompared = Vec::new();
-    let mut t1_only: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
-    let mut t2_only: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
-    let mut unmodified = 0u64;
-    for (cid, raws) in &groups {
-        let before = side_entry(raws, &Value::Object(first_hashes.clone()));
-        let after = side_entry(raws, &Value::Object(second_hashes.clone()));
-        match (before, after) {
-            (Some(before), Some(after)) => {
-                let hb = get_u64(&before, "content_hash");
-                let ha = get_u64(&after, "content_hash");
-                let display = get_str(&after, "id").unwrap_or_default();
-                if hb.is_none() && ha.is_none() {
-                    uncompared.push(json!({"id": display}));
-                } else if hb.is_some() && ha == hb {
-                    let sb = span_of(&before);
-                    let sa = span_of(&after);
-                    if sb.is_some() && sa.is_some() && sb != sa {
-                        moved.push(json!({
-                            "id": display,
-                            "content_hash": hex_of(ha),
-                            "span_before": sb,
-                            "span_after": sa,
-                        }));
-                    } else {
-                        unmodified += 1;
-                    }
-                } else {
-                    modified.push(json!({
-                        "id": display,
-                        "hash_before": hex_of(hb),
-                        "hash_after": hex_of(ha),
-                        "span_before": span_of(&before),
-                        "span_after": span_of(&after),
-                    }));
-                }
-            }
-            (Some(before), None) => {
-                t1_only.insert(cid.clone(), before);
-            }
-            (None, Some(after)) => {
-                t2_only.insert(cid.clone(), after);
-            }
-            (None, None) => {}
-        }
-    }
-    let mut by_hash_before: std::collections::BTreeMap<u64, Vec<String>> =
-        std::collections::BTreeMap::new();
-    let mut by_hash_after: std::collections::BTreeMap<u64, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for (cid, entry) in &t1_only {
-        if let Some(hash) = get_u64(entry, "content_hash") {
-            by_hash_before.entry(hash).or_default().push(cid.clone());
-        }
-    }
-    for (cid, entry) in &t2_only {
-        if let Some(hash) = get_u64(entry, "content_hash") {
-            by_hash_after.entry(hash).or_default().push(cid.clone());
-        }
-    }
-    let mut paired: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (digest, cids) in &by_hash_before {
-        if let Some(others) = by_hash_after.get(digest) {
-            if cids.len() == 1 && others.len() == 1 && cids[0] != others[0] {
-                let cid_b = &cids[0];
-                let cid_a = &others[0];
-                paired.insert(cid_b.clone());
-                paired.insert(cid_a.clone());
-                let entry_b = t1_only.get(cid_b).cloned().unwrap_or(json!({}));
-                let entry_a = t2_only.get(cid_a).cloned().unwrap_or(json!({}));
-                moved.push(json!({
-                    "id_before": get_str(&entry_b, "id"),
-                    "id_after": get_str(&entry_a, "id"),
-                    "content_hash": hex_of(Some(*digest)),
-                    "span_before": span_of(&entry_b),
-                    "span_after": span_of(&entry_a),
-                }));
-            }
-        }
-    }
-    for (cid, entry) in &t1_only {
-        if paired.contains(cid) {
-            continue;
-        }
-        removed.push(json!({
-            "id": get_str(entry, "id"),
-            "content_hash": hex_of(get_u64(entry, "content_hash")),
-            "span": span_of(entry),
-        }));
-    }
-    for (cid, entry) in &t2_only {
-        if paired.contains(cid) {
-            continue;
-        }
-        added.push(json!({
-            "id": get_str(entry, "id"),
-            "content_hash": hex_of(get_u64(entry, "content_hash")),
-            "span": span_of(entry),
-        }));
-    }
-    let (root, store_path) = fold_store_path();
-    Ok(json!({
-        "store": store_path,
-        "root": root,
-        "branch": branch,
-        "t1": start,
-        "t2": end,
-        "scope": scope,
-        "normalized_ids": normalized_groups > 0,
-        "normalized_groups": normalized_groups,
-        "added": added,
-        "removed": removed,
-        "modified": modified,
-        "moved": moved,
-        "uncompared": uncompared,
-        "counts": {
-            "added": added.len(),
-            "removed": removed.len(),
-            "modified": modified.len(),
-            "moved": moved.len(),
-            "uncompared": uncompared.len(),
-        },
-        "unmodified": unmodified,
-        "predates": {
-            "t1": get_bool(&first, "predates_recorded_history"),
-            "t2": get_bool(&second, "predates_recorded_history"),
-        },
-    }))
+    let root = git_history_project().ok_or_else(|| {
+        "EngineError: changes_between needs a Git repository — the Macrame ledger was removed in Phase 3"
+            .to_string()
+    })?;
+    core_indexer::api::changes_between_git(&root, &start, &end, scope.as_deref(), &branch, valid)
 }
 
 /// Port of `ingest_status` (`py_agent/src/coderadar/ops.py:2551`).
-pub fn ingest_status(store_path: Option<String>) -> Result<Value, String> {
-    let Some(path) =
-        store_path.or_else(|| crate::state::store_path().map(|p| p.to_string_lossy().to_string()))
-    else {
-        return Err(
-            "InvalidRequest: ingest_status needs a store_path (or a graph carrying one)."
-                .to_string(),
-        );
-    };
-    if !std::path::Path::new(&path).exists() {
-        return Err(format!(
-            "InvalidRequest: no store at {path} — ingest a branch's history first."
-        ));
-    }
-    let store = core_indexer::storage::CodeGraphStore::open(&path)
-        .map_err(|e| format!("InvalidRequest: cannot open {path}: {e:?}"))?;
-    core_indexer::api::ingest_status(&store)
+pub fn ingest_status(_store_path: Option<String>) -> Result<Value, String> {
+    core_indexer::api::ingest_status()
 }
 
 // ── Unit 8: write-side ingest ────────────────────────────────────────────
@@ -2527,20 +1970,8 @@ pub fn trim_to_char_budget(body_lines: Vec<String>, max_chars: i64) -> Result<Ve
 // ── Unit 12: pure-Rust embedding lifecycle and vector search ─────────────
 
 fn embedding_config() -> (String, usize) {
-    let config = core_indexer::api::active_config_json();
-    let model = config
-        .get("embedding")
-        .and_then(|section| section.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("BAAI/bge-small-en-v1.5")
-        .to_string();
-    let dimension = config
-        .get("embedding")
-        .and_then(|section| section.get("dimension"))
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(384);
-    (model, dimension)
+    let pins = core_indexer::vector_store::active_pins();
+    (pins.model, pins.dimension)
 }
 
 fn embedding_batch_size() -> usize {
@@ -2552,26 +1983,13 @@ fn embedding_batch_size() -> usize {
         .unwrap_or(32)
 }
 
-fn embed_texts(texts: &[String]) -> Result<Vec<Vec<f64>>, String> {
-    let (model, dimension) = embedding_config();
-    core_indexer::api::embed_texts_checked(
-        &model,
-        texts,
-        embedding_batch_size(),
-        dimension,
-        deterministic_embeddings(),
-    )
-}
-
 fn deterministic_embeddings() -> bool {
     std::env::var("CODERADAR_DETERMINISTIC_EMBEDDINGS").as_deref() == Ok("1")
 }
 
-fn embed_text(text: &str, _dimension: usize) -> Result<Vec<f64>, String> {
-    embed_texts(&[text.to_string()])?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "EngineError: fastembed produced no vector".to_string())
+fn embed_text(text: &str, dimension: usize) -> Result<Vec<f64>, String> {
+    let model = core_indexer::vector_store::active_pins().model;
+    core_indexer::api::embed_query_text(&model, text, dimension)
 }
 
 fn query_vector(query: &Value, dimension: usize) -> Result<Vec<f64>, String> {
@@ -2611,39 +2029,74 @@ pub fn compute_embeddings_op(
     recompute: bool,
 ) -> Result<Value, String> {
     require_index()?;
-    let (configured, _dimension) = embedding_config();
-    let model = model_name.unwrap_or(configured);
+    let pins = core_indexer::vector_store::active_pins();
+    let model = model_name.unwrap_or_else(|| pins.model.clone());
+    if model != pins.model {
+        return Err(format!(
+            "InvalidRequest: embedding model {model:?} differs from configured pin {:?}; \
+             refusing mixed vector spaces",
+            pins.model
+        ));
+    }
     if recompute {
         core_indexer::api::clear_embeddings()?;
     }
+    let snap = crate::state::projection()
+        .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())?;
     let targets = core_indexer::api::embedding_targets()?;
-    let texts: Vec<String> = targets.iter().map(|(_, text, _)| text.clone()).collect();
-    let vectors = embed_texts(&texts)?;
-    let entries: Vec<(String, Vec<f64>, String)> = targets
-        .iter()
-        .zip(vectors)
-        .map(|((id, _, hash), vector)| (id.clone(), vector, hash.clone()))
-        .collect();
-    let report = core_indexer::api::set_embeddings(entries.clone())?;
-    let persisted = core_indexer::api::persist_embeddings(
+    let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
+    let bodies: Vec<String> = targets.iter().map(|(_, body, _)| body.clone()).collect();
+    let hashes: Vec<String> = targets.iter().map(|(_, _, hash)| hash.clone()).collect();
+    let max_body_tokens = core_indexer::api::active_config_json()
+        .get("embedding")
+        .and_then(|section| section.get("max_body_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(2000);
+    let batch_size = usize::try_from(batch_size.max(1)).unwrap_or(32);
+    let batch = core_indexer::api::embedding_batch(
+        &snap,
         &model,
-        entries
-            .iter()
-            .map(|(id, _, hash)| (id.clone(), hash.clone()))
-            .collect(),
-    )
-    .and_then(|value| {
-        value
-            .get("persisted")
-            .and_then(Value::as_u64)
-            .map(|n| n as i64)
-            .ok_or_else(|| "persist_embeddings returned no count".to_string())
-    })
-    .unwrap_or(0);
-    let _ = batch_size;
+        &ids,
+        &bodies,
+        &hashes,
+        batch_size,
+        pins.dimension,
+        max_body_tokens,
+        deterministic_embeddings(),
+    )?;
+    let vectors = batch
+        .get("vectors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut entries: Vec<(String, Vec<f64>, String)> = Vec::new();
+    let mut cached = 0i64;
+    for ((id, _, hash), vector) in targets.iter().zip(vectors) {
+        if vector.is_null() {
+            cached += 1;
+            continue;
+        }
+        let values: Vec<f64> = serde_json::from_value(vector)
+            .map_err(|error| format!("EngineError: embedding vector decode failed: {error}"))?;
+        entries.push((id.clone(), values, hash.clone()));
+    }
+    let report = core_indexer::api::set_embeddings(entries.clone())?;
+    let persist_entries: Vec<(String, String)> = entries
+        .iter()
+        .map(|(id, _, hash)| (id.clone(), hash.clone()))
+        .collect();
+    let persisted =
+        core_indexer::api::persist_embeddings(&model, persist_entries).and_then(|value| {
+            value
+                .get("persisted")
+                .and_then(Value::as_u64)
+                .map(|n| n as i64)
+                .ok_or_else(|| "persist_embeddings returned no count".to_string())
+        })?;
     Ok(json!({
         "generated": report.get("applied").and_then(Value::as_i64).unwrap_or(0),
-        "cached": 0,
+        "cached": cached,
         "total": targets.len(),
         "errors": report.get("missing").and_then(Value::as_array).map_or(0, Vec::len),
         "persisted": persisted,
@@ -2748,10 +2201,8 @@ fn is_excluded_sync_path(path: &str) -> bool {
 }
 
 fn file_digest(repo: &std::path::Path, path: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let bytes = std::fs::read(repo.join(path)).ok()?;
-    let digest = Sha256::digest(&bytes);
-    Some(format!("{digest:x}"))
+    Some(core_indexer::okf::hash::file_hash_hex(&bytes))
 }
 
 fn sync_ingest(
@@ -4356,8 +3807,16 @@ pub fn refresh_framework_file(
     content: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let root = root_arg(&root)?;
-    let source = content
-        .or_else(|| std::fs::read_to_string(std::path::Path::new(&root).join(&rel_posix)).ok());
+    let root_path = std::path::Path::new(&root);
+    if !root_path.is_dir() {
+        // The Python reference confirms trial resolvers with a project
+        // detection against the root; a missing root confirms none.
+        let registration = register_routes(Vec::new(), Vec::new(), &rel_posix);
+        let mut report = empty_report();
+        fill_report(&mut report, 0, 0, Vec::new(), registration);
+        return Ok(report);
+    }
+    let source = content.or_else(|| std::fs::read_to_string(root_path.join(&rel_posix)).ok());
     let Some(source) = source else {
         let registration = register_routes(Vec::new(), Vec::new(), &rel_posix);
         let mut report = empty_report();
@@ -4543,8 +4002,7 @@ pub fn status_op(root: Option<String>) -> Result<Value, String> {
         .or_else(crate::state::root)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let config = root_path.join(".coderadar.toml");
-    let store_dir = root_path.join(".coderadar").join("store");
-    let db = store_dir.join("coderadar.db");
+    let db = root_path.join(".coderadar").join("cache").join("graph.bin");
     let loaded = crate::state::projection().is_some();
     let modified = std::fs::metadata(&db).ok().and_then(|m| m.modified().ok());
     let age_seconds = modified
@@ -4557,7 +4015,7 @@ pub fn status_op(root: Option<String>) -> Result<Value, String> {
     Ok(json!({
         "root": root_path.to_string_lossy(),
         "config": if config.is_file() { Some(config.to_string_lossy().to_string()) } else { None },
-        "store": if store_dir.is_dir() { Some(store_dir.to_string_lossy().to_string()) } else { None },
+        "store": if db.is_file() { Some(db.to_string_lossy().to_string()) } else { None },
         "loaded": loaded,
         "stats": stats,
         "age_seconds": age_seconds,
@@ -4595,349 +4053,23 @@ fn has_newer_source(root: &std::path::Path, stamp: std::time::SystemTime) -> boo
     walk(root, stamp)
 }
 
-/// Ops-shaped store rebuild: move the old store aside, replay git history,
-/// restore annotations, and optionally embed the final state.
+/// Legacy Macrame store rebuild was removed in Phase 3.
 ///
 /// # Errors
-/// Refuses when a graph is loaded, when the repository has no usable
-/// lineage selection, or when any replay/read-back step fails.
+/// Always returns an explicit unsupported error.
 pub fn rebuild_op(
-    repo: String,
-    store_path: Option<String>,
-    branches: Option<Vec<String>>,
-    parent_ref: String,
-    export_path: Option<String>,
-    on_conflict: String,
-    embed: bool,
+    _repo: String,
+    _store_path: Option<String>,
+    _branches: Option<Vec<String>>,
+    _parent_ref: String,
+    _export_path: Option<String>,
+    _on_conflict: String,
+    _embed: bool,
 ) -> Result<Value, String> {
-    use std::collections::BTreeMap;
-    use std::time::Instant;
-
-    if repo.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a git repository path.".to_string());
-    }
-    if crate::state::projection().is_some() {
-        return Err(
-            "InvalidRequest: a graph is loaded in this process, and it holds the store this rebuild moves; run the rebuild in a fresh process".to_string(),
-        );
-    }
-    if on_conflict != "error" && on_conflict != "skip" {
-        return Err(format!(
-            "InvalidRequest: on_conflict={on_conflict:?}: expected 'error' or 'skip'"
-        ));
-    }
-
-    let started = Instant::now();
-    let repo_path = std::path::Path::new(&repo);
-    let repo = core_indexer::fs::strip_verbatim_prefix(
-        std::fs::canonicalize(repo_path)
-            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(repo_path)),
+    Err(
+        "InvalidRequest: rebuild-store is unavailable — the Macrame ledger was removed in Phase 3"
+            .to_string(),
     )
-    .to_string_lossy()
-    .into_owned();
-    let store = store_path
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(&repo).join(".coderadar/store/coderadar.db"));
-    if let Some(parent) = store.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("InvalidRequest: cannot create {}: {e}", parent.display()))?;
-    }
-
-    let backup = if store.exists() {
-        let now = core_indexer::storage::now_iso8601();
-        let head: String = now.chars().take(19).collect();
-        let stamp = format!("{}Z", head.replace(['-', ':'], ""));
-        let mut candidate = store.with_file_name(format!(
-            "{}.pre-rebuild-{}",
-            store
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("coderadar.db"),
-            stamp
-        ));
-        let mut n = 1;
-        while candidate.exists() {
-            n += 1;
-            candidate = store.with_file_name(format!(
-                "{}.pre-rebuild-{}-{}",
-                store
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("coderadar.db"),
-                stamp,
-                n
-            ));
-        }
-        std::fs::rename(&store, &candidate).map_err(|e| {
-            format!(
-                "InvalidRequest: cannot move {} aside ({e}): a process holds it open",
-                store.display()
-            )
-        })?;
-        for suffix in ["-wal", "-shm"] {
-            let name = format!(
-                "{}{}",
-                store
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or("coderadar.db"),
-                suffix
-            );
-            let side = store.with_file_name(name);
-            if side.exists() {
-                let target = candidate.with_file_name(format!(
-                    "{}{}",
-                    candidate
-                        .file_name()
-                        .and_then(|v| v.to_str())
-                        .unwrap_or("backup"),
-                    suffix
-                ));
-                let _ = std::fs::rename(side, target);
-            }
-        }
-        Some(candidate)
-    } else {
-        None
-    };
-
-    let export_path = export_path
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            store.with_file_name(format!(
-                "{}.annotations.json",
-                store
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("coderadar.db")
-            ))
-        });
-    let mut export: Option<Value> = None;
-    if let Some(backup) = &backup {
-        let opened = core_indexer::storage::CodeGraphStore::open(backup.to_string_lossy().as_ref())
-            .map_err(|e| format!("EngineError: {e:?}"))?;
-        let document = core_indexer::annotations::export_all(&opened)
-            .map_err(|e| format!("EngineError: {e:?}"))?;
-        drop(opened);
-        let value = serde_json::to_value(document).map_err(|e| format!("EngineError: {e}"))?;
-        let raw = serde_json::to_string(&value).map_err(|e| format!("EngineError: {e}"))?;
-        let rows = value
-            .get("rows")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let versions = rows
-            .iter()
-            .map(|row| {
-                row.get("versions")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len)
-            })
-            .sum::<usize>();
-        if let Some(parent) = export_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        std::fs::write(&export_path, &raw).map_err(|e| e.to_string())?;
-        export = Some(json!({
-            "format": value.get("format").cloned().unwrap_or(Value::Null),
-            "exported_at": value.get("exported_at").cloned().unwrap_or(Value::Null),
-            "rows": rows.len(),
-            "versions": versions,
-            "path": export_path.to_string_lossy(),
-        }));
-    }
-
-    let listed = core_indexer::api::list_branches(&repo)?;
-    let plan = if listed.iter().any(|name| name == "main") {
-        core_indexer::api::branch_plan(&repo, &parent_ref)?
-    } else {
-        Vec::new()
-    };
-    let mut addresses: BTreeMap<String, String> = BTreeMap::new();
-    let ordered: Vec<String> = match branches {
-        Some(names) => {
-            if names.is_empty() {
-                return Err("InvalidRequest: branches=[] is empty: nothing to build.".to_string());
-            }
-            let mut result = names;
-            if listed.iter().any(|name| name == "main") && !result.iter().any(|name| name == "main")
-            {
-                result.insert(0, "main".to_string());
-            }
-            for entry in &plan {
-                let name = entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let tip = entry.get("tip").and_then(Value::as_str).unwrap_or_default();
-                if !result.iter().any(|value| value == name) && !tip.is_empty() {
-                    addresses.insert(name.to_string(), tip.to_string());
-                }
-            }
-            result
-        }
-        None => {
-            if !listed.iter().any(|name| name == "main") {
-                return Err(format!(
-                    "InvalidRequest: repository has no 'main' branch: pass --branches explicitly (local branches: {}).",
-                    if listed.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        listed.join(", ")
-                    }
-                ));
-            }
-            let mut chosen: BTreeMap<String, String> = BTreeMap::new();
-            let mut sorted = plan.clone();
-            sorted.sort_by(|a, b| {
-                let an = a.get("name").and_then(Value::as_str).unwrap_or_default();
-                let bn = b.get("name").and_then(Value::as_str).unwrap_or_default();
-                (an.matches('/').count(), an).cmp(&(bn.matches('/').count(), bn))
-            });
-            for entry in sorted {
-                let name = entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let tip = entry.get("tip").and_then(Value::as_str).unwrap_or_default();
-                if name == "main" || tip.is_empty() {
-                    continue;
-                }
-                if entry
-                    .get("merged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || chosen.contains_key(tip)
-                {
-                    addresses.insert(name.to_string(), tip.to_string());
-                    continue;
-                }
-                chosen.insert(tip.to_string(), name.to_string());
-            }
-            let mut result = vec!["main".to_string()];
-            result.extend(chosen.into_values());
-            result
-        }
-    };
-
-    let store_s = store.to_string_lossy().into_owned();
-    let mut branch_reports = serde_json::Map::new();
-    for branch in &ordered {
-        let report = ingest_history(
-            repo.clone(),
-            branch.clone(),
-            None,
-            false,
-            None,
-            parent_ref.clone(),
-            None,
-            Some(store_s.clone()),
-        )
-        .map_err(|e| {
-            format!(
-                "{e} — the old store is at {:?}{}",
-                backup.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                export
-                    .as_ref()
-                    .and_then(|v| v.get("path"))
-                    .and_then(Value::as_str)
-                    .map(|p| format!(" and the export at {p:?}"))
-                    .unwrap_or_default()
-            )
-        })?;
-        branch_reports.insert(branch.clone(), report);
-    }
-
-    let address_entries: Vec<(String, String)> = addresses
-        .iter()
-        .map(|(name, tip)| (name.clone(), tip.clone()))
-        .collect();
-    let addresses_recorded = if address_entries.is_empty() {
-        0
-    } else {
-        core_indexer::api::record_branch_addresses(&store_s, address_entries)?
-    };
-    let merge_heal = reingest_merged_commits(
-        repo.clone(),
-        "main".to_string(),
-        false,
-        Some(store_s.clone()),
-    )?;
-
-    let mut imported: Option<Value> = None;
-    if let Some(export) = &export {
-        let payload = std::fs::read_to_string(
-            export
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())?;
-        let opened = core_indexer::storage::CodeGraphStore::open(store.to_string_lossy().as_ref())
-            .map_err(|e| format!("EngineError: {e:?}"))?;
-        let report = core_indexer::annotations::import_all(&opened, &payload, &on_conflict)
-            .map_err(|e| format!("EngineError: {e:?}"))?;
-        drop(opened);
-        imported = Some(serde_json::to_value(report).map_err(|e| format!("EngineError: {e}"))?);
-    }
-    let verified = imported.as_ref().is_some_and(|value| {
-        value.get("verified").and_then(Value::as_u64)
-            == value.get("imported").and_then(Value::as_u64)
-    });
-    if imported.is_some() && !verified {
-        return Err(format!(
-            "EngineError: the import did not verify its own rows: the rebuilt store is incomplete; the old store is at {:?}",
-            backup.as_ref().map(|p| p.to_string_lossy().into_owned())
-        ));
-    }
-
-    let mut embeddings = json!({"embedded": false});
-    if embed {
-        crate::state::load_from(&store, std::path::Path::new(&repo))?;
-        let report = compute_embeddings_op(None, 32, false)?;
-        embeddings = json!({"embedded": true, "report": report});
-        crate::state::clear();
-    }
-
-    let commits_ingested: u64 = branch_reports
-        .values()
-        .filter_map(|v| v.get("commits_ingested"))
-        .filter_map(Value::as_u64)
-        .sum();
-    let commits_skipped: usize = branch_reports
-        .values()
-        .filter_map(|v| v.get("commits_skipped"))
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum();
-    let files_failed: usize = branch_reports
-        .values()
-        .filter_map(|v| v.get("files_failed"))
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum();
-
-    Ok(json!({
-        "repo": repo,
-        "store": store_s,
-        "backup": backup.map(|p| p.to_string_lossy().into_owned()),
-        "export": export,
-        "parent_ref": parent_ref,
-        "branches": ordered,
-        "branch_reports": branch_reports,
-        "addresses": addresses,
-        "addresses_recorded": addresses_recorded,
-        "commits_ingested": commits_ingested,
-        "commits_skipped": commits_skipped,
-        "files_failed": files_failed,
-        "merge_heal": merge_heal,
-        "imported": imported,
-        "verified": verified,
-        "embeddings": embeddings,
-        "elapsed_secs": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-    }))
 }
 
 /// Embed texts with the activated model, for parity checks and callers that
@@ -4947,12 +4079,20 @@ pub fn rebuild_op(
 /// Returns the engine message when the model cannot load or the vectors have
 /// the wrong width.
 pub fn embed_texts_op(texts: Vec<String>, model: Option<String>) -> Result<Value, String> {
-    let (configured, dimension) = embedding_config();
+    let pins = core_indexer::vector_store::active_pins();
+    let requested = model.unwrap_or_else(|| pins.model.clone());
+    if requested != pins.model {
+        return Err(format!(
+            "InvalidRequest: embedding model {requested:?} differs from configured pin {:?}; \
+             refusing mixed vector spaces",
+            pins.model
+        ));
+    }
     let vectors = core_indexer::api::embed_texts_checked(
-        &model.unwrap_or(configured),
+        &requested,
         &texts,
         embedding_batch_size(),
-        dimension,
+        pins.dimension,
         deterministic_embeddings(),
     )?;
     serde_json::to_value(vectors).map_err(|e| format!("EngineError: {e}"))

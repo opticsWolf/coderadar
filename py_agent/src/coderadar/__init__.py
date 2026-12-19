@@ -450,7 +450,7 @@ class CodeGraph:
     """
 
     def __init__(self, db_path: str | None = None):
-        self._db_path = db_path or ".coderadar/store/coderadar.db"
+        self._db_path = db_path or ".coderadar/cache/graph.bin"
         self._config: dict[str, Any] = {}
         self._macrame = None  # Macrame Database handle (lazy)
         self._root: str | None = None  # bound on first use (plan §5.5)
@@ -709,7 +709,7 @@ class CodeGraph:
     ) -> list[dict[str, Any]]:
         """Semantic search (MCP ``coderadar_search_similar``).
 
-        `query` is natural language — embedded locally with fastembed, at
+        `query` is natural language — embedded locally with Gemma-2, at
         most 20 results, embeddings computed on first use — or a ready
         embedding vector.
         """
@@ -2024,7 +2024,7 @@ def analyze(root: str, create_store: bool = False, exclude: list | None = None) 
 
     Args:
         root: Path to the project root directory.
-        create_store: Create `.coderadar/store/` if it is missing. Only
+        create_store: Compatibility flag; runtime state is the disposable cache. Only
             `coderadar init` should pass True — analyze used to create it
             unconditionally, which planted the very marker root discovery
             walks up looking for, making a wrong guess self-confirming.
@@ -2224,7 +2224,7 @@ def watch_git(repo: str = ".", *, poll_ms: int = 1000,
             ...
     """
     graph = load(store_path) if store_path else load(
-        str(Path(repo) / ".coderadar" / "store" / "coderadar.db"))
+        str(Path(repo) / ".coderadar" / "cache" / "graph.bin"))
     watcher = GitWatcher(repo, graph=graph, poll_ms=poll_ms)
     watcher.start()
     return watcher

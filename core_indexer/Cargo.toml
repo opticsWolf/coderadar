@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
 
@@ -20,14 +19,11 @@ petgraph = "0.6"
 ropey = "1.6"
 similar = "2.3"
 dashmap = "5.5"
-lru = "0.12"
 rayon = "1.9"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 gix = { version = "0.91", default-features = false, features = ["attributes", "blob-diff", "dirwalk", "excludes", "index", "revision", "sha1", "sha256", "status"] }
 zstd = "0.13"
 # slotmap and arc-swap removed in v3.5 — replaced by HashMap<String, Arc<T>> + RwLock
-macrame-db = "0.22.0"
-tokio = { version = "1", features = ["rt-multi-thread"] }
 pest = "2.7"
 pest_derive = "2.7"
 pulldown-cmark = "0.13"
@@ -42,24 +38,19 @@ tracing = "0.1"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 toml = "0.8"
-# Unit 41: exact BAAI/bge-small-en-v1.5 vectors. Keep the default features off
-# so the binary pulls only ONNX + rustls hf-hub, not image models or native-tls.
-fastembed = { version = "7.8", default-features = false, features = ["onnx", "hf-hub-rustls-tls", "ort-download-binaries-rustls-tls", "fancy-regex"] }
+
 regex = "1"
+# ONNX embeddings (Gemma-2 text tower) via embroider 0.17.1. Its exact
+# `ort = =2.0.0-rc.13` pin is aligned below; no PyTorch/fastembed stack.
+embroider = { version = "=0.17.1", default-features = false, features = ["runtime"] }
 # Unit E1: opt-in dynamic loading of an external ONNX Runtime build (the
 # release path that has to match the Python wheel's runtime exactly).
-# Default builds keep fastembed's pinned prebuilt runtime.
-ort = { version = "=2.0.0-rc.15", features = ["load-dynamic"], optional = true }
-# Must track macrame-db's own libsql: `diagnostic_conn()` hands back one of
-# *its* Connections, and two semver-incompatible libsql versions in the tree
-# make that value untouchable from here.
-libsql = "0.10.0"
-smol_str = "0.2"
+ort = { version = "=2.0.0-rc.13", default-features = false, optional = true }
 ulid = "1.1"
 postcard = { version = "1.0", features = ["alloc"] }
 blake3 = "1"
-# Legacy source/content digest shape (sha256 hex) kept for the existing
-# history/source-ref API contract until Phase 3 moves new hashes to BLAKE3.
+# Legacy SHA-256 source/history digest contract preserved for
+# `CachedFile.digest`, `history_of` and source-ref compatibility.
 sha2 = "0.10"
 uuid = { version = "1", features = ["v7"] }
 # OKFgraph client only: client-blocking never enables store/lbug/embed, so

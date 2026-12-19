@@ -7,37 +7,35 @@ the stored vector from LadybugDB.
 
 from __future__ import annotations
 
-import hashlib
+from pathlib import Path
 from typing import Any
 
-import structlog
+from ._blake3 import derive_key_hex
 
-logger = structlog.get_logger(__name__)
+try:
+    from coderadar import _core as _native_core
+except ImportError:  # pragma: no cover - pure-Python reference fallback
+    _native_core = None  # type: ignore[assignment]
 
 
 class EmbeddingUnavailable(RuntimeError):
-    """The embedding model cannot be loaded, so no vector can be produced.
-
-    Raised rather than returning a placeholder vector: a stored placeholder is
-    indistinguishable from a real embedding downstream.
-    """
+    """Embedding model unavailable; never return placeholder vectors."""
 
 
-# DR-11 (§3.1) preprocessing version. The embed text (see `embed_body`)
-# and the cache-key format below are versioned together: any change to
-# what gets embedded bumps this, which retires every stored vector exactly
-# once via mass re-embed (old keys never match, never silently reused).
-PREPROCESS_VERSION = 1
+# DR-11 (§3.1) preprocessing version, bumped for Gemma-2/BLAKE3 keys.
+PREPROCESS_VERSION = 2
+EMBED_BODY_DOMAIN = "coderadar.embed_body.v1"
+DEFAULT_MODEL = "google/embeddinggemma-2"
+DEFAULT_DIMENSION = 512
 
 
 def embed_body(entity: dict, kind: str) -> str:
     """The text that gets embedded for one entity (DR-11 embed-what).
 
     Functions, classes and modules embed `signature + docstring`: bodies
-    stay unembedded by design (bodies live in blobs; the vector's job is
-    symbol similarity, and docstrings are curated natural language for
-    exactly that). Everything else embeds `signature or name`. Routes
-    carry no vectors (§1.3 decision; FTS covers them) and never reach here.
+    stay unembedded by design (the vector's job is symbol similarity,
+    and docstrings are curated natural language for that). Everything else
+    embeds `signature or name`. Routes carry no vectors.
     """
     sig = entity.get("signature", "") or ""
     name = entity.get("name", "") or ""
@@ -49,14 +47,7 @@ def embed_body(entity: dict, kind: str) -> str:
 
 
 def embed_cache_key(body_hash: str, model_id: str) -> str:
-    """The dedup key stored as `embedding_hash` (DR-11, §3.1).
-
-    `{model_id}#pp{PREPROCESS_VERSION}#{body_xxh3}`. Model id and
-    preprocessing are IN the key (a model switch or embed-text change
-    retires vectors by missing, never by silent reuse), and the format is
-    blob-ready: the 0.13 vector move keeps the key as the blob address
-    suffix. Bare pre-key hashes (no `#`) always miss and re-embed once.
-    """
+    """The dedup key: `{model}#pp{PREPROCESS_VERSION}#{blake3_hex}`."""
     return f"{model_id}#pp{PREPROCESS_VERSION}#{body_hash}"
 
 
@@ -67,21 +58,43 @@ def stored_key_model(stored_hash: str) -> str | None:
     return stored_hash.split("#", 1)[0] or None
 
 
+def compute_content_hash(data: bytes) -> str:
+    """BLAKE3 derive-key `coderadar.embed_body.v1` digest, lowercase hex."""
+    raw = bytes(data)
+    if _native_core is not None:
+        try:
+            return _native_core.content_hash(raw)
+        except Exception:  # noqa: BLE001 - pure-Python reference fallback
+            pass
+    return derive_key_hex(EMBED_BODY_DOMAIN, raw)
+
+
+def _embed_documents(model_name: str, texts: list[str], batch_size: int, dimension: int) -> list[list[float]]:
+    if _native_core is None:
+        raise EmbeddingUnavailable(
+            "coderadar._core is not built; cannot run embroidery Gemma-2 embeddings"
+        )
+    try:
+        return [list(vector) for vector in _native_core.embed_texts(
+            model_name, list(texts), batch_size, dimension)]
+    except RuntimeError as error:
+        raise EmbeddingUnavailable(str(error)) from None
+
+
 class EmbeddingDedup:
-    """Content-addressed embedding cache.
+    """Content-addressed embedding cache."""
 
-    In steady state, >85% of entity bodies are unchanged between edits,
-    so most updates touch only graph edges, not the model.
-    """
-
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5",
-                 dimension: int = 384,
-                 max_body_tokens: int = 2000, batch_size: int = 32):
+    def __init__(
+        self,
+        model_name: str = DEFAULT_MODEL,
+        dimension: int = DEFAULT_DIMENSION,
+        max_body_tokens: int = 2000,
+        batch_size: int = 32,
+    ):
         self.model_name = model_name
         self.dimension = dimension
         self.max_body_tokens = max_body_tokens
         self.batch_size = batch_size
-        self._model = None  # Lazy-loaded fastembed model
         self.metrics: dict[str, int] = {
             "cache_hit": 0,
             "cache_miss": 0,
@@ -93,82 +106,50 @@ class EmbeddingDedup:
         to_embed: list[EmbedTarget],
         db: Any,
     ) -> list[list[float] | None]:
-        """Embed a batch with deduplication.
-
-        Returns list where each element is:
-          - vector (List[float]) for new embeddings to store
-          - None for hash-cached entities (skip)
-        """
-        CACHE_HIT = object()  # unique sentinel
-        out: list[Any] = []
-
-        for entity in to_embed:
+        """Embed a batch with deduplication; `None` entries are cache hits."""
+        out: list[list[float] | None] = [None] * len(to_embed)
+        miss_indices: list[int] = []
+        for index, entity in enumerate(to_embed):
             if self._get_cached(db, entity.id, entity.content_hash):
                 self.metrics["cache_hit"] += 1
-                out.append(CACHE_HIT)
             else:
                 self.metrics["cache_miss"] += 1
-                out.append(None)
-
-        # Find indices needing actual embedding (None, not CACHE_HIT)
-        miss_indices = [i for i, v in enumerate(out) if v is None]
+                miss_indices.append(index)
         if miss_indices:
-            bodies = [to_embed[i].body[:self.max_body_tokens * 4]
-                      for i in miss_indices]
+            bodies = [
+                to_embed[i].body[: self.max_body_tokens * 4]
+                for i in miss_indices
+            ]
             vectors = self._model_embed(bodies)
-            for i, vec in zip(miss_indices, vectors):
-                out[i] = vec
+            for index, vec in zip(miss_indices, vectors):
+                out[index] = vec
                 self.metrics["generated"] += 1
-
-        # Convert CACHE_HIT → None (caller skips None entries)
-        return [None if v is CACHE_HIT else v for v in out]
+        return out
 
     def _model_embed(self, texts: list[str]) -> list[list[float]]:
-        """Run the embedding model on a batch of texts."""
-        if self._model is None:
-            try:
-                from fastembed import TextEmbedding
-                self._model = TextEmbedding(model_name=self.model_name)
-            except ImportError as exc:
-                # Zero vectors used to be returned here. They are stored with a
-                # valid content hash, so `has_embedding` goes true and the dedup
-                # cache treats them as fresh for ever — semantic search is then
-                # silently and permanently poisoned. Fail loudly instead.
-                logger.error("fastembed not installed; cannot embed",
-                             model=self.model_name)
-                raise EmbeddingUnavailable(
-                    f"fastembed is not installed, so {self.model_name!r} cannot "
-                    "embed anything. Install it (`uv add fastembed`) or skip the "
-                    "embedding step; storing placeholder vectors would poison the "
-                    "dedup cache."
-                ) from exc
-
-        result = list(self._model.embed(texts, batch_size=self.batch_size))
-        return [r.tolist() for r in result]
+        return _embed_documents(self.model_name, texts, self.batch_size, self.dimension)
 
     def _get_cached(self, db: Any, entity_id: str, content_hash: str) -> bool:
-        """Check if embedding is cached AND hash matches (not stale)."""
+        if _native_core is None:
+            return False
         try:
-            from coderadar._core import lookup_entity
-            entity = lookup_entity(entity_id)
+            entity = _native_core.lookup_entity(entity_id)
             if entity and entity.get("has_embedding"):
-                stored_hash = entity.get("embedding_hash", "")
-                return stored_hash == content_hash
-        except (ImportError, RuntimeError):
+                return entity.get("embedding_hash", "") == content_hash
+        except Exception:  # noqa: BLE001 - no loaded graph means no cache hit
             pass
         return False
 
     def cache_hit_rate(self) -> float:
-        """Return the current cache hit rate."""
         total = self.metrics["cache_hit"] + self.metrics["cache_miss"]
         if total == 0:
             return 0.0
         return self.metrics["cache_hit"] / total
 
 
-
 class EmbedTarget:
     """A single entity to embed."""
+
     __slots__ = ("body", "content_hash", "id", "kind")
 
     def __init__(self, entity_id: str, body: str, content_hash: str,
@@ -177,13 +158,3 @@ class EmbedTarget:
         self.body = body
         self.content_hash = content_hash
         self.kind = kind
-
-
-def compute_content_hash(data: bytes) -> str:
-    """Compute xxHash of content bytes for dedup."""
-    # Use xxhash via hashlib if available, otherwise SHA-256 fallback
-    try:
-        import xxhash  # type: ignore
-        return xxhash.xxh3_64(data).hexdigest()
-    except ImportError:
-        return hashlib.sha256(data).hexdigest()[:16]

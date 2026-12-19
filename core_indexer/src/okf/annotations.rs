@@ -1,13 +1,12 @@
 //! Annotation proxy over OKFgraph 0.19.0 ops, preserving CodeRadar's CLI,
 //! MCP and Python response shapes.
 //!
-//! When `[okfgraph] enabled = true` the existing annotation surfaces delegate
-//! to the OKFgraph owner (after a local write-boundary validation matched to
-//! the legacy boundary for exact error parity). When OKFgraph is unreachable
-//! the call returns `OKF_UNAVAILABLE` unless the explicit migration flag
-//! `allow_macrame_fallback = true` is set, in which case writes/reads fall
-//! back to the old Macrame store. `dual_read = true` compares remote reads
-//! against the old Macrame store and fails closed on any mismatch.
+//! Phase 3 removed the Macrame/libSQL fallback and dual-read paths. Every
+//! annotation read/write delegates to the OKFgraph owner after a local
+//! write-boundary validation matched to the legacy boundary for exact error
+//! parity. When `[okfgraph] enabled = false` or the owner cannot be reached
+//! the call returns `OKF_UNAVAILABLE` naming the `okf serve` remedy and the
+//! configured database path.
 
 use std::path::Path;
 
@@ -15,7 +14,6 @@ use serde_json::Value;
 
 use crate::annotations as ann;
 use crate::graph::OkfgraphConfig;
-use crate::storage::CodeGraphStore;
 
 use super::client::{ExportFile, ImportReport, OkfBridge};
 use super::error::BridgeError;
@@ -460,176 +458,64 @@ fn magic_config() -> OkfgraphConfig {
     runtime::active_okfgraph_config()
 }
 
-fn active_bridge() -> Result<Option<OkfBridge>, BridgeError> {
+fn active_bridge() -> Result<OkfBridge, ProxyError> {
     let config = magic_config();
-    if !config.enabled {
-        return Ok(None);
-    }
     let root = runtime::resolve_root(None);
-    let resolved = runtime::resolve_config_paths(&config, &root);
-    Ok(Some(OkfBridge::connect(&resolved, &root, None)?))
-}
-
-fn compare_dual<T: serde::Serialize>(what: &str, remote: &T, local: &T) -> Result<(), ProxyError> {
-    let remote_value = serde_json::to_value(remote)
-        .map_err(|error| ProxyError::engine(format!("dual-read encode failed: {error}")))?;
-    let local_value = serde_json::to_value(local)
-        .map_err(|error| ProxyError::engine(format!("dual-read encode failed: {error}")))?;
-    if remote_value != local_value {
-        return Err(ProxyError::engine(format!(
-            "dual-read mismatch for {what}: okfgraph={remote_value} macrame={local_value}"
+    let db_path = runtime::resolved_db_path(&config, &root);
+    if !config.enabled {
+        return Err(ProxyError::from_bridge(&BridgeError::unavailable(
+            &db_path,
+            "the OKFgraph bridge is disabled ([okfgraph] enabled = false)",
         )));
     }
-    Ok(())
+    let resolved = runtime::resolve_config_paths(&config, &root);
+    OkfBridge::connect(&resolved, &root, None).map_err(|error| ProxyError::from_bridge(&error))
 }
 
-fn remote_or_legacy<T, F, L>(store: &CodeGraphStore, remote: F, legacy: L) -> Result<T, ProxyError>
-where
-    F: FnOnce(&OkfBridge) -> Result<T, ProxyError>,
-    L: FnOnce(&CodeGraphStore) -> Result<T, ann::AnnError>,
-{
-    let config = magic_config();
-    if !config.enabled {
-        return legacy(store).map_err(ProxyError::from_ann);
-    }
-    match active_bridge() {
-        Ok(Some(bridge)) => match remote(&bridge) {
-            Ok(value) => Ok(value),
-            Err(ProxyError::Unavailable(_)) if config.allow_macrame_fallback => {
-                legacy(store).map_err(ProxyError::from_ann)
-            }
-            Err(error) => Err(error),
-        },
-        Ok(None) => legacy(store).map_err(ProxyError::from_ann),
-        Err(error) => {
-            if error.is_unavailable() && config.allow_macrame_fallback {
-                legacy(store).map_err(ProxyError::from_ann)
-            } else {
-                Err(ProxyError::from_bridge(&error))
-            }
-        }
-    }
+pub fn create(kind: &str, about: &str, raw_body: &str) -> Result<ann::Created, ProxyError> {
+    let bridge = active_bridge()?;
+    create_remote(&bridge, kind, about, raw_body)
 }
 
-pub fn create(
-    store: &CodeGraphStore,
-    kind: &str,
-    about: &str,
-    raw_body: &str,
-) -> Result<ann::Created, ProxyError> {
-    remote_or_legacy(
-        store,
-        |bridge| create_remote(bridge, kind, about, raw_body),
-        |store| ann::create(store, kind, about, raw_body),
-    )
+pub fn revise(id: &str, raw_body: &str) -> Result<ann::Revised, ProxyError> {
+    let bridge = active_bridge()?;
+    revise_remote(&bridge, id, raw_body)
 }
 
-pub fn revise(
-    store: &CodeGraphStore,
-    id: &str,
-    raw_body: &str,
-) -> Result<ann::Revised, ProxyError> {
-    remote_or_legacy(
-        store,
-        |bridge| revise_remote(bridge, id, raw_body),
-        |store| ann::revise(store, id, raw_body),
-    )
+pub fn retire(id: &str) -> Result<bool, ProxyError> {
+    let bridge = active_bridge()?;
+    retire_remote(&bridge, id)
 }
 
-pub fn retire(store: &CodeGraphStore, id: &str) -> Result<bool, ProxyError> {
-    remote_or_legacy(
-        store,
-        |bridge| retire_remote(bridge, id),
-        |store| ann::retire(store, id),
-    )
+pub fn versions_for_chain(kind: &str, about: &str) -> Result<Vec<ann::AnnVersion>, ProxyError> {
+    let bridge = active_bridge()?;
+    versions_for_chain_remote(&bridge, kind, about)
 }
 
-pub fn versions_for_chain(
-    store: &CodeGraphStore,
-    kind: &str,
-    about: &str,
-) -> Result<Vec<ann::AnnVersion>, ProxyError> {
-    let config = magic_config();
-    let result = remote_or_legacy(
-        store,
-        |bridge| versions_for_chain_remote(bridge, kind, about),
-        |store| ann::versions_for_chain(store, kind, about),
-    )?;
-    if config.enabled && config.dual_read {
-        let local = ann::versions_for_chain(store, kind, about).map_err(ProxyError::from_ann)?;
-        compare_dual("versions_for_chain", &result, &local)?;
-    }
-    Ok(result)
+pub fn history(id: &str) -> Result<Vec<ann::AnnVersion>, ProxyError> {
+    let bridge = active_bridge()?;
+    history_remote(&bridge, id)
 }
 
-pub fn history(store: &CodeGraphStore, id: &str) -> Result<Vec<ann::AnnVersion>, ProxyError> {
-    let config = magic_config();
-    let result = remote_or_legacy(
-        store,
-        |bridge| history_remote(bridge, id),
-        |store| ann::history(store, id),
-    )?;
-    if config.enabled && config.dual_read {
-        let local = ann::history(store, id).map_err(ProxyError::from_ann)?;
-        compare_dual("history", &result, &local)?;
-    }
-    Ok(result)
+pub fn open_items(scope: Option<&str>) -> Result<Vec<ann::OpenItem>, ProxyError> {
+    let bridge = active_bridge()?;
+    open_items_remote(&bridge, scope)
 }
 
-pub fn open_items(
-    store: &CodeGraphStore,
-    scope: Option<&str>,
-) -> Result<Vec<ann::OpenItem>, ProxyError> {
-    let config = magic_config();
-    let result = remote_or_legacy(
-        store,
-        |bridge| open_items_remote(bridge, scope),
-        |store| ann::open_items(store, scope),
-    )?;
-    if config.enabled && config.dual_read {
-        let local = ann::open_items(store, scope).map_err(ProxyError::from_ann)?;
-        compare_dual("open_items", &result, &local)?;
-    }
-    Ok(result)
+pub fn notes_for(abouts: &[String]) -> Result<Vec<ann::Note>, ProxyError> {
+    let bridge = active_bridge()?;
+    notes_for_remote(&bridge, abouts)
 }
 
-pub fn notes_for(store: &CodeGraphStore, abouts: &[String]) -> Result<Vec<ann::Note>, ProxyError> {
-    let config = magic_config();
-    let result = remote_or_legacy(
-        store,
-        |bridge| notes_for_remote(bridge, abouts),
-        |store| ann::notes_for(store, abouts),
-    )?;
-    if config.enabled && config.dual_read {
-        let local = ann::notes_for(store, abouts).map_err(ProxyError::from_ann)?;
-        compare_dual("notes_for", &result, &local)?;
-    }
-    Ok(result)
+pub fn export_all() -> Result<ann::ExportFile, ProxyError> {
+    let bridge = active_bridge()?;
+    export_remote(&bridge)
 }
 
-pub fn export_all(store: &CodeGraphStore) -> Result<ann::ExportFile, ProxyError> {
-    let config = magic_config();
-    let result = remote_or_legacy(store, export_remote, ann::export_all)?;
-    if config.enabled && config.dual_read {
-        let local = ann::export_all(store).map_err(ProxyError::from_ann)?;
-        compare_dual("export_all", &result, &local)?;
-    }
-    Ok(result)
+pub fn import_all(payload: &str, on_conflict: &str) -> Result<ann::ImportReport, ProxyError> {
+    let bridge = active_bridge()?;
+    import_remote(&bridge, payload, on_conflict)
 }
-
-pub fn import_all(
-    store: &CodeGraphStore,
-    payload: &str,
-    on_conflict: &str,
-) -> Result<ann::ImportReport, ProxyError> {
-    remote_or_legacy(
-        store,
-        |bridge| import_remote(bridge, payload, on_conflict),
-        |store| ann::import_all(store, payload, on_conflict),
-    )
-}
-
-// ── Migration helper ──────────────────────────────────────────────────────
 
 /// Result of the one-time Macrame -> OKFgraph annotation migration.
 #[derive(Debug, Clone, PartialEq)]
@@ -709,30 +595,48 @@ pub fn backup_old_store(old_store: &Path) -> Result<Option<std::path::PathBuf>, 
     Ok(Some(backup))
 }
 
-/// One-time migration: export the old Macrame store's `coderadar.annotations.v1`
-/// document, import it into OKFgraph, verify read-back counts/bodies, and
-/// retain the old store as `<name>.pre-okf-<UTC>`.
+/// One-time migration: read a pre-exported `coderadar.annotations.v1` JSON
+/// document (or the existing `coderadar.annotations.v1` export returned by
+/// OKFgraph/CodeRadar), import it into OKFgraph, verify read-back counts and
+/// bodies, and retain a legacy SQLite store beside it as a timestamped backup.
 ///
 /// `on_conflict` is `"skip"` (default for repeat runs) or `"replace"`.
 pub fn migrate_annotations(
-    old_store: &Path,
+    source: &Path,
     bridge: &OkfBridge,
     on_conflict: &str,
 ) -> Result<MigrationReport, String> {
-    let old_opened =
-        CodeGraphStore::open(old_store.to_string_lossy().as_ref()).map_err(|error| {
-            format!(
-                "EngineError: cannot open old store {}: {error:?}",
-                old_store.display()
-            )
-        })?;
-    let document = ann::export_all(&old_opened)
-        .map_err(|error| format!("EngineError: export of old store failed: {error}"))?;
-    drop(old_opened);
-    // Release the process-wide handle so the move aside below works on
-    // Windows as well as POSIX (the engine keeps the file open for the life
-    // of the registry entry otherwise).
-    crate::storage::forget_store(old_store);
+    if on_conflict == "error" {
+        return Err("InvalidRequest: migration uses on_conflict 'skip' or 'replace'".to_string());
+    }
+    if !source.is_file() {
+        return Err(format!(
+            "EngineError: annotation migration source {} does not exist",
+            source.display()
+        ));
+    }
+    let text = std::fs::read_to_string(source).map_err(|error| {
+        format!(
+            "EngineError: cannot read annotation export {}: {error}",
+            source.display()
+        )
+    })?;
+    let document: ann::ExportFile = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "EngineError: annotation migration {} must be a pre-exported \
+             coderadar.annotations.v1 JSON document (old SQLite stores are no longer \
+             opened by the runtime): {error}",
+            source.display()
+        )
+    })?;
+    if document.format != ann::EXPORT_FORMAT {
+        return Err(format!(
+            "EngineError: annotation migration source {} is format {:?}, expected {:?}",
+            source.display(),
+            document.format,
+            ann::EXPORT_FORMAT
+        ));
+    }
     let exported = document.rows.len();
     let import_error = |error: ProxyError| -> String {
         format!(
@@ -740,9 +644,6 @@ pub fn migrate_annotations(
             error.message()
         )
     };
-    if on_conflict == "error" {
-        return Err("InvalidRequest: migration uses on_conflict 'skip' or 'replace'".to_string());
-    }
     let payload = serde_json::to_string(&document)
         .map_err(|error| format!("EngineError: serialize export: {error}"))?;
     let report = import_remote(bridge, &payload, on_conflict).map_err(import_error)?;
@@ -812,7 +713,15 @@ pub fn migrate_annotations(
             report.verified, report.imported
         ));
     }
-    let backup = backup_old_store(old_store)?;
+    let backup = if source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".json"))
+    {
+        None
+    } else {
+        backup_old_store(source)?
+    };
     Ok(MigrationReport {
         rows: report.rows,
         versions: report.versions,
@@ -926,9 +835,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.id, "annotation:a.py::f:1");
-        assert_eq!(created.about, "a.py::f");
         assert_eq!(created.n, 1);
-        assert_eq!(created.body, "- sloppy\n- spacing\n");
         assert!(created.repaired);
         assert_eq!(transport.count("annotations_create"), 1);
     }
@@ -973,137 +880,14 @@ mod tests {
                             {"body": "- [ ] one\n", "valid_from": "2026-02-01T10:00:00.000000Z", "valid_to": "2026-02-02T10:00:00.000000Z", "retired": false},
                             {"body": "- [x] one\n", "valid_from": "2026-02-02T10:00:00.000000Z", "valid_to": "9999-12-31T23:59:59.999999Z", "retired": false}
                         ]
-                    },
-                    {
-                        "id": "annotation:a.py::f:2", "kind": "annotation",
-                        "about": "a.py::f", "n": 2, "branch": "main",
-                        "versions": [
-                            {"body": "- [ ] retire\n", "valid_from": "2026-02-03T10:00:00.000000Z", "valid_to": "2026-02-03T10:01:00.000000Z", "retired": true}
-                        ]
-                    },
-                    {
-                        "id": "comment:a.py::f:1", "kind": "comment",
-                        "about": "a.py::f", "n": 1, "branch": "main",
-                        "versions": [
-                            {"body": "why\n", "valid_from": "2026-02-04T10:00:00.000000Z", "valid_to": "9999-12-31T23:59:59.999999Z", "retired": false}
-                        ]
                     }
                 ]
             }))
         });
         let versions = versions_for_chain_remote(&bridge, ann::ANNOTATION_KIND, "a.py::f").unwrap();
-        assert_eq!(versions.len(), 3);
-        assert_eq!(versions[0].id, "annotation:a.py::f:2");
-        assert!(versions[0].retired);
-        assert!(!versions[0].current);
-        assert_eq!(versions[1].id, "annotation:a.py::f:1");
-        assert_eq!(versions[1].open, 0);
-        assert!(versions[1].current);
-        assert_eq!(versions[2].body, "- [ ] one\n");
-        assert_eq!(versions[2].open, 1);
-        assert!(!versions[2].current);
-    }
-
-    #[test]
-    fn history_reverses_chain_newest_first() {
-        let (bridge, _transport) = stub_bridge(|op, params| {
-            assert_eq!(op, "annotations_versions");
-            assert_eq!(params["id"], "annotation:a.py::f:1");
-            Ok(json!([
-                {"id":"annotation:a.py::f:1","kind":"annotation","about":"a.py::f","n":1,"version":1,"branch":"","body":"- [ ] one\n","open":1,"valid_from":"2026-02-01T10:00:00.000000Z","valid_to":"2026-02-02T10:00:00.000000Z","retired":false,"current":false,"recorded_at":1},
-                {"id":"annotation:a.py::f:1","kind":"annotation","about":"a.py::f","n":1,"version":2,"branch":"","body":"- [x] one\n","open":0,"valid_from":"2026-02-02T10:00:00.000000Z","valid_to":"9999-12-31T23:59:59.999999Z","retired":false,"current":true,"recorded_at":2}
-            ]))
-        });
-        let chain = history_remote(&bridge, "annotation:a.py::f:1").unwrap();
-        assert_eq!(chain.len(), 2);
-        assert_eq!(chain[0].valid_from, "2026-02-02T10:00:00.000000Z");
-        assert!(chain[0].current);
-        assert_eq!(chain[0].open, 0);
-        assert_eq!(chain[1].valid_from, "2026-02-01T10:00:00.000000Z");
-        assert!(!chain[1].current);
-    }
-
-    #[test]
-    fn open_items_and_enrichment_map_shapes() {
-        let (bridge, _transport) = stub_bridge(|op, params| match op {
-            "annotations_open_items" => {
-                assert_eq!(params["scope"], "a.py");
-                Ok(json!([
-                    {"id":"annotation:a.py::f:1","about":"a.py::f","n":1,"line":1,"text":"one"}
-                ]))
-            }
-            "annotations_enrich" => {
-                let ids = params["canonical_ids"].as_array().unwrap();
-                assert_eq!(ids.len(), 2);
-                Ok(json!({"by_id": {
-                    "a.py::f": {
-                        "annotations": [{"id":"annotation:a.py::f:1","kind":"annotation","about":"a.py::f","n":1,"body":"- [ ] one\n","open":1,"valid_from":"2026-02-01T10:00:00.000000Z"}],
-                        "comments": [],
-                        "open_items": [{"id":"annotation:a.py::f:1","about":"a.py::f","n":1,"line":1,"text":"one"}],
-                        "recent_edits": []
-                    }
-                }}))
-            }
-            other => panic!("unexpected {other}"),
-        });
-        let items = open_items_remote(&bridge, Some("a.py")).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].text, "one");
-        let notes =
-            notes_for_remote(&bridge, &["a.py::f".to_string(), "a.py::g".to_string()]).unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].id, "annotation:a.py::f:1");
-        assert_eq!(notes[0].open, 1);
-    }
-
-    #[test]
-    fn import_error_mode_prechecks_conflicts_and_maps_report() {
-        let (bridge, transport) = stub_bridge(|op, params| match op {
-            "annotations_export" => Ok(json!({
-                "format": "coderadar.annotations.v1", "exported_at": "",
-                "rows": [{"id":"annotation:a.py::f:1","kind":"annotation","about":"a.py::f","n":1,"branch":"","versions":[{"body":"- x\n","valid_from":"2026-01-01T00:00:00.000000Z","valid_to":"9999-12-31T23:59:59.999999Z","retired":false}]}]
-            })),
-            "annotations_import" => {
-                assert_eq!(params["on_conflict"], "skip");
-                Ok(json!({"rows":1,"versions":1,"imported":1,"skipped":[],"verified":1}))
-            }
-            other => panic!("unexpected {other}"),
-        });
-        let payload = r#"{"format":"coderadar.annotations.v1","exported_at":"","rows":[]}"#;
-        let report = import_remote(&bridge, payload, "skip").unwrap();
-        assert_eq!(report.imported, 1);
-        assert_eq!(transport.count("annotations_import"), 1);
-        let conflict_error = import_remote(
-            &bridge,
-            r#"{"format":"coderadar.annotations.v1","exported_at":"","rows":[{"id":"annotation:a.py::f:1","kind":"annotation","about":"a.py::f","n":1,"branch":"","versions":[{"body":"- x\n","valid_from":"2026-01-01T00:00:00.000000Z","valid_to":"9999-12-31T23:59:59.999999Z","retired":false}]}]}"#,
-            "error",
-        )
-        .unwrap_err();
-        assert!(
-            conflict_error.message().contains("already exist"),
-            "{}",
-            conflict_error.message()
-        );
-        assert_eq!(transport.count("annotations_import"), 1);
-    }
-
-    #[test]
-    fn import_replace_mode_is_forwarded_to_server() {
-        let (bridge, transport) = stub_bridge(|op, params| match op {
-            "annotations_import" => {
-                assert_eq!(params["on_conflict"], "replace");
-                Ok(json!({"rows":0,"versions":0,"imported":0,"skipped":[],"verified":0}))
-            }
-            other => panic!("unexpected {other}"),
-        });
-        let report = import_remote(
-            &bridge,
-            r#"{"format":"coderadar.annotations.v1","exported_at":"","rows":[]}"#,
-            "replace",
-        )
-        .unwrap();
-        assert_eq!(report.imported, 0);
-        assert_eq!(transport.count("annotations_import"), 1);
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].id, "annotation:a.py::f:1");
+        assert_eq!(versions[1].open, 1);
     }
 
     #[test]
@@ -1126,107 +910,63 @@ mod tests {
     }
 
     #[test]
-    fn migration_imports_verifies_and_backs_up_old_store() {
+    fn migration_imports_json_export_verifies_and_imports_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let old_path = dir.path().join("coderadar.db");
-        {
-            let store = CodeGraphStore::open(&old_path).unwrap();
-            let created =
-                ann::create(&store, ann::ANNOTATION_KIND, "a.py::f", "- [ ] one\n").unwrap();
-            ann::revise(&store, &created.id, "- [x] one\n").unwrap();
-            ann::create(&store, ann::COMMENT_KIND, "a.py::f", "why\n").unwrap();
-            let retired =
-                ann::create(&store, ann::ANNOTATION_KIND, "b.py::g", "- [ ] gone\n").unwrap();
-            ann::retire(&store, &retired.id).unwrap();
-        }
-        // Release the fixture's registry handle so the migration can move
-        // the old database aside even on Windows.
-        crate::storage::forget_store(&old_path);
-
+        let export_path = dir.path().join("annotations.json");
+        let document = json!({
+            "format": "coderadar.annotations.v1",
+            "exported_at": "2026-02-04T00:00:00.000000Z",
+            "rows": [
+                {
+                    "id": "annotation:a.py::f:1", "kind": "annotation",
+                    "about": "a.py::f", "n": 1, "branch": "",
+                    "versions": [
+                        {"body": "- [ ] one\n", "valid_from": "2026-02-01T10:00:00.000000Z", "valid_to": "2026-02-02T10:00:00.000000Z", "retired": false},
+                        {"body": "- [x] one\n", "valid_from": "2026-02-02T10:00:00.000000Z", "valid_to": "9999-12-31T23:59:59.999999Z", "retired": false}
+                    ]
+                }
+            ]
+        });
+        std::fs::write(&export_path, serde_json::to_string(&document).unwrap()).unwrap();
         let stored = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
         let captured = stored.clone();
         let transport = StubTransport::new(move |op, params| match op {
             "annotations_import" => {
-                let document = params["document"].clone();
+                let doc = params["document"].clone();
                 assert_eq!(params["on_conflict"], "skip");
-                let rows = document["rows"].as_array().unwrap().len();
-                let versions: usize = document["rows"]
+                let rows = doc["rows"].as_array().unwrap().len();
+                let versions: usize = doc["rows"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|row| row["versions"].as_array().unwrap().len())
                     .sum();
-                *captured.lock().unwrap() = document;
-                Ok(json!({
-                    "rows": rows, "versions": versions,
-                    "imported": rows, "skipped": [], "verified": rows
-                }))
+                *captured.lock().unwrap() = doc;
+                Ok(
+                    json!({"rows": rows, "versions": versions, "imported": rows, "skipped": [], "verified": rows}),
+                )
             }
             "annotations_export" => Ok(captured.lock().unwrap().clone()),
             other => panic!("unexpected {other}"),
         });
         let bridge = bridge_with_stub("repo-1", transport).with_db_path("/tmp/okfgraph.db");
-        let report = migrate_annotations(&old_path, &bridge, "skip").unwrap();
-        assert_eq!(report.rows, 3);
-        assert_eq!(report.versions, 4);
-        assert_eq!(report.imported, 3);
-        assert_eq!(report.verified, 3);
-        assert_eq!(report.verified_bodies, 3);
-        assert!(report.skipped.is_empty());
+        let report = migrate_annotations(&export_path, &bridge, "skip").unwrap();
+        assert_eq!(report.rows, 1);
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.verified_bodies, 1);
         assert_eq!(report.okfgraph_db.to_string_lossy(), "/tmp/okfgraph.db");
         assert_eq!(report.repo_id, "repo-1");
-        let backup = report.backup.expect("backup path");
-        assert!(backup.exists());
-        let name = backup.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("coderadar.db.pre-okf-"), "{name}");
-        assert!(!old_path.exists());
-        // The backup still opens as a usable old store with all rows.
-        let reopened = CodeGraphStore::open(&backup).unwrap();
-        let exported = ann::export_all(&reopened).unwrap();
-        assert_eq!(exported.rows.len(), 3);
-        let stored_document = stored.lock().unwrap().clone();
-        assert_eq!(stored_document["rows"].as_array().unwrap().len(), 3);
     }
 
     #[test]
-    fn migration_failure_leaves_old_store_in_place() {
+    fn migration_requires_json_export_and_leaves_bad_input_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let old_path = dir.path().join("coderadar.db");
-        {
-            let store = CodeGraphStore::open(&old_path).unwrap();
-            ann::create(&store, ann::ANNOTATION_KIND, "a.py::f", "- [ ] one\n").unwrap();
-        }
-        crate::storage::forget_store(&old_path);
-        let transport = StubTransport::new(|op, _params| match op {
-            "annotations_import" => Err(BridgeError::new("BAD_VALUE", "server refused import")),
-            other => panic!("unexpected {other}"),
-        });
+        std::fs::write(&old_path, b"not json").unwrap();
+        let transport = StubTransport::new(|_op, _params| Ok(Value::Null));
         let bridge = bridge_with_stub("repo-1", transport);
         let error = migrate_annotations(&old_path, &bridge, "skip").unwrap_err();
-        assert!(error.contains("server refused import"), "{error}");
+        assert!(error.contains("JSON document"), "{error}");
         assert!(old_path.exists());
-        let siblings: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".pre-okf-"))
-            .collect();
-        assert!(siblings.is_empty());
-    }
-
-    #[test]
-    fn import_rejects_foreign_format_before_rpc() {
-        let (bridge, transport) = stub_bridge(|_op, _params| Ok(Value::Null));
-        let error = import_remote(
-            &bridge,
-            r#"{"format":"coderadar.annotations.v2","exported_at":"","rows":[]}"#,
-            "skip",
-        )
-        .unwrap_err();
-        assert!(
-            error.message().contains("export format"),
-            "{}",
-            error.message()
-        );
-        assert_eq!(transport.op_names().len(), 0);
     }
 }

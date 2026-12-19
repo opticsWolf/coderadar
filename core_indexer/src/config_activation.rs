@@ -8,15 +8,36 @@
 //! `ffi_config::set_config` uses the same `apply_config` mapping, so the
 //! Python and Rust front doors cannot drift (M-FFI-TRANSLATES).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use crate::graph;
 use crate::{active_config, ACTIVE_CONFIG};
+
+/// Emit the legacy `[database] path` deprecation warning once per distinct
+/// configured value in this process. Runtime state is always the disposable
+/// `.coderadar/cache/graph.bin`; the configured path is never opened.
+pub(crate) fn warn_deprecated_database_path(configured: &str) {
+    if configured == ".coderadar/cache/graph.bin" {
+        return;
+    }
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut seen) = warned.lock() {
+        if !seen.insert(configured.to_string()) {
+            return;
+        }
+    }
+    eprintln!(
+        "Warning: [database] path = {configured:?} is deprecated; \
+         CodeRadar now maps runtime state to the disposable cache at \
+         .coderadar/cache/graph.bin"
+    );
+}
 
 /// The result of mapping one config object onto `GraphConfig`.
 #[derive(Clone, Debug)]
@@ -97,7 +118,15 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
     }
 
     if let Some(db) = section(root, "database")? {
-        take!(db, "path", "database.path", config.database.path, String);
+        if let Some(configured) = typed::<String>(db, "path", "database.path")? {
+            warn_deprecated_database_path(&configured);
+            config.database.path = ".coderadar/cache/graph.bin".to_string();
+            applied.push((
+                "database.path".to_string(),
+                Value::String(config.database.path.clone()),
+            ));
+        }
+        consumed.insert("database.path".to_string());
         take!(
             db,
             "store_source_blobs",
@@ -265,6 +294,27 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
             "embedding.batch_size",
             config.embedding.batch_size,
             usize
+        );
+        take!(
+            embed,
+            "precision",
+            "embedding.precision",
+            config.embedding.precision,
+            String
+        );
+        take!(
+            embed,
+            "device",
+            "embedding.device",
+            config.embedding.device,
+            String
+        );
+        take!(
+            embed,
+            "store",
+            "embedding.store",
+            config.embedding.store,
+            String
         );
     }
 
@@ -608,6 +658,9 @@ const EMBEDDING_SCHEMA: &[(&str, Schema)] = &[
     ("dimension", Schema::Leaf),
     ("max_body_tokens", Schema::Leaf),
     ("batch_size", Schema::Leaf),
+    ("precision", Schema::Leaf),
+    ("device", Schema::Leaf),
+    ("store", Schema::Leaf),
 ];
 const DATABASE_SCHEMA: &[(&str, Schema)] = &[
     ("path", Schema::Leaf),
@@ -814,6 +867,9 @@ fn config_json(config: &graph::GraphConfig) -> Value {
             "dimension": config.embedding.dimension,
             "max_body_tokens": config.embedding.max_body_tokens,
             "batch_size": config.embedding.batch_size,
+            "precision": &config.embedding.precision,
+            "device": &config.embedding.device,
+            "store": &config.embedding.store,
         },
         "database_policy": {
             "store_source_blobs": config.database.store_source_blobs,
@@ -991,7 +1047,7 @@ mod tests {
         let value = activate_root(dir.path()).expect("activation");
         assert_eq!(value["config_present"], true);
         assert!(value["config_error"].as_str().is_some());
-        assert_eq!(active_config().embedding.model, "BAAI/bge-small-en-v1.5");
+        assert_eq!(active_config().embedding.model, "google/embeddinggemma-2");
     }
 
     #[test]

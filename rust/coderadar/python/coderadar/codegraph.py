@@ -70,7 +70,7 @@ class CodeGraph:
 
     def __init__(self, db_path: str | None = None):
         self._db_path = db_path or str(
-            Path(".coderadar") / "store" / "coderadar.db"
+            Path(".coderadar") / "cache" / "graph.bin"
         )
         self.stats_result: dict[str, Any] = {}
 
@@ -487,9 +487,12 @@ class CodeGraph:
         return watcher
 
     def _root(self) -> str:
-        """Project root implied by the store path this handle carries."""
+        """Project root implied by the runtime path this handle carries."""
         store = Path(self._db_path).resolve()
-        return str(store.parent.parent)
+        for parent in store.parents:
+            if parent.name == ".coderadar":
+                return str(parent.parent)
+        return str(store.parent)
 
 
 def analyze(
@@ -497,7 +500,7 @@ def analyze(
 ) -> CodeGraph:
     """Index ``root`` with Rust and return a handle to the loaded graph."""
     result = _native.analyze(str(root), create_store, list(exclude or []))
-    graph = CodeGraph(str(Path(root) / ".coderadar" / "store" / "coderadar.db"))
+    graph = CodeGraph(str(Path(root) / ".coderadar" / "cache" / "graph.bin"))
     graph.stats_result = result if isinstance(result, dict) else {}
     return graph
 
@@ -837,7 +840,7 @@ def watch_git(
     repo: str = ".", *, poll_ms: int = 1000, store_path: str | None = None
 ) -> GitWatcher:
     """Load ``repo``'s store, then return a git-ref watcher."""
-    store = store_path or str(Path(repo) / ".coderadar" / "store" / "coderadar.db")
+    store = store_path or str(Path(repo) / ".coderadar" / "cache" / "graph.bin")
     graph = load(store, repo)
     watcher = GitWatcher(repo, graph=graph, poll_ms=poll_ms)
     watcher.start()

@@ -10,6 +10,8 @@ universes that must not see the new kinds.
 
 from __future__ import annotations
 
+import os
+
 import coderadar
 import pytest
 from coderadar import ops
@@ -21,7 +23,13 @@ except ImportError:  # pragma: no cover - gate for CI without the extension
     _core = None  # type: ignore[assignment]
     _CORE = False
 
-pytestmark = pytest.mark.skipif(not _CORE, reason="Rust _core extension not built")
+pytestmark = [
+    pytest.mark.skipif(not _CORE, reason="Rust _core extension not built"),
+    pytest.mark.skipif(
+        os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
+        reason="requires a live OKFgraph 0.19 `okf serve` owner (set CODERADAR_OKF_BIN and CODERADAR_LIVE_OKF_TESTS=1)",
+    ),
+]
 
 A = "def alpha():\n    return 1\n"
 

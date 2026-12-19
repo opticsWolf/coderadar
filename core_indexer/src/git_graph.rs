@@ -219,9 +219,47 @@ pub fn resolve_projection(root: &Path, mut projection: ProjectedGraph) -> Projec
     projection
 }
 
+fn apply_cached_synthetic(
+    projection: &mut ProjectedGraph,
+    payload: &CachePayload,
+    files: &BTreeMap<String, GitFileMeta>,
+) {
+    for (id, route) in &payload.routes {
+        if !files.contains_key(&route.file_path) {
+            continue;
+        }
+        projection.routes.insert(
+            id.clone(),
+            Arc::new(Route {
+                id: route.id.clone(),
+                pattern: route.pattern.clone(),
+                file_path: route.file_path.clone(),
+                handler_id: route.handler_id.clone(),
+                methods: route.methods.clone(),
+                framework: route.framework.clone(),
+            }),
+        );
+    }
+    for (source, target) in &payload.synthetic_edges {
+        projection
+            .callees_by_caller
+            .entry(source.clone())
+            .or_default()
+            .insert(target.clone());
+        projection
+            .callers_by_callee
+            .entry(target.clone())
+            .or_default()
+            .insert(source.clone());
+        projection
+            .synthetic_edges
+            .insert((source.clone(), target.clone()));
+    }
+}
+
 fn extract_fragment_bytes(bytes: &[u8], path: &str, language: &Language) -> Option<ProjectedGraph> {
     let source = std::str::from_utf8(bytes).ok()?;
-    let (units, _concepts) = CodeGraph::extract_only(source, path, language).ok()?;
+    let units = CodeGraph::extract_only(source, path, language).ok()?;
     Some(CodeGraph::build_fragment(&units, path, language))
 }
 
@@ -297,7 +335,8 @@ pub fn projection_for_commit(root: &Path, commit: gix::ObjectId) -> Result<GitPr
             },
         );
     }
-    let projection = resolve_projection(root, projection);
+    let mut projection = resolve_projection(root, projection);
+    apply_cached_synthetic(&mut projection, &payload, &files);
     if changed {
         let _ = cache::write(root, &payload);
     }
@@ -372,7 +411,8 @@ pub fn projection_for_worktree(root: &Path) -> Result<GitProjection, String> {
             },
         );
     }
-    let projection = resolve_projection(root, projection);
+    let mut projection = resolve_projection(root, projection);
+    apply_cached_synthetic(&mut projection, &payload, &files);
     if changed && (hist.is_some() || root.join(".coderadar").exists()) {
         let _ = cache::write(root, &payload);
     }
@@ -383,7 +423,7 @@ pub fn projection_for_worktree(root: &Path) -> Result<GitProjection, String> {
 }
 
 pub fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    crate::okf::hash::file_hash_hex(bytes)
 }
 
 fn empty_projection() -> ProjectedGraph {
@@ -684,18 +724,10 @@ pub fn projection_for_read(root: &Path, read: &GitRead) -> Result<GitProjection,
     }
 }
 
-/// Whether a loaded Macrame store has a commit-time history index (written by
-/// `ingest_history` / `migrate_to_commit_time`). Stores without it (a plain
-/// `analyze` or no store) take the Git-backed history path.
-pub fn store_has_commit_history(store: Option<&crate::storage::CodeGraphStore>) -> bool {
-    store.is_some_and(|store| {
-        store
-            .kv_get_sync(crate::graph::ingest::COMMIT_TIME_FORMAT_KEY)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1")
-    })
+/// Phase 3 removed the Macrame commit-history index; history reads always
+/// take the Git-backed path when the project is a Git repository.
+pub fn store_has_commit_history() -> bool {
+    false
 }
 
 /// Projection for a commit sha string (from `ResolvedRead`).

@@ -20,9 +20,20 @@ coderadar init
 coderadar status --format json
 ```
 
-`coderadar init` writes `.coderadar/store/coderadar.db`. Everything after that
-(`query`, `node`, `traverse`, `smells`, `mutation`, `as-of`, …) reads that
-store, and `coderadar mcp serve` serves it over stdio.
+`coderadar init` writes `.coderadar/cache/graph.bin`, a disposable projection
+cache keyed by a BLAKE3 `coderadar.cache.v1` fingerprint of the canonical
+configuration. The graph itself is rebuilt from Git/worktree state; there is no
+`.coderadar/store/coderadar.db` runtime database. Everything after that
+(`query`, `node`, `traverse`, `smells`, `mutation`, `as-of`, …) reads the
+projection cache (or rebuilds it), and `coderadar mcp serve` serves it over
+stdio. New file-state, cache-content, watch and mutation hashes use BLAKE3
+(`coderadar.file.v1`); the legacy SHA-256 `CachedFile.digest` / history
+source-ref contract is preserved.
+
+Legacy `[database] path` settings are accepted with a deprecation warning and
+mapped to the cache/runtime instead of being opened as a database. An old
+`.coderadar/store/coderadar.db` is never opened by the runtime; see
+[Annotation migration](#annotation-migration) below.
 
 ## Prebuilt binaries
 
@@ -44,16 +55,17 @@ supported macOS delivery.
 
 | Target | Build | Runtime requirements |
 |---|---|---|
-| Windows x86_64 (MSVC) | `cargo build --release -p coderadar` | MSVC C runtime (`vcruntime140.dll` — present on any machine with the VC++ redistributable), DirectML/D3D12/DXGI for GPU inference if available |
+| Windows x86_64 (MSVC) | `cargo build --release -p coderadar` | MSVC C runtime (`vcruntime140.dll`; ONNX Runtime is fetched/copied by `ort` at build time) |
 | Linux x86_64 (glibc ≥ 2.28) | same | `libgcc`, `libm`, `libpthread`, `libdl` (standard) |
 | macOS 12+ (arm64/x64) | same | CoreFoundation/Accelerate (system) |
 
 Notes:
 
-- **ONNX Runtime is linked statically.** `fastembed 7.8` pulls the
-  `ms@1.31.0` prebuilt runtime through `ort-sys`; there is no system
-  `onnxruntime.dll`/`.so` to install. Windows builds additionally probe
-  DirectML and fall back to CPU execution when it is unavailable.
+- **Embeddings use `embroider 0.17.1` + `ort 2.0.0-rc.13`.** CodeRadar
+  links the client-only OKFgraph crate and the local embedding stack; it no
+  longer depends on Macrame, libSQL, fastembed, or PyTorch. The optional
+  `--features core_indexer/dynamic-ort` build loads an external ONNX Runtime
+  from `ORT_DYLIB_PATH`.
 - **No Python.** The release binary contains no `python3xx.dll` reference; the
   Python package remains available as a facade for existing callers, but it is
   not part of this install path.
@@ -63,41 +75,49 @@ Notes:
 
 ## First run and embeddings
 
-`init` indexes source code and, if `.coderadar.toml` enables it, computes
-embeddings. The default model is `BAAI/bge-small-en-v1.5`
-(`qdrant/bge-small-en-v1.5-onnx-q`, 384 dimensions, ~67 MB).
+`init` indexes source code and, when requested, computes embeddings for
+indexable entities. The one pinned model is `google/embeddinggemma-2`
+(`512` dimensions, `int8` precision on `cpu`; CUDA `fp16` only when explicitly
+configured). `[embedding]` and the legacy `[okfgraph.embedding]` section merge
+field by field with `[embedding]` winning conflicts. `precision = "auto"` and
+`fp32` are refused rather than silently downgraded.
 
-- The model is downloaded once and cached in `%TEMP%/fastembed_cache`
-  (Windows) or `~/.cache/fastembed` (Unix). Offline installs: copy that cache
-  directory to the target machine.
-- No network and no cache? Either set a deterministic fallback with
-  `CODERADAR_DETERMINISTIC_EMBEDDINGS=1` (vectors are then *not*
-  Python-compatible — opt in deliberately), or index without embeddings.
-- Embedding drift vs. the reference runtime is a recorded contract:
-  ≤5e-4 max component drift with identical ranking. See
-  `rust/golden/embedding_parity.json`.
+- Preprocessing version is `pp2`; dedup keys are
+  `{model}#pp2#{BLAKE3("coderadar.embed_body.v1", embed_text)}`.
+- The model artifact is loaded through `embroider`/`ort`. `CODERADAR_MODEL_CACHE`
+  or `HF_HOME` can name the cache directory.
+- No network and no model artifact? Set
+  `CODERADAR_DETERMINISTIC_EMBEDDINGS=1` to use deterministic hashing vectors
+  (explicit opt-in; they are not Python/model-compatible), or index without
+  embeddings.
+- Vector persistence defaults to the OKFgraph owner
+  (`embedding.store = "okfgraph"`). `embedding.store = "local"` writes a
+  disposable BLAKE3-keyed `.coderadar/cache/vectors.bin`; a dimension/model pin
+  mismatch is refused, and a corrupt cache file is discarded as absent.
+- Deterministic contract metadata lives in
+  `tests/fixtures/okf/embeddings/hash_contract.json`; see
+  `rust/golden/embedding_parity.json`. Real-model vectors are opt-in and never
+  require PyTorch or fastembed.
 
-### Embedding drift reference
+### Embedding contract check
 
-`rust/reference-env.txt` pins the runtime the golden was recorded with
-(`fastembed==0.9.1`, `onnxruntime==1.32.0`, Python 3.13, the
-`qdrant/bge-small-en-v1.5-onnx-q` model file + tokenizer). Re-recording and
-verification are explicit:
+`rust/reference-env.txt` records the deterministic runtime contract
+(`embroider 0.17.1` / `ort 2.0.0-rc.13`, Gemma-2, `pp2`, BLAKE3 hashes).
+Verification is explicit and dependency-free:
 
 ```bash
-# record new vectors (rewrites the golden and the pin file)
-python rust/embedding_parity.py --python <ref-python>
+# verify the deterministic contract against the fixture and golden
+python rust/embedding_parity.py --check
 
-# verify only: recompute the reference, compare to the golden and the pins
-python rust/embedding_parity.py --check --python <ref-python>
+# refresh the deterministic contract metadata
+python rust/embedding_parity.py
 
-# the Rust side of the contract (loads the ONNX model)
-cargo test -p core_indexer embedding_parity -- --ignored
+# the Rust side of the contract
+cargo test -p core_indexer embedding
 ```
 
-The measured drift with the port's ORT build is 4.328e-4 worst-case component
-(mean 2.46e-5), 1.254e-4 max pairwise cosine, with an identical top-3 ranking.
-A different model or preprocessing cannot pass the tolerance.
+No PyTorch/FP32 fallback exists; mismatched model, dimension, or precision pins
+fail loudly.
 
 ## Language server support
 
@@ -118,7 +138,8 @@ LSP over stdio, but are not part of the verified matrix.
 ## Configuration
 
 `.coderadar.toml` in the project root (or any parent) is the single config
-file. All sections are honoured by the binary: `[project]`, `[database]`,
+file. All sections are honoured by the binary: `[project]`, `[database]`
+(legacy `path` accepted with a deprecation warning and mapped to the cache),
 `[languages.*]`, `[resolution]`, `[resolution.lsp]`, `[embedding]`,
 `[smells]`, `[excludes]`, `[retention]`, `[watch]`, and `[okfgraph]`.
 
@@ -127,6 +148,7 @@ Environment knobs that matter during install:
 | Variable | Default | Purpose |
 |---|---|---|
 | `CODERADAR_DETERMINISTIC_EMBEDDINGS` | unset | `1` swaps the model for deterministic hashing vectors |
+| `CODERADAR_MODEL_CACHE` / `HF_HOME` | unset | cache directory for the pinned Gemma-2 model artifact |
 | `CODERADAR_INDEX_WAIT` | `25` | seconds a tool waits for a running index |
 | `CODERADAR_INDEX_HEARTBEAT` | `5` | seconds between "still indexing" notices |
 | `CODERADAR_PARENT_WATCHDOG` | `1` | `0` disables the MCP parent watchdog |
@@ -139,10 +161,11 @@ Environment knobs that matter during install:
 
 ### OKFgraph bridge (`[okfgraph]`)
 
-The bridge is **off by default**; without `[okfgraph] enabled = true` CodeRadar
-keeps its legacy annotation store and mutation path. When enabled, CodeRadar
-talks to an OKFgraph 0.19.0 single-writer owner over `okf-ops/1` HTTP only: it
-never opens or links `okfgraph.db`, and the dependency is built with
+The bridge is **off by default** in the generated template; without
+`[okfgraph] enabled = true`, annotation/comment operations return an explicit
+`OKF_UNAVAILABLE` error naming the remedy. When enabled, CodeRadar talks to an
+OKFgraph 0.19.0 single-writer owner over `okf-ops/1` HTTP only: it never opens
+or links `okfgraph.db`, and the dependency is built with
 `default-features = false, features = ["client-blocking"]` (no `store`,
 `lbug`, or `embed` features).
 
@@ -156,15 +179,17 @@ repo_id = "/absolute/project/root"   # canonical root with forward slashes
 db_path = "okfgraph.db"              # relative to project root unless absolute
 # url = "http://127.0.0.1:8765"      # optional explicit owner URL
 # token_file = "okfgraph.db.serve.token"
-# allow_macrame_fallback = false      # explicit migration-only legacy fallback
-# dual_read = false                   # compare reads against the old store, fail closed
 ```
 
-`[okfgraph.embedding]` holds CodeRadar's explicit pins for its own OKFgraph
-database (`google/embeddinggemma-2`, dimension `512`, `precision = "int8"`,
+`[embedding]` (with legacy `[okfgraph.embedding]` still merged) holds
+CodeRadar's explicit pins for its own OKFgraph database
+(`google/embeddinggemma-2`, dimension `512`, `precision = "int8"`,
 `device = "cpu"`, `preprocess_version = 2`, `store = "okfgraph"`). These are
 CodeRadar configuration, not assumptions about OKFgraph's generic defaults;
-mismatched spaces are refused rather than silently falling back.
+mismatched spaces are refused rather than silently falling back. The
+`embedding.store` value `"local"` switches vector persistence to the disposable
+`.coderadar/cache/vectors.bin`. The Phase 2 `allow_macrame_fallback` and
+`dual_read` flags are legacy no-ops after the Macrame store was removed.
 
 Start the single-writer owner beside the project, then enable the bridge:
 
@@ -178,34 +203,35 @@ When no live owner is reachable, reads/writes that require OKFgraph return an
 explicit `OKF_UNAVAILABLE` error naming the remedy (`okf --db-path <db> serve`).
 Live code-index operations continue without blocking on OKFgraph: `search` and
 `explore` attach batched annotation enrichment when available and otherwise
-keep their rows with an `annotation_warning`. `allow_macrame_fallback = true`
-is the explicit migration flag that lets annotation reads/writes fall back to
-the old Macrame store while the owner is unavailable; it is not enabled by
-default.
+keep their rows with an `annotation_warning`. Annotations and comments are
+served only through OKFgraph; there is no local SQLite fallback.
 
 Mutations record provenance synchronously in one batched
 `provenance_record_edit` call after each attempt. The result reports
-`provenance`; if recording fails and fallback is disabled the command returns
-an explicit error (the mutation has already applied), while
-`allow_macrame_fallback = true` attaches `provenance_warning` instead. Each
-event uses UUIDv7 ids, `CODERADAR_SESSION_ID` (or a generated per-process id),
-BLAKE3 `coderadar.file.v1` hashes, a unified diff, `git:<HEAD>` (or `event:` /
-`git:unborn` when no commit exists) `based_on`, and prepends an `external_edit`
-event in the same batch when a stale file hash is detected.
+`provenance`; if recording fails while the bridge is enabled, the applied
+mutation result carries `provenance_warning` and `provenance_error` (the batch
+remains inspectable). Each event uses UUIDv7 ids, `CODERADAR_SESSION_ID` (or a
+generated per-process id), BLAKE3 `coderadar.file.v1` hashes, a unified diff,
+`git:<HEAD>` (or `event:` / `git:unborn` when no commit exists) `based_on`, and
+prepends an `external_edit` event in the same batch when a stale file hash is
+detected.
 
-Migrate existing annotations once, then verify the result:
+### Annotation migration
+
+`coderadar migrate annotations` reads a pre-exported `coderadar.annotations.v1`
+JSON document, imports it into the OKFgraph owner, reads back and verifies row
+counts, bodies, intervals and identities. Old SQLite stores are no longer
+opened by the runtime; a legacy `.db` file passed as input fails explicitly and
+is left untouched. A non-`.json` source that contains a valid JSON export is
+retained after success as `<name>.pre-okf-<UTC>` (never deleted).
 
 ```bash
-coderadar migrate annotations --store .coderadar/store/coderadar.db --okfgraph okfgraph.db
+coderadar migrate annotations --store annotations.json --okfgraph okfgraph.db
 # optional: --url URL --token-file PATH --repo-id ID --on-conflict skip|replace --format text|json
 ```
 
-Migration exports the old store as `coderadar.annotations.v1`, imports it into
-the OKFgraph owner, reads back and verifies row counts, bodies, intervals and
-identities, and retains the old store renamed to
-`coderadar.db.pre-okf-<UTC>` (never deleted). Use `dual_read = true` during
-the cutover to compare OKFgraph reads against the old store and fail closed on
-any mismatch.
+There is no dual-read mode anymore; cutover means importing the exported JSON
+and then reading annotations back from OKFgraph.
 
 ## Verifying an install
 

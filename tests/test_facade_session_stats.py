@@ -53,8 +53,11 @@ before = coderadar.blob_stats()
 assert before["stored"] == 0, before
 coderadar.analyze(".", True, None)
 after = coderadar.blob_stats()
-assert after["stored"] >= 1, after
+# Phase 3 removed the Macrame blob store: analyze writes no database blobs.
+assert after["stored"] == 0, after
 assert coderadar.edge_persist_error() is None
+assert not (coderadar.Path(".coderadar/store/coderadar.db").exists()
+            if hasattr(coderadar, "Path") else False)
 print(json.dumps({"stored": after["stored"], "bytes": after["bytes"]}))
 """
     env = os.environ.copy()
@@ -69,5 +72,5 @@ print(json.dumps({"stored": after["stored"], "bytes": after["bytes"]}))
     )
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
-    assert report["stored"] >= 1
-    assert report["bytes"] > 0
+    assert report["stored"] == 0
+    assert report["bytes"] == 0

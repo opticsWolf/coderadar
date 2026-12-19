@@ -143,7 +143,7 @@ impl DebounceEventHandler for EventBridge {
                     if self.write_guard.is_suppressed(&e.path) {
                         let hash = std::fs::read(&e.path)
                             .ok()
-                            .map(|b| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&b)))
+                            .map(|b| crate::okf::hash::file_hash_hex(&b))
                             .unwrap_or_default();
                         if self.write_guard.should_drop(&e.path, &hash) {
                             return None;

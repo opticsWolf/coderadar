@@ -18,11 +18,17 @@ pub fn hash_span(source: &str, start: usize, end: usize) -> u64 {
     if end <= start {
         return 0;
     }
-    source
-        .as_bytes()
-        .get(start..end)
-        .map(xxhash_rust::xxh3::xxh3_64)
-        .unwrap_or(0)
+    let Some(bytes) = source.as_bytes().get(start..end) else {
+        return 0;
+    };
+    // Persisted/cross-component content digests use the BLAKE3 file-state
+    // domain (plan §4.3). The projection still stores a u64 fingerprint for
+    // compact in-RAM change comparison; taking the leading 8 bytes of the
+    // domain-separated 32-byte digest keeps it BLAKE3-derived.
+    let digest = crate::okf::hash::derive_32(crate::okf::hash::FILE_DOMAIN, bytes);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(head)
 }
 
 /// Parse quality of a single entity, read off its own subtree.

@@ -1,12 +1,12 @@
 ---
 name: coderadar-mcp
-description: "Use CodeRadar's MCP tools (coderadar_*) for codebase intelligence on an indexed project: structural search, call graphs, blast radius, history-as-of, semantic search, smells, dead code, clones, and dry-run-first mutations. Use when the task needs graph/structural answers instead of grep loops, on any repo with a .coderadar/ store. Install the CLI/index first via the coderadar-cli skill when no store exists."
+description: "Use CodeRadar's MCP tools (coderadar_*) for codebase intelligence on an indexed project: structural search, call graphs, blast radius, history-as-of, semantic search, smells, dead code, clones, and dry-run-first mutations. Use when the task needs graph/structural answers instead of grep loops, on any repo with a .coderadar/ cache. Install the CLI/index first via the coderadar-cli skill when no store exists."
 ---
 
 # CodeRadar MCP
 
-CodeRadar is a local-first semantic code graph (tree-sitter + Macrame
-ledger + FTS5 + embeddings). Twenty-eight `coderadar_*` tools answer
+CodeRadar is a local-first semantic code graph (tree-sitter + in-memory
+BM25 lexical search + Gemma-2 embeddings + OKFgraph annotations). Twenty-eight `coderadar_*` tools answer
 structural questions in one round-trip: what calls this, what breaks if
 this changes, what did this look like at time T, where are the smells.
 
@@ -21,11 +21,11 @@ this changes, what did this look like at time T, where are the smells.
 
 ## Setup
 
-1. The project needs a `.coderadar/store/coderadar.db`. Check with
+1. The project needs a `.coderadar/cache/graph.bin` disposable cache/projection. Check with
    `coderadar_status` (or `coderadar_set_project` with a `project_path`
    to point at the repo — the server follows its working directory
    otherwise, so prefer passing `project_path` explicitly).
-2. No store: use the `coderadar-cli` skill (`coderadar init`) first,
+2. No cache: use the `coderadar-cli` skill (`coderadar init`) first,
    then come back here.
 3. The agent-facing docs ship in the wheel as MCP resources:
    `skills://coderadar-mcp`, `skills://coderadar-cli` and

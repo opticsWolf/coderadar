@@ -431,7 +431,7 @@ def create_server(graph: Any) -> MCPServer:
         description=(
             "Compute and store embedding vectors for all entities in the index "
             "(functions, classes, modules, imports, constants, type aliases). "
-            "Uses fastembed (BAAI/bge-small-en-v1.5) for local embedding generation. "
+            "Uses the native embroider Gemma-2 INT8 embedding model (512d) for local embedding generation. "
             "This is a prerequisite for coderadar_search_similar — without embeddings, "
             "semantic search returns 'no embeddings found'. Run once after indexing. "
             "Subsequent runs skip unchanged functions via content hash dedup. "
@@ -1663,7 +1663,7 @@ def _compute_embeddings(graph: Any, model_name: str | None = None,
     except ops.OpError as e:
         return _op_message(e)
     except Exception as e:  # noqa: BLE001 - MCP tool boundary returns errors, never raises
-        return f"Embedding generation failed: {e}\n\nEnsure fastembed is installed: pip install fastembed"
+        return f"Embedding generation failed: {e}"
     return render.compute_embeddings(metrics)
 
 

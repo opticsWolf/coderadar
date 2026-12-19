@@ -8,7 +8,6 @@ callers read.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Any
 
@@ -22,6 +21,8 @@ from .. import (
 )
 
 PREPROCESS_VERSION = _preprocess_version()
+DEFAULT_MODEL = "google/embeddinggemma-2"
+DEFAULT_DIMENSION = 512
 
 
 class EmbeddingUnavailable(RuntimeError):
@@ -61,19 +62,9 @@ def stored_key_model(stored_hash: str) -> str | None:
     return _stored_key_model(stored_hash)
 
 
-try:  # Python uses xxhash when installed, else its SHA-256 fallback.
-    import xxhash  # noqa: F401
-
-    _HAVE_XXHASH = True
-except ImportError:
-    _HAVE_XXHASH = False
-
-
 def compute_content_hash(data: bytes) -> str:
-    """Content hash for dedup: xxHash3-64, or SHA-256[:16] without xxhash."""
-    if _HAVE_XXHASH:
-        return _content_hash(bytes(data))
-    return hashlib.sha256(bytes(data)).hexdigest()[:16]
+    """BLAKE3 embed-body digest (`coderadar.embed_body.v1`), lowercase hex."""
+    return _content_hash(bytes(data))
 
 
 class EmbeddingDedup:
@@ -81,8 +72,8 @@ class EmbeddingDedup:
 
     def __init__(
         self,
-        model_name: str = "BAAI/bge-small-en-v1.5",
-        dimension: int = 384,
+        model_name: str = DEFAULT_MODEL,
+        dimension: int = DEFAULT_DIMENSION,
         max_body_tokens: int = 2000,
         batch_size: int = 32,
     ):

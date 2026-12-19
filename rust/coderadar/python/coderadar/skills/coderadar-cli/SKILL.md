@@ -1,6 +1,6 @@
 ---
 name: coderadar-cli
-description: "Use the CodeRadar CLI in a terminal for codebase intelligence: init, status, reindex, query, traverse, callers/callees, and mutations on an indexed project. Use when MCP is unavailable, for scripting, or to create/refresh the .coderadar/ store the coderadar-mcp skill queries. Teaches current command names (pre-0.13 aliases removed) and installs the bundled MCP + CLI skill packs (`coderadar skills install`)."
+description: "Use the CodeRadar CLI in a terminal for codebase intelligence: init, status, reindex, query, traverse, callers/callees, and mutations on an indexed project. Use when MCP is unavailable, for scripting, or to create/refresh the .coderadar/ cache the coderadar-mcp skill queries. Teaches current command names (pre-0.13 aliases removed) and installs the bundled MCP + CLI skill packs (`coderadar skills install`)."
 ---
 
 # CodeRadar CLI
@@ -19,12 +19,12 @@ are gone in 0.13.
 
 ```bash
 cd <repo>
-coderadar init            # one-shot: walks, indexes, creates .coderadar/
+coderadar init            # one-shot: walks, indexes, creates .coderadar/ cache
 coderadar status          # what is indexed, how stale
 ```
 
 `status` reports `store_fresh`: `false` means reindex (cheap path loads
-the store and updates changed files only).
+the disposable cache/projection and updates changed files only).
 
 ## Skills
 
@@ -190,6 +190,12 @@ canonical commands and flags above.
 - MCP `coderadar_set_project` has no separate CLI command: use `-C/--project`
   (`coderadar -C ../other status`). One process serves one root.
 - Keep using normal file tools for raw reads; use the graph for structure.
+- Runtime state lives in the disposable `.coderadar/cache/graph.bin`; there is
+  no SQLite/Macrame store. Annotation commands require `[okfgraph] enabled = true`
+  and a live `okf --db-path <db> serve` owner.
+- Legacy ledger-only commands (`verify-history`, `ingest-status`, `rebuild-store`,
+  `store-repair`, `ingest-history`, `migrate-to-commit-time`) remain listed as
+  explicit unsupported surfaces until their Phase 4 removal.
 - History reads are CLI-first-class: `as-of` for names at T,
   `verify-history` for whether the bytes exist at all, `changes-between`
   for what changed between two instants. Retention

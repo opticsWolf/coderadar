@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 
 import pytest
@@ -16,15 +15,13 @@ def module(name: str):
     return importlib.import_module(f"coderadar_rs.{name}")
 
 
-def test_content_hash_matches_the_python_fallback_rule() -> None:
+def test_content_hash_matches_the_blake3_embed_body_rule() -> None:
+    from coderadar.embedding._blake3 import derive_key_hex
+
     dedup = module("embedding.dedup")
     data = b"def greet():\n    return 1\n"
-    try:
-        import xxhash
-    except ImportError:
-        expected = hashlib.sha256(data).hexdigest()[:16]
-    else:
-        expected = xxhash.xxh3_64(data).hexdigest()
+    expected = derive_key_hex("coderadar.embed_body.v1", data)
+    assert len(expected) == 64
     assert dedup.compute_content_hash(data) == expected
 
 
@@ -35,9 +32,10 @@ def test_embed_text_key_and_model_round_trip() -> None:
     assert dedup.embed_body({"name": "Widget", "signature": "class Widget"}, "class") == (
         "class Widget"
     )
-    key = dedup.embed_cache_key("abc123", "BAAI/bge-small-en-v1.5")
-    assert key == f"BAAI/bge-small-en-v1.5#pp{dedup.PREPROCESS_VERSION}#abc123"
-    assert dedup.stored_key_model(key) == "BAAI/bge-small-en-v1.5"
+    assert dedup.PREPROCESS_VERSION == 2
+    key = dedup.embed_cache_key("abc123", "google/embeddinggemma-2")
+    assert key == "google/embeddinggemma-2#pp2#abc123"
+    assert dedup.stored_key_model(key) == "google/embeddinggemma-2"
     assert dedup.stored_key_model("abc123") is None
 
 

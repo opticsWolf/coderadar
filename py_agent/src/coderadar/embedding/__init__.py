@@ -24,18 +24,27 @@ __all__ = [
 
 
 def embedding_settings():
-    """The (model_name, dimension) the whole process must agree on.
+    """The effective (model_name, dimension) the whole process agrees on.
 
-    Read from `.coderadar.toml` when the project sets `[embedding]`, else the
-    package default. Index-time and query-time both call this: they used to
-    name different models with different dimensions, which produces a search
-    that returns confident nonsense rather than an error.
+    Merges the canonical `[embedding]` section with the legacy
+    `[okfgraph.embedding]` pins: a field changed from its default in either
+    section wins, and `[embedding]` wins when both changed. Broken config
+    falls back to the package default.
     """
     from pathlib import Path
 
-    from coderadar.config import EmbeddingConfig, load_config
+    from coderadar.config import EmbeddingConfig, _OkfgraphEmbeddingConfig, load_config
+
+    defaults = EmbeddingConfig()
+    legacy_defaults = _OkfgraphEmbeddingConfig()
     try:
-        cfg = load_config(Path.cwd()).embedding
+        loaded = load_config(Path.cwd())
     except Exception:  # noqa: BLE001 - broken config falls back to package default
-        cfg = EmbeddingConfig()
-    return cfg.model, cfg.dimension
+        cfg, legacy = defaults, legacy_defaults
+    else:
+        cfg, legacy = loaded.embedding, loaded.okfgraph.embedding
+    model = cfg.model if cfg.model != defaults.model else (
+        legacy.model if legacy.model != legacy_defaults.model else defaults.model)
+    dimension = cfg.dimension if cfg.dimension != defaults.dimension else (
+        legacy.dimension if legacy.dimension != legacy_defaults.dimension else defaults.dimension)
+    return model, dimension

@@ -5,13 +5,11 @@ use petgraph::graph::NodeIndex;
 
 mod api_rows_tests;
 mod call_graph_tests;
-mod embedding_parity_tests;
 mod embedding_tests;
 mod import_graph_tests;
 mod indexing_tests;
 mod inheritance_tests;
 mod mro_tests;
-mod persistence_tests;
 mod projection_tests;
 mod query_compile_tests;
 mod suffix_winner_tests;
@@ -87,13 +85,4 @@ fn fn_id_of(proj: &ProjectedGraph, name: &str) -> String {
         .find(|(_, f)| f.name == name)
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| panic!("function `{}` should be indexed", name))
-}
-
-/// Helper: create a CodeGraph with a real Macrame store in a temp dir.
-fn graph_with_temp_store() -> (CodeGraph, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let db_path = dir.path().join("test.db");
-    let store = crate::storage::CodeGraphStore::open(&db_path).expect("open store");
-    let graph = CodeGraph::new(GraphConfig::default()).with_store(store);
-    (graph, dir)
 }

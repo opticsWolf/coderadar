@@ -77,12 +77,12 @@ class ResolutionConfig(BaseModel):
 
 
 class EmbeddingConfig(BaseModel):
-    # One model, one dimension. Index-time and query-time used to disagree
-    # (jina/896 here, BAAI/384 in compute_embeddings and the MCP search path),
-    # which is a broken search however carefully each half behaves. BAAI is
-    # the pair that already worked end to end.
-    model: str = "BAAI/bge-small-en-v1.5"
-    dimension: int = 384
+    # Gemma-2 (512d INT8 on CPU) is CodeRadar's one model and dimension.
+    model: str = "google/embeddinggemma-2"
+    dimension: int = 512
+    precision: str = "int8"
+    device: str = "cpu"
+    store: str = "okfgraph"
     # `truncated_dimension` was removed in §3.1 (DR-11): nothing ever
     # truncated — vectors store full width, one dimension per projection
     # enforced by the Rust write gate. Old TOMLs naming it still load
@@ -92,14 +92,14 @@ class EmbeddingConfig(BaseModel):
 
 
 class DatabaseConfig(BaseModel):
-    """Storage configuration — Macrame embedded bitemporal graph.
+    """Runtime state location.
 
-    Macrame stores entities as Concepts with JSON metadata in content,
-    edges as EdgeAssertions with properties. A single .db file contains
-    the full bitemporal ledger.
+    Phase 3 replaced the Macrame SQLite ledger with the disposable graph cache
+    at `.coderadar/cache/graph.bin`. A legacy `[database] path` is accepted but
+    mapped to that cache with a deprecation warning (never opened as a DB).
     """
-    # Relative to the project root unless absolute. Read by `analyze`.
-    path: str = ".coderadar/store/coderadar.db"
+    # Relative to the project root unless absolute.
+    path: str = ".coderadar/cache/graph.bin"
     # §1.9 (DR-30): source-blob write path. `store_source_blobs=false` is
     # the kill-switch (default on with notice); `blob_exclude` unions with
     # the built-in secret defaults at `set_config`, never replaces them.
@@ -210,11 +210,28 @@ class CodeRadarConfig(BaseModel):
 
 # ── Config Loading ─────────────────────────────────────────────────────────
 
+_WARNED_DATABASE_PATHS: set[str] = set()
+
+
 def load_config(project_root: Path) -> CodeRadarConfig:
     """Load .coderadar.toml from the project root."""
     config_path = project_root / ".coderadar.toml"
     if config_path.exists():
         raw = tomllib.loads(config_path.read_text())
+        configured = (raw.get("database") or {}).get("path")
+        if configured:
+            if str(configured) != ".coderadar/cache/graph.bin":
+                value = str(configured)
+                if value not in _WARNED_DATABASE_PATHS:
+                    _WARNED_DATABASE_PATHS.add(value)
+                    import sys
+                    print(
+                        f"Warning: [database] path = {value!r} is deprecated; "
+                        "CodeRadar now maps runtime state to the disposable cache at "
+                        ".coderadar/cache/graph.bin",
+                        file=sys.stderr,
+                    )
+            raw["database"] = {**raw["database"], "path": ".coderadar/cache/graph.bin"}
         return CodeRadarConfig(**raw)
     return CodeRadarConfig()
 

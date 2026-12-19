@@ -1,7 +1,7 @@
 // CodeRadar v3.6 — CodeGraph Container (§3.4, §9.1)
-// RwLock<Arc<ProjectedGraph>> with Macrame-backed persistence.
-// Hybrid architecture: in-memory projected graph for structural queries,
-// Macrame for agent traversals and bitemporal history.
+// In-memory projected graph with a disposable extraction cache.
+// Live writes mutate the projection; Git history reads rebuild projections
+// from Git + `.coderadar/cache/graph.bin` (OKFgraph migration Phase 3).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,11 +62,6 @@ pub mod cold_start;
 // ── CodeGraph (§3.4, §9.1) — v3.6 Hybrid Architecture ──────────────────────
 
 pub struct CodeGraph {
-    /// Macrame bitemporal graph store — source of truth for all entities and edges.
-    /// Opened once at CodeGraph construction, lives for the process lifetime.
-    /// Optional: None when running without persistence (tests, embedded mode).
-    pub store: Option<Arc<crate::storage::CodeGraphStore>>,
-
     /// The current projected graph, behind an RwLock.
     /// Reads clone the Arc (one atomic increment); writes build a new
     /// ProjectedGraph and swap the Arc.
@@ -89,6 +84,11 @@ pub struct CodeGraph {
     /// Process-local and monotonic — a cheap "did anything change between
     /// these two points" token for `UpdateReport.epoch_before/after`.
     epoch: std::sync::atomic::AtomicU64,
+
+    /// In-memory lexical (BM25) index for the current projection snapshot.
+    /// Rebuilt lazily on the first search after a projection commit; never
+    /// persisted (Phase 3 replaces the FTS5 ledger table).
+    lexical_cache: parking_lot::Mutex<Option<(u64, Arc<crate::lexical::LexicalIndex>)>>,
 }
 
 impl CodeGraph {
@@ -123,7 +123,6 @@ impl CodeGraph {
         };
 
         Self {
-            store: None, // set by caller with CodeGraph::with_store() for persistence
             projection: RwLock::new(Arc::new(projection)),
             import_graph: RwLock::new(ImportGraph::new()),
             call_graph: RwLock::new(CallGraph::new()),
@@ -131,7 +130,24 @@ impl CodeGraph {
             config,
             indexed_at: RwLock::new(0.0),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            lexical_cache: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// The lexical index for the current projection, rebuilt only after a
+    /// projection commit (lazy; no work at analyze/update time when nothing
+    /// searches).
+    pub fn lexical_index(&self) -> Arc<crate::lexical::LexicalIndex> {
+        let epoch = self.epoch();
+        if let Some((cached, index)) = self.lexical_cache.lock().as_ref() {
+            if *cached == epoch {
+                return Arc::clone(index);
+            }
+        }
+        let snapshot = self.snapshot();
+        let index = Arc::new(crate::lexical::LexicalIndex::build(&snapshot));
+        *self.lexical_cache.lock() = Some((epoch, Arc::clone(&index)));
+        index
     }
 
     /// Take an O(1) read snapshot — one Arc clone, one atomic increment on RwLock read.
@@ -197,19 +213,6 @@ impl CodeGraph {
             .get(id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
-    }
-
-    // ── Macrame Store Integration (§10) ────────────────────────────────────
-
-    /// Attach a Macrame store for persistence. Called once after construction.
-    pub fn with_store(mut self, store: crate::storage::CodeGraphStore) -> Self {
-        self.store = Some(Arc::new(store));
-        self
-    }
-
-    /// True if a persistent Macrame store is attached (not test/embedded mode).
-    pub fn has_store(&self) -> bool {
-        self.store.is_some()
     }
 }
 

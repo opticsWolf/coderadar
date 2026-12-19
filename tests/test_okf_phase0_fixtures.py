@@ -13,6 +13,7 @@ These tests exercise the Phase 0 deliverables from
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,10 @@ except ImportError:  # pragma: no cover - CI without the extension
 
 requires_core = pytest.mark.skipif(
     not _CORE, reason="Rust _core extension not built"
+)
+requires_live_okf = pytest.mark.skipif(
+    os.environ.get("CODERADAR_LIVE_OKF_TESTS") != "1",
+    reason="requires a live OKFgraph 0.19 `okf serve` owner (annotation fixtures)",
 )
 
 
@@ -79,6 +84,7 @@ def test_history_fixture_builder_is_deterministic(tmp_path: Path):
 
 
 @requires_core
+@requires_live_okf
 def test_annotation_lint_cases_match_rust_boundary(tmp_path, monkeypatch):
     from coderadar import ops
 
@@ -100,6 +106,7 @@ def test_annotation_lint_cases_match_rust_boundary(tmp_path, monkeypatch):
 
 
 @requires_core
+@requires_live_okf
 @pytest.mark.parametrize(
     "scenario_name",
     [
@@ -201,6 +208,7 @@ def test_annotation_corpus_scenario(tmp_path, monkeypatch, scenario_name):
 
 
 @requires_core
+@requires_live_okf
 def test_annotation_export_v1_imports_and_reexports(tmp_path):
     from coderadar import load, ops
 

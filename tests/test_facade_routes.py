@@ -38,7 +38,7 @@ from pathlib import Path
 import coderadar
 
 coderadar.analyze(".", True, None)
-coderadar.load(".coderadar/store/coderadar.db", ".")
+coderadar.load(".coderadar/cache/graph.bin", ".")
 
 def ids(path):
     return [row["id"] for row in coderadar.resolve(path)["results"]]
@@ -48,14 +48,15 @@ assert ids("/health") == ["app.py::health"], ids("/health")
 src = Path("app.py").read_text() + (
     '\\n@app.route("/orders/<id>")\\ndef get_order(id):\\n    return {}\\n'
 )
-graph = coderadar.CodeGraph(".coderadar/store/coderadar.db")
+Path("app.py").write_text(src)
+graph = coderadar.CodeGraph(".coderadar/cache/graph.bin")
 report = graph.update_file("app.py", src)
 assert report["route_warning"] is None, report
 assert coderadar.node("app.py::flask:route:/orders/<id>")["kind"] == "route"
 assert ids("/orders/:id") == ["app.py::get_order"], ids("/orders/:id")
 
 # The new route is in the store, not only in the refresh report.
-coderadar.load(".coderadar/store/coderadar.db", ".")
+coderadar.load(".coderadar/cache/graph.bin", ".")
 assert ids("/orders/:id") == ["app.py::get_order"], ids("/orders/:id")
 
 src = (

@@ -28,7 +28,6 @@ dependencies = [
     "pydantic>=2.0",
     "click>=8.0",
     "rich>=13.0",
-    "fastembed>=0.3",
     "litellm>=1.0",
     "grep-ast>=0.2",
     "structlog>=23.0",

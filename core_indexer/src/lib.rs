@@ -19,6 +19,7 @@ pub mod fs;
 pub mod git_graph;
 pub mod git_history;
 pub mod graph;
+pub mod lexical;
 pub mod lsp;
 pub mod mcp_catalogue;
 pub mod mcp_runtime;
@@ -35,8 +36,9 @@ pub mod scoring;
 pub mod smells;
 pub mod storage;
 pub mod types;
+pub mod vector_store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ffi_convert::{
@@ -53,9 +55,7 @@ use crate::graph::CodeGraph;
 use crate::graph::ImportGraph;
 use crate::query::exec::{execute_query, QueryIterator};
 use crate::query::grammar::parse_query;
-use crate::types::{
-    Class, Constant, EmbeddingVec, Function, Import, Module, ProjectedGraph, Route, TypeAlias,
-};
+use crate::types::{Class, Constant, Function, Import, Module, ProjectedGraph, Route, TypeAlias};
 
 // ── Python Module ──────────────────────────────────────────────────────────
 
@@ -63,6 +63,9 @@ use crate::types::{
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(analyze, m)?)?;
     m.add_function(wrap_pyfunction!(query_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(embed_texts_py, m)?)?;
+    m.add_function(wrap_pyfunction!(embed_query_text_py, m)?)?;
+    m.add_function(wrap_pyfunction!(embed_preprocess_version_u32, m)?)?;
     m.add_function(wrap_pyfunction!(update_file, m)?)?;
     m.add_function(wrap_pyfunction!(remove_file, m)?)?;
     m.add_function(wrap_pyfunction!(record_checkout, m)?)?;
@@ -300,35 +303,6 @@ where
     f(snap)
 }
 
-/// Map a temporal-engine error onto the Python surface (P4, DR-40):
-/// unknown/refused lineage names are caller errors (`ValueError` →
-/// `InvalidRequest` upstairs), everything else is an engine failure
-/// (`RuntimeError` → `EngineError`). A typo'd branch must refuse loudly,
-/// never read as the trunk.
-fn temporal_err(e: macrame::DbError) -> PyErr {
-    match e {
-        macrame::DbError::UnknownBranch(name) => pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown branch {name:?}: fork it first"
-        )),
-        macrame::DbError::InvalidBranchId(name) => {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid branch name {name:?}"))
-        }
-        other => pyo3::exceptions::PyRuntimeError::new_err(format!("{other:?}")),
-    }
-}
-
-// INV-12 narrowed (P5d): the mode flag records how the store was *filled*
-// — `index-now` by `analyze`, `commit-time` by `ingest-history` — and no
-// longer decides what it may accept. The law is now per row: every row's
-// axes mean what its `source` says (INV-17). A `commit-time` store accepts
-// an observation write, and the rows it writes say so in
-// `extra.coderadar.source`, stamped at the instant the writer saw the tree.
-
-/// Map an ingest failure to the error the Python layer contracts on:
-/// caller-caused refusals (bad branch, bad revision, ancestry, cursor,
-/// mode) are `ValueError` → `InvalidRequest`; store and git-infrastructure
-/// failures are `RuntimeError` → `EngineError`.
-
 // ── PyO3-exposed Graph wrapper ─────────────────────────────────────────────
 
 #[pyclass(name = "CodeGraph")]
@@ -360,20 +334,6 @@ impl PyCodeGraph {
 }
 
 // Entity → dict converters live in ffi/convert.rs (DR-28 split).
-
-/// Where the Macrame store file goes for `root`.
-///
-/// `[database] path` is taken relative to the project root unless it is
-/// already absolute, so a config cannot silently scatter stores outside the
-/// project it configures.
-fn store_path_for(root: &str, db: &graph::DatabaseConfig) -> std::path::PathBuf {
-    let configured = std::path::Path::new(&db.path);
-    if configured.is_absolute() {
-        configured.to_path_buf()
-    } else {
-        std::path::Path::new(root).join(configured)
-    }
-}
 
 /// The file walk `analyze` runs, honouring `[project] roots` and `exclude`.
 ///
@@ -566,132 +526,6 @@ pub(crate) fn path_excluded(
     false
 }
 
-/// Retire live concepts whose file head is not the canonical form (F14
-/// migration): forward-slash `update_file` ids (`tests/x.py::f`), bare
-/// names and absolute paths from absolute-root analyzes. Fresh writes are
-/// canonical since the fix, so anything else is an orphan no write path
-/// will ever touch again — the same reasoning as F6's v1 retirement.
-fn retire_noncanonical_concepts(store: &crate::storage::CodeGraphStore) -> macrame::Result<usize> {
-    use crate::graph::module_resolution::is_canonical_file_head;
-    let doomed: Vec<String> = store
-        .live_concept_ids()?
-        .into_iter()
-        .filter(|id| {
-            let head = id.split("::").next().unwrap_or("");
-            !head.is_empty() && !is_canonical_file_head(head)
-        })
-        .collect();
-    if doomed.is_empty() {
-        return Ok(0);
-    }
-    let (n, _) = store.retire_entities(&doomed)?;
-    Ok(n)
-}
-/// Files inherit their directories' exclusion, so every ancestor dir is
-/// checked too — patterns like `.venv/` only match directories.
-/// Concept ids are `relpath::Qualified.name` (v1 absolute ids never match
-/// the relative matcher and are F6's job).
-fn retire_excluded_concepts(
-    store: &crate::storage::CodeGraphStore,
-    extra: &[String],
-) -> macrame::Result<usize> {
-    // Pattern supply comes from `exclusion_gitignore`, which reads the same
-    // active config the walk just used — the caller's config/project would
-    // be a second source of truth.
-    let matcher = match exclusion_gitignore(extra) {
-        Some(m) => m,
-        None => return Ok(0),
-    };
-    let mut doomed = Vec::new();
-    for id in store.live_concept_ids()? {
-        // The file part never contains `::`; the qualified name may.
-        let file = id.split("::").next().unwrap_or("");
-        if file.is_empty() {
-            continue;
-        }
-        if path_excluded(&matcher, std::path::Path::new(file), false) {
-            doomed.push(id);
-        }
-    }
-    if doomed.is_empty() {
-        return Ok(0);
-    }
-    let (n, _) = store.retire_entities(&doomed)?;
-    Ok(n)
-}
-
-/// The fresh projection's structural triples, for R2-2 edge retraction.
-///
-/// Pure constructor (unit-tested below): every (source, target, kind) the
-/// full index still believes for CALLS / IMPORTS / EXTENDS / OVERRIDES.
-/// CALLS pairs registered as synthetic are EXCLUDED — their ledger life is
-/// under the synthetic kind, so a CALLS-kind row for the same pair is
-/// pre-R2-2 pollution and must be retracted, not kept.
-///
-/// `pub(crate)` for the persistence round-trip test (§2.6): the same
-/// keep set must cover IMPLEMENTS triples.
-pub(crate) fn stale_edge_keep_set(
-    projection: &ProjectedGraph,
-) -> std::collections::HashSet<(String, String, String)> {
-    let mut keep = std::collections::HashSet::new();
-    for (caller, callees) in projection.callees_by_caller.iter() {
-        for callee in callees.iter() {
-            if !projection
-                .synthetic_edges
-                .contains(&(caller.clone(), callee.clone()))
-            {
-                keep.insert((caller.clone(), callee.clone(), "CALLS".to_string()));
-            }
-        }
-    }
-    for (target_mod, importer_mods) in projection.importers.iter() {
-        for importer in importer_mods.iter() {
-            keep.insert((importer.clone(), target_mod.clone(), "IMPORTS".to_string()));
-        }
-    }
-    for (cid, class) in projection.classes.iter() {
-        for base_id in class.resolved_bases.iter() {
-            keep.insert((cid.clone(), base_id.clone(), "EXTENDS".to_string()));
-        }
-        // §2.6: IMPLEMENTS pairs are structural too — without this the
-        // reconciler would retract the edges `persist_edges_scoped`
-        // just asserted.
-        for iface_id in class.resolved_interfaces.iter() {
-            keep.insert((cid.clone(), iface_id.clone(), "IMPLEMENTS".to_string()));
-        }
-    }
-    for (override_fid, base_fid) in projection.overrides_base.iter() {
-        keep.insert((
-            override_fid.clone(),
-            base_fid.clone(),
-            "OVERRIDES".to_string(),
-        ));
-    }
-    // §2.6 slice C: DECORATES pairs are structural too.
-    for (fid, f) in projection.functions.iter() {
-        for dec_id in f.resolved_decorators.iter() {
-            keep.insert((fid.clone(), dec_id.clone(), "DECORATES".to_string()));
-        }
-        // §2.6 slice D: INSTANTIATES pairs are structural too —
-        // Constructor targets read off resolved_calls.
-        for rc in f.resolved_calls.iter() {
-            if let crate::types::ResolvedCall::Constructor(class_id) = rc {
-                keep.insert((fid.clone(), class_id.clone(), "INSTANTIATES".to_string()));
-            }
-        }
-        // §2.6 slice E: REFERENCES pairs are structural too.
-        for target in f.resolved_refs.iter() {
-            keep.insert((fid.clone(), target.clone(), "REFERENCES".to_string()));
-        }
-    }
-    for (cid, class) in projection.classes.iter() {
-        for dec_id in class.resolved_decorators.iter() {
-            keep.insert((cid.clone(), dec_id.clone(), "DECORATES".to_string()));
-        }
-    }
-    keep
-}
-
 // ── analyze() ──────────────────────────────────────────────────────────────
 
 /// What `analyze_inner` has to say once it is done.
@@ -711,7 +545,7 @@ struct AnalyzeOutcome {
 /// Walks `root` (honouring built-in excludes, `.gitignore`, `[project] exclude`
 /// and the one-shot `exclude` patterns), parses and resolves every file with
 /// the GIL released, and returns `{files_indexed, total_entities, failures,
-/// panicked_workers}`. `create_store=True` also creates `.coderadar/store/`;
+/// panicked_workers}`. Runtime state lives only in the disposable cache;
 /// only `coderadar init` should pass it.
 #[pyfunction]
 #[pyo3(signature = (root, create_store = false, exclude = None))]
@@ -752,7 +586,7 @@ pub(crate) fn analyze_inner(
     create_store: bool,
     extra_excludes: &[String],
 ) -> Result<AnalyzeOutcome, String> {
-    use crate::types::{Language, ParseQuality};
+    use crate::types::Language;
     use std::fs;
 
     // §1.9: cumulative blob counters describe the generation this analyze
@@ -762,7 +596,7 @@ pub(crate) fn analyze_inner(
     // must not be inherited from the last one.
     crate::storage::reset_edge_persist_error();
     let config = active_config();
-    let mut graph = CodeGraph::new((*config).clone());
+    let graph = CodeGraph::new((*config).clone());
     // F14: the write-time canonical form strips THIS root — it must be
     // visible before the walk mints the first id, not after the flush.
     // (Previously set at the end; every FileTask fell back to unrooted
@@ -771,53 +605,10 @@ pub(crate) fn analyze_inner(
         .ok()
         .or_else(|| Some(std::path::PathBuf::from(root)));
 
-    // Attach Macrame persistent store — Macrame/libSQL needs a file path, not
-    // a directory.
-    //
-    // The store directory used to be created unconditionally, which made
-    // `analyze` plant the `.coderadar/` marker that root discovery walks up
-    // looking for: guess a root wrongly once, and the next walk-up finds the
-    // marker analyze just left there and re-confirms the wrong root. So the
-    // directory is only created when the caller says to — `coderadar init`
-    // does, nothing else. Without it, an un-initialised project indexes into
-    // memory and persists nothing, which is recoverable; a mis-planted marker
-    // is not.
-    let store_path = store_path_for(root, &config.database);
-    let parent_exists = store_path.parent().map(|p| p.exists()).unwrap_or(false);
-    if create_store && !parent_exists {
-        if let Some(parent) = store_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                eprintln!(
-                    "Warning: Could not create store directory {:?}: {}",
-                    parent, e
-                );
-            }
-        }
-    }
-    if create_store || parent_exists {
-        match crate::storage::CodeGraphStore::open(&store_path) {
-            Ok(store) => {
-                graph = graph.with_store(store);
-            }
-            Err(e) => {
-                eprintln!("Warning: Macrame store not attached: {:?}", e);
-            }
-        }
-        // P5d slice B: `analyze` reindexes the whole tree as the TRUNK's
-        // observation (its flush, sweep and edge pass are trunk-shaped). On
-        // a branch checkout that tree is the branch's, so writing the
-        // trunk's rows would assert branch content on `main` — the exact
-        // wrong answer A-6 exists to prevent. The checkout sweep is not
-        // built yet, so the act refuses rather than guessing.
-        if let Some(store) = graph.store.as_ref() {
-            let checkout = store.observation_lineage(None);
-            if checkout != "main" {
-                return Err(format!(
-                    "the working tree is checked out on {checkout:?}, and analyze reindexes the whole tree on the trunk; check out the trunk, or ingest that lineage with ingest_history (P5d's checkout sweep is not built yet)"
-                ));
-            }
-        }
-    }
+    // Phase 3: no persistent database is opened or created. Live analysis
+    // writes only the in-memory ProjectedGraph and the disposable cache.
+    let _ = create_store;
+
     let root_path = std::path::Path::new(root);
     let mut total_entities = 0usize;
     let mut files_indexed = 0usize;
@@ -827,14 +618,6 @@ pub(crate) fn analyze_inner(
     // reported plain success.
     let mut failures: Vec<String> = Vec::new();
     let mut panicked_workers: usize = 0;
-    // Reconcile absent ledger concepts only after a complete, clean scan. A
-    // walk, file-read, extraction, worker, or recovered-parse failure must
-    // never make good concepts look stale merely because source was missed.
-    let mut reconciliation_safe = root_path.is_dir();
-    let mut all_concepts: Vec<macrame::ConceptUpsert> = Vec::new();
-    // §1.9: file path → source_blob digest, filled while task sources are
-    // alive (end of the walk scope) and read at the v2 flush below.
-    let mut blob_digests = crate::storage::SourceBlobDigests::new();
 
     // Phase 2 disposable extraction cache. Loaded only when `.coderadar`
     // already exists or the project is a Git repository: a bare non-Git
@@ -879,7 +662,6 @@ pub(crate) fn analyze_inner(
                     let file_type = match entry.file_type() {
                         Some(file_type) => file_type,
                         None => {
-                            reconciliation_safe = false;
                             continue;
                         }
                     };
@@ -916,7 +698,6 @@ pub(crate) fn analyze_inner(
                                 });
                             }
                             Err(e) => {
-                                reconciliation_safe = false;
                                 failures.push(format!("{}: {e}", path.display()));
                             }
                         }
@@ -941,7 +722,6 @@ pub(crate) fn analyze_inner(
                                     });
                                 }
                                 Err(e) => {
-                                    reconciliation_safe = false;
                                     failures.push(format!("{}: {e}", path.display()));
                                 }
                             }
@@ -949,7 +729,6 @@ pub(crate) fn analyze_inner(
                     }
                 }
                 Err(e) => {
-                    reconciliation_safe = false;
                     failures.push(format!("project walk: {e}"));
                 }
             }
@@ -1015,9 +794,9 @@ pub(crate) fn analyze_inner(
             let import_graph_ref = &graph.import_graph;
 
             type ChunkResult = Vec<(
-                ProjectedGraph,              // local fragment
-                Vec<macrame::ConceptUpsert>, // concepts
-                Option<CacheMeta>,           // cache metadata for writes
+                ProjectedGraph,    // local fragment
+                Vec<()>,           // legacy concepts slot (empty)
+                Option<CacheMeta>, // cache metadata for writes
             )>;
 
             let mut all_results: Vec<ChunkResult> = Vec::new();
@@ -1056,7 +835,7 @@ pub(crate) fn analyze_inner(
                             }
                             match CodeGraph::extract_only(&task.source, &task.path, &task.language)
                             {
-                                Ok((units, concepts)) => {
+                                Ok(units) => {
                                     let module_id = format!("{}::module", task.path);
                                     ImportGraph::build_import_edges(
                                         import_graph_ref,
@@ -1070,7 +849,7 @@ pub(crate) fn analyze_inner(
                                         &task.path,
                                         &task.language,
                                     );
-                                    results.push((fragment, concepts, task.cache_meta.clone()));
+                                    results.push((fragment, Vec::new(), task.cache_meta.clone()));
                                 }
                                 Err(e) => errors.push(format!("{}: {:?}", task.path, e)),
                             }
@@ -1105,18 +884,6 @@ pub(crate) fn analyze_inner(
                                     pending_cache = Some((meta, fragment.clone()));
                                 }
                             }
-                        }
-                        // Tree-sitter can recover a partial projection from
-                        // malformed source without returning an extraction
-                        // error. Keep old ledger concepts until every file is
-                        // cleanly parsed; absence from a recovered AST is not
-                        // reliable evidence of deletion.
-                        if fragment
-                            .modules
-                            .values()
-                            .any(|module| module.parse_quality != ParseQuality::Clean)
-                        {
-                            reconciliation_safe = false;
                         }
                         let entity_count = fragment.functions.len()
                             + fragment.classes.len()
@@ -1161,9 +928,9 @@ pub(crate) fn analyze_inner(
                                 },
                             );
                         }
+                        let _ = concepts;
                         total_entities += entity_count;
                         files_indexed += 1;
-                        all_concepts.extend(concepts);
                     }
                 }
                 graph.commit_projection(proj);
@@ -1172,52 +939,13 @@ pub(crate) fn analyze_inner(
                 let _ = crate::cache::write(root_path, &cache_payload);
             }
         } // if !tasks.is_empty()
-          // §1.9 put-then-assert, part 1: every file's bytes hit the blob
-          // store while sources are still in memory. Digests are asserted
-          // into module concepts at the v2 flush below — a crash between
-          // leaves orphan blobs at worst (bounded, documented), never a
-          // live digest pointing at absent bytes; retry converges.
-        if let Some(ref store) = graph.store {
-            for task in &tasks {
-                match store.put_source_blob(&task.path, task.source.as_bytes()) {
-                    Ok(crate::storage::BlobOutcome::Stored { digest, .. }) => {
-                        blob_digests.insert(task.path.clone(), digest);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "[diag] blob put failed for {}: {e:?} — continuing without blob",
-                            task.path
-                        );
-                    }
-                }
-            }
-        }
     }
 
-    // Compute MRO and run resolution cascade on all calls.
-    //
-    // v0.8 P1: the concept flush moved INSIDE this block, after the
-    // cascade. v2 concept JSON (built from the FINAL projection) must
-    // commit before edges (FK REFERENCES constraints) yet carry
-    // post-resolution state — notably `Function.resolved_calls` — which
-    // cold start (`load_snapshot`) parses back. The pre-cascade v1 flush
-    // (`upsert_concepts_bulk(&all_concepts)`) is gone; v2 replaces it
-    // entirely (the v1 `all_concepts` collected during extraction are now
-    // discarded — a known, deliberate waste until extraction stops
-    // building them).
+    // Compute MRO and run the resolution cascade on all calls. Live writes
+    // now only mutate the in-memory projection; the cache was written above.
     {
         let mut projection = (*graph.snapshot()).clone();
-        let mut current_concept_ids = HashSet::new();
-        let mut concept_flush_succeeded = true;
-        // Dotted-name resolution (resolve_imports, resolve_all_calls) is O(1)
-        // per lookup once this suffix index is built; without it the cascade
-        // scans every module per import (v0.8 P1: 8.3s of the 46s benchmark).
         crate::graph::rebuild_module_path_index(&mut projection);
-        // §2.5: project path maps (tsconfig/pyproject) precede import
-        // resolution — aliases rewrite specifiers before suffix matching.
-        // Slice B: every nested config is discovered, each anchored to
-        // its own dir; nearest-scope-wins at query time.
         projection.path_maps =
             crate::graph::path_maps::PathMaps::discover(root, &config.project, extra_excludes);
         graph.resolve_imports(&mut projection);
@@ -1229,160 +957,7 @@ pub(crate) fn analyze_inner(
         graph.resolve_all_calls(&mut projection);
         graph.resolve_instantiations(&mut projection);
         graph.resolve_references(&mut projection);
-        // Concept JSON v2 flush — post-cascade, pre-edge (FK order).
-        // Part 2 of put-then-assert: digests computed above are asserted
-        // here. A degraded put (no digest) keeps graph coverage and
-        // self-heals next run (missing digest ⇒ extra mismatch ⇒
-        // re-persist); a failed index for a blob problem would invert the
-        // priority (graph primary, bytes secondary).
-        if let Some(ref store) = graph.store {
-            let mut v2 = crate::storage::build_v2_concepts_all(&projection, &blob_digests);
-            current_concept_ids = v2.iter().map(|concept| concept.id.clone()).collect();
-            // P3 (DR-38): content-version spine — computed here and
-            // appended to the SAME bulk: one flush, one commit, one
-            // generation (P1 `recorded_generations` counts DISTINCT
-            // `recorded_at` per commit). Digest-less modules (degraded
-            // puts) mint no spine; the next successful put starts
-            // their chain.
-            let spine_inputs: Vec<(String, String)> = projection
-                .modules
-                .keys()
-                .filter_map(|id| {
-                    id.strip_suffix("::module").and_then(|file| {
-                        blob_digests
-                            .get(file)
-                            .map(|digest| (id.clone(), digest.clone()))
-                    })
-                })
-                .collect();
-            let analyzed_at = crate::storage::now_iso8601();
-            if !spine_inputs.is_empty() {
-                match store.spine_upserts_for(&spine_inputs, &analyzed_at) {
-                    Ok(extra) => v2.extend(extra),
-                    Err(e) => eprintln!("[diag] spine computation failed: {e:?}"),
-                }
-            }
-            // P5d (INV-17): an analyze over a git-filled store is a
-            // whole-tree observation. Its rows say so, and the store records
-            // how far ahead the recorded axis now sits.
-            crate::storage::tag_observation_rows(
-                &mut v2,
-                &crate::storage::ObservationSource::new("analyze"),
-            );
-            if let Err(e) = store.upsert_concepts_bulk(&v2) {
-                concept_flush_succeeded = false;
-                eprintln!("[diag] v2 concept flush failed: {e:?}");
-            } else if let Err(e) = store.record_observation_instant("main", &analyzed_at) {
-                eprintln!("[diag] observation mark failed: {e:?}");
-            }
-        }
-        // Persist resolved edges to Macrame store
-        // H-12: assert-only and batch-flushed, so a failure here leaves the
-        // batches before it committed. That is a partial edge write, not a
-        // failed one, and the index around it is sound — so it must not fail
-        // the analyze, and must not be a quiet `[diag]` line either. Recorded
-        // for `edge_persist_error()` (which `ops.reindex` reports) and said
-        // plainly, naming the consequence rather than only the error.
-        if let Err(e) = graph.persist_edges(&projection) {
-            crate::storage::record_edge_persist_error(format!("{e:?}"));
-            eprintln!(
-                "[coderadar] WARNING edge persistence failed part way through: {e:?}\n\
-                 [coderadar] the store's edges are INCOMPLETE for this generation \
-                 (concepts and blobs are not affected); re-run the analyze"
-            );
-        }
-        // F6: a re-analyze must actually upgrade a v1 store. v1 ids are
-        // absolute paths while v2 ids are relative, so the v2 flush above
-        // writes *alongside* the v1 rows; without this the loader keeps
-        // hard-failing on the orphans. Retired rows stay in the log for
-        // `as_of` but leave the current state, so cold load succeeds.
-        if let Some(ref store) = graph.store {
-            match store.retire_v1_leftovers() {
-                Ok((n, _)) if n > 0 => eprintln!(
-                    "[coderadar] retired {n} v1 concept(s) left over from a pre-v2 store; cold start will now load"
-                ),
-                Ok(_) => {}
-                Err(e) => eprintln!("[diag] v1-leftover retirement failed: {e:?}"),
-            }
-        }
-        // Item 7: store retraction. The flush above is upsert-only, so
-        // concepts indexed before a path became excluded would keep
-        // answering queries forever. Retire every live concept whose file
-        // the CURRENT exclusion set skips — same matcher as the walk, so
-        // no pass disagrees about what "excluded" means. Skipped while
-        // workers panicked: a partial walk must never mass-retire.
-        // F14: same guarded block retires non-canonical id forms
-        // (forward-slash update_file ids, absolute ids) — fresh writes
-        // are canonical, so the rest are orphans no path will touch.
-        if panicked_workers == 0 {
-            if let Some(ref store) = graph.store {
-                match retire_excluded_concepts(store, extra_excludes) {
-                    Ok(n) if n > 0 => {
-                        eprintln!("[coderadar] retired {n} concept(s) under newly-excluded paths")
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[diag] excluded-path retraction failed: {e:?}"),
-                }
-                match retire_noncanonical_concepts(store) {
-                    Ok(n) if n > 0 => eprintln!(
-                        "[coderadar] retired {n} non-canonical concept(s) from pre-fix id forms"
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[diag] non-canonical retraction failed: {e:?}"),
-                }
-                // Retire stale canonical rows (notably line-addressed imports)
-                // only when every source was walked/read/extracted and the v2
-                // projection flush succeeded. Otherwise missing data in this
-                // run is not evidence that a ledger concept was deleted.
-                if reconciliation_safe && failures.is_empty() && concept_flush_succeeded {
-                    match store.retire_stale_file_concepts(&current_concept_ids) {
-                        Ok(n) if n > 0 => eprintln!(
-                            "[coderadar] retired {n} stale file concept(s) absent from the fresh index"
-                        ),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("[diag] stale concept retraction failed: {e:?}"),
-                    }
-                }
-                // R2-2: edge retraction. The persist above is assert-only
-                // and the concept retractions only close edges of removed
-                // entities, so an edge whose endpoints both survive but
-                // whose fact is gone (deleted call, pre-R2-2
-                // synthetic-as-CALLS row) stayed open forever. Close every
-                // open structural edge absent from the fresh projection
-                // (bitemporal close, history preserved). Same
-                // panicked-workers guard as the concept retractions: a
-                // partial walk must never mass-retire.
-                match store.retire_stale_edges(&stale_edge_keep_set(&projection)) {
-                    Ok(n) if n > 0 => eprintln!(
-                        "[coderadar] retired {n} stale edge(s) absent from the fresh index"
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[diag] stale-edge retraction failed: {e:?}"),
-                }
-            }
-        }
-        // Planner statistics for the rows just flushed (macrame 0.13+):
-        // best-effort, never fails the index.
-        if let Some(ref store) = graph.store {
-            if let Err(e) = store.analyze() {
-                eprintln!("[diag] macrame analyze failed: {e:?}");
-            }
-        }
         graph.commit_projection(projection);
-    }
-
-    // v0.8 P2: stamp the ledger revision for a freshly-analyzed store. A
-    // cold `analyze` used to leave `LEDGER_REVISION` at whatever the
-    // process's last `load_snapshot` set (or None), so `graph_stats()
-    // ["revision"]` reported a stale or absent revision after a fresh
-    // analyze. Read the store's high-water mark directly — a full
-    // `reconstruct(now)` fold just for one integer costs seconds on a
-    // large log (macrame 0.15: 1.7s on a 300MB fixture db). The concept +
-    // edge flushes above already advanced the anchor.
-    if let Some(ref store) = graph.store {
-        if let Ok(anchor) = store.current_seq_anchor() {
-            *LEDGER_REVISION.write() = Some(anchor);
-        }
     }
 
     let mut guard = GLOBAL_GRAPH.write();
@@ -1421,6 +996,37 @@ pub(crate) fn analyze_inner(
 ///
 /// Full field reference: `coderadar docs query-language` (generated from the
 /// grammar and schema, so it cannot drift).
+#[pyfunction]
+#[pyo3(name = "embed_texts", signature = (model, texts, batch_size=32, dimension=512))]
+fn embed_texts_py(
+    model: &str,
+    texts: Vec<String>,
+    batch_size: usize,
+    dimension: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    crate::api::embed_texts_checked(
+        model,
+        &texts,
+        batch_size,
+        dimension,
+        crate::api::deterministic_embeddings_enabled(),
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "embed_query_text", signature = (model, text, dimension=512))]
+fn embed_query_text_py(model: &str, text: &str, dimension: usize) -> PyResult<Vec<f64>> {
+    crate::api::embed_query_text(model, text, dimension)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "embed_preprocess_version")]
+fn embed_preprocess_version_u32() -> u32 {
+    crate::api::EMBED_PREPROCESS_VERSION
+}
+
 #[pyfunction]
 fn query_graph(py: Python<'_>, query_str: &str) -> PyResult<PyObject> {
     with_graph(|_graph, snap| {
@@ -1566,44 +1172,10 @@ fn remove_file(file_path: &str, lineage: Option<&str>) -> PyResult<PyObject> {
         let canonical = crate::graph::module_resolution::canonical_file_form(file_path);
         // Step-4 surface: delete-drop reports real epochs (was 0/0).
         let epoch_before = graph.epoch();
-        // P5d slice B: a bare deletion is an observation on the store's
-        // recorded checkout, exactly like a bare update.
-        let on = lineage.map(str::to_string).unwrap_or_else(|| {
-            graph
-                .store
-                .as_ref()
-                .map(|store| store.observation_lineage(None))
-                .unwrap_or_else(|| "main".to_string())
-        });
-        let mut removed = graph.remove_file_on(&canonical, Some(&on));
-        // The in-memory projection may have lost track of concepts written by
-        // an interrupted or older indexer. Use the indexed `extra.file_path`
-        // metadata to retire any such current rows as part of file deletion.
-        if let Some(store) = graph.store.as_ref() {
-            match store.live_concept_ids_for_file(&canonical) {
-                Ok(ledger_ids) => {
-                    let known: std::collections::HashSet<&str> =
-                        removed.iter().map(String::as_str).collect();
-                    let stale: Vec<String> = ledger_ids
-                        .into_iter()
-                        .filter(|id| !known.contains(id.as_str()))
-                        .collect();
-                    if !stale.is_empty() {
-                        match store.retire_entities_for_lineage_at(
-                            &stale,
-                            &on,
-                            &crate::storage::now_iso8601(),
-                        ) {
-                            Ok(_) => removed.extend(stale),
-                            Err(e) => eprintln!(
-                                "[diag] failed to retire stale concepts for {canonical}: {e:?}"
-                            ),
-                        }
-                    }
-                }
-                Err(e) => eprintln!("[diag] indexed concept lookup failed for {canonical}: {e:?}"),
-            }
-        }
+        let on = lineage
+            .map(str::to_string)
+            .unwrap_or_else(|| "main".to_string());
+        let removed = graph.remove_file_on(&canonical, Some(&on));
         let dict = PyDict::new(py);
         dict.set_item("entities_removed", removed.len())?;
         dict.set_item("removed_ids", removed)?;
@@ -1614,50 +1186,20 @@ fn remove_file(file_path: &str, lineage: Option<&str>) -> PyResult<PyObject> {
     })
 }
 
-/// Record the branch the working tree is checked out on (P5d slice B), which
-/// is what tells a bare observation write which lineage it belongs to. `None`
-/// or an empty name clears it back to the trunk. Written by `sync_git`, and
-/// by the tests that pin the routing without a checkout.
+/// The checkout pointer lived in the removed Macrame store; compatibility no-op.
 #[pyfunction]
 #[pyo3(signature = (store_path, branch=None))]
 fn record_checkout(store_path: &str, branch: Option<&str>) -> PyResult<()> {
-    let store =
-        crate::storage::CodeGraphStore::open(std::path::Path::new(store_path)).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "record_checkout cannot open {store_path:?}: {e:?}"
-            ))
-        })?;
-    store
-        .kv_put_sync(
-            crate::graph::ingest::CHECKOUT_KEY,
-            branch.unwrap_or("").trim(),
-        )
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("cannot record checkout: {e:?}"))
-        })
+    let _ = (store_path, branch);
+    Ok(())
 }
 
-/// Record the checkout on the **loaded** graph's store (P5d slice B). A
-/// loaded graph already holds the store's single writer connection, so a
-/// second `open` on the same file refuses; this is the surface a caller with
-/// a graph in hand uses (the tests, and the daemon's sync).
+/// Compatibility no-op (checkout state is not persisted in Phase 3).
 #[pyfunction]
 #[pyo3(signature = (branch=None))]
 fn record_checkout_loaded(branch: Option<&str>) -> PyResult<()> {
-    with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("no store behind the loaded graph")
-        })?;
-        store
-            .kv_put_sync(
-                crate::graph::ingest::CHECKOUT_KEY,
-                branch.unwrap_or("").trim(),
-            )
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("cannot record checkout: {e:?}"))
-            })?;
-        Ok(())
-    })
+    let _ = branch;
+    Ok(())
 }
 
 // ── Mutation planning ──────────────────────────────────────────────────────
@@ -2151,44 +1693,11 @@ fn lookup_entity(py: Python<'_>, entity_id: &str) -> PyResult<Option<PyObject>> 
 /// entry point (`CodeGraph.as_of`, `ops.as_of`, MCP, CLI).
 #[pyfunction]
 fn normalize_timestamp(timestamp: &str) -> PyResult<String> {
-    macrame::util::timestamp::normalize(timestamp).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "invalid timestamp {timestamp:?}: expected Macrame canonical UTC \
-             (YYYY-MM-DDTHH:MM:SS.ffffffZ); {e:?}"
-        ))
-    })
+    crate::api::normalize_timestamp(timestamp).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
-/// The git-history arm's refusals (P5b.3a, §3.1.1) surface as `ValueError`:
-/// they are reasons (BeforeHistory, BeforeHorizon, unknown commit, ref
-/// needs P5b.4), never blanks. A lost index is infrastructure
-/// (`RuntimeError`).
-fn arm_err(e: crate::graph::ingest::ReadArmError) -> PyErr {
-    match e {
-        crate::graph::ingest::ReadArmError::Store(detail) => {
-            pyo3::exceptions::PyRuntimeError::new_err(detail)
-        }
-        other => pyo3::exceptions::PyValueError::new_err(other.to_string()),
-    }
-}
-
-/// `branch` routes to its lineage for the commit index (P5b.3a): the
-/// trunk reads `main`, anything else its own lineage — the same routing
-/// `ingest_history` writes under.
-fn read_lineage(branch: &str) -> &str {
-    if branch == "main" {
-        "main"
-    } else {
-        branch
-    }
-}
-
-/// Shared fold for the temporal lookups: one `reconstruct(ts)` + one
-/// throwaway projection, then per-id extraction in live-`lookup_entity`
-/// shape (including the dotted-name fallback). Returns the per-id
-/// `entity | None` list plus `predates_recorded_history`: `None` means
-/// "not in the graph at T" (never asserted, not yet asserted, or already
-/// retired then) — a data answer, distinct from the errors below.
+/// Shared fold for temporal lookups: resolve through Git + the disposable
+/// cache and return per-id `entity | None` (Macrame ledger removed Phase 3).
 fn entities_at(
     py: Python<'_>,
     entity_ids: &[String],
@@ -2202,43 +1711,27 @@ fn entities_at(
     bool,
     crate::graph::ingest::ResolvedRead,
 )> {
-    use crate::graph::cold_start::projection_from_state;
-    // `at=` is the address when given (sha, timestamp, or — with P5b.4 —
-    // a ref); the positional is the default the caller passes when `at`
-    // is absent, and only then is it normalized here.
     let ts = if at.is_none() {
         normalize_timestamp(timestamp)?
     } else {
         timestamp.to_string()
     };
     let root = crate::git_graph::history_root();
-    let git_enabled = crate::git_graph::is_git_root(&root);
-    // Snapshot the store handle under the read lock, then release BEFORE
-    // the DB fold — a slow reconstruct must not block a writer.
-    let store = {
-        let guard = GLOBAL_GRAPH.read();
-        match guard.as_ref() {
-            Some(graph) => graph.store.clone(),
-            None if git_enabled => None,
-            None => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "No graph loaded — run coderadar init first",
-                ));
-            }
-        }
-    };
-    let git_only = git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref());
-
+    if !crate::git_graph::is_git_root(&root) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "EngineError: temporal lookup needs a Git repository — the Macrame ledger was removed in Phase 3",
+        ));
+    }
+    let read = py
+        .allow_threads(|| crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let projection = py
+        .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let entity_dicts = |projection: &ProjectedGraph| -> Vec<Option<PyObject>> {
         entity_ids
             .iter()
             .map(|id| {
-                // R2-16: existence checks accept any id spelling too. Raw
-                // first: the requested spelling resolves when IT is the one
-                // live at T (an old spelling at an old T — H-11); canonical
-                // covers the reverse (an old spelling at a new T). When both
-                // spellings are live under one canonical form they are the
-                // same concept, so order cannot double-count.
                 let canon = canonical_lookup_id(id);
                 if let Some(found) = entity_ref_to_dict(py, id, projection) {
                     return Some(found);
@@ -2255,104 +1748,18 @@ fn entities_at(
             })
             .collect()
     };
-
-    if git_only {
-        let read = py
-            .allow_threads(|| {
-                crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
-            })
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let projection = py
-            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-        let resolved = crate::graph::ingest::ResolvedRead {
-            fold_ts: read.fold_ts.clone(),
-            basis: read.basis,
-            sha: read.sha.clone(),
-            horizon: None,
-            dirty_at_commit: Vec::new(),
-            address: read.address,
-            parent_drift: 0,
-            fold_branch: read.fold_branch.clone(),
-        };
-        let entities = entity_dicts(&projection.graph);
-        return Ok((entities, false, resolved));
-    }
-
-    let store = store.ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err(
-            "No persistent store — temporal lookup needs a .coderadar store",
-        )
-    })?;
-    // P5b.3a: the arm resolves the fold instant (recorded past the
-    // horizon, the commit's completion before it) and names the basis.
-    let resolved_result = if valid {
-        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at)
-    } else {
-        crate::graph::ingest::resolve_temporal_read(&store, read_lineage(branch), &ts, strict, at)
+    let entities = entity_dicts(&projection.graph);
+    let resolved = crate::graph::ingest::ResolvedRead {
+        fold_ts: read.fold_ts.clone(),
+        basis: read.basis,
+        sha: read.sha.clone(),
+        horizon: None,
+        dirty_at_commit: Vec::new(),
+        address: read.address,
+        parent_drift: 0,
+        fold_branch: read.fold_branch.clone(),
     };
-    let mut used_git_resolution = false;
-    let resolved = match resolved_result {
-        Ok(resolved) => resolved,
-        Err(error) if git_enabled && at.is_some() && !valid => {
-            // A tag/branch address the Macrame address map never recorded
-            // can still resolve directly through `.git`.
-            match py
-                .allow_threads(|| {
-                    crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
-                })
-                .ok()
-            {
-                Some(read) => {
-                    used_git_resolution = true;
-                    crate::graph::ingest::ResolvedRead {
-                        fold_ts: read.fold_ts.clone(),
-                        basis: read.basis,
-                        sha: read.sha.clone(),
-                        horizon: None,
-                        dirty_at_commit: Vec::new(),
-                        address: read.address,
-                        parent_drift: 0,
-                        fold_branch: read.fold_branch.clone(),
-                    }
-                }
-                None => return Err(arm_err(error)),
-            }
-        }
-        Err(error) => return Err(arm_err(error)),
-    };
-
-    // Historical reads on Git repositories build the full graph from the
-    // commit tree + disposable cache instead of folding Macrame.
-    if git_enabled && (used_git_resolution || resolved.basis == "git-history") {
-        if let Some(sha) = resolved.sha.as_deref() {
-            if let Ok(projection) =
-                py.allow_threads(|| crate::git_graph::projection_for_sha(&root, sha))
-            {
-                let entities = entity_dicts(&projection.graph);
-                return Ok((entities, false, resolved));
-            }
-        }
-    }
-
-    let state = py
-        .allow_threads(|| {
-            if valid {
-                store.reconstruct_valid(&resolved.fold_ts)
-            } else {
-                store.reconstruct_on(&resolved.fold_ts, &resolved.fold_branch)
-            }
-        })
-        .map_err(temporal_err)?;
-    let predates = state.predates_recorded_history;
-    let (projection, _stats) = projection_from_state(&state).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "projection at {:?} failed: {e}",
-            resolved.fold_ts
-        ))
-    })?;
-    let entities = entity_dicts(&projection);
-    Ok((entities, predates, resolved))
+    Ok((entities, false, resolved))
 }
 
 /// Entity lookup as of a past timestamp — the §0.1(a) honest-`Snapshot`
@@ -2456,25 +1863,14 @@ fn edge_persist_error() -> Option<String> {
     crate::storage::edge_persist_error_snapshot()
 }
 
-/// FTS5 keyword search over concept text (§1.10, DR-34): `{id, rank}`
-/// pairs, bm25 rank ascending (best-first). Escaped-by-default; `raw`
-/// passes MATCH through. Empty query → `[]` (the engine short-circuits
-/// before touching the store). Storeless graphs get the honest error —
-/// FTS lives in the ledger, and there is no ledger to read.
+/// In-memory BM25 keyword search over the loaded projection's entity text:
+/// `{id, rank}` pairs, negative BM25 rank sorted ascending (best first), ties
+/// broken by id. Escaped-by-default splits to implicit AND; `raw` accepts the
+/// FTS5 expression subset. Works on storeless graphs (Phase 3 replaced FTS5).
 #[pyfunction]
 #[pyo3(signature = (query, top_k=10, raw=false))]
 fn search_symbols(py: Python<'_>, query: &str, top_k: usize, raw: bool) -> PyResult<PyObject> {
-    let hits = with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "search_symbols needs a stored graph (analyze with create_store=True): \
-                 keyword search reads the ledger's FTS index, and a storeless graph has none",
-            )
-        })?;
-        store
-            .search_symbols(query, top_k, raw)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{:?}", e)))
-    })?;
+    let hits = with_graph(|graph, _snap| Ok(graph.lexical_index().search(query, top_k, raw)))?;
     let out = PyList::empty(py);
     for (id, rank) in hits {
         let hit = PyDict::new(py);
@@ -2485,63 +1881,19 @@ fn search_symbols(py: Python<'_>, query: &str, top_k: usize, raw: bool) -> PyRes
     Ok(out.into())
 }
 
-/// Raw blob bytes by digest (§3.0, DR-25): `bytes | None`. `None` = valid
-/// address, no bytes (never put, or gone) — the at-T layer maps that to
-/// `ContentUnavailable` with timestamp context. A malformed digest is a
-/// `ValueError`; a storeless graph is the honest error (blobs live in the
-/// ledger, and there is no ledger to read).
+/// Raw blob bytes by digest from the process-local Git byte cache:
+/// `bytes | None`. A malformed digest raises `ValueError`.
 #[pyfunction]
 fn blob_get(py: Python<'_>, digest: &str) -> PyResult<PyObject> {
-    // Validate before touching the store so a malformed address is
-    // deterministically a ValueError (→ `InvalidRequest`), not whatever
-    // the engine would report.
-    if macrame::blob::validate_digest(digest).is_err() {
+    if !crate::okf::hash::is_digest_hex(digest) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "malformed blob digest {digest:?}: expected 64 lowercase hex characters"
         )));
     }
-    let mut store_error: Option<PyErr> = None;
-    {
-        let guard = GLOBAL_GRAPH.read();
-        if let Some(graph) = guard.as_ref() {
-            if let Some(store) = graph.store.as_ref() {
-                match store.blob_get(digest) {
-                    Ok(Some(bytes)) => {
-                        return Ok(pyo3::types::PyBytes::new(py, &bytes).into());
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        store_error =
-                            Some(pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")));
-                    }
-                }
-            }
-        }
+    match crate::git_graph::cached_blob(digest) {
+        Some(bytes) => Ok(pyo3::types::PyBytes::new(py, &bytes).into()),
+        None => Ok(py.None()),
     }
-    // Historical Git reads keep their raw bytes in a process-local cache
-    // keyed by the same SHA-256 digest shape, so a storeless/Git-backed
-    // snapshot never needs the ledger to serve committed bytes.
-    if let Some(bytes) = crate::git_graph::cached_blob(digest) {
-        return Ok(pyo3::types::PyBytes::new(py, &bytes).into());
-    }
-    if let Some(error) = store_error {
-        return Err(error);
-    }
-    let (loaded, has_store) = {
-        let guard = GLOBAL_GRAPH.read();
-        (
-            guard.is_some(),
-            guard.as_ref().is_some_and(|graph| graph.store.is_some()),
-        )
-    };
-    if !loaded || (!has_store && !crate::git_graph::is_git_root(&crate::git_graph::history_root()))
-    {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "blob_get needs a stored graph (analyze with create_store=True): \
-             blobs live in the ledger, and a storeless graph has none",
-        ));
-    }
-    Ok(py.None())
 }
 
 /// Dict shape for one `SourceRef`: the ten keys `entity_source_ref_at`
@@ -2581,127 +1933,31 @@ fn source_refs_at_inner(
         timestamp.to_string()
     };
     let root = crate::git_graph::history_root();
-    let git_enabled = crate::git_graph::is_git_root(&root);
-    let store = {
-        let guard = GLOBAL_GRAPH.read();
-        match guard.as_ref() {
-            Some(graph) => graph.store.clone(),
-            None if git_enabled => None,
-            None => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "No graph loaded — run coderadar init first",
-                ));
-            }
-        }
-    };
-    let git_only = git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref());
-    if git_only {
-        let read = py
-            .allow_threads(|| {
-                crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
-            })
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let projection = py
-            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-        let refs = py.allow_threads(|| {
-            crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
-        });
-        let resolved = crate::graph::ingest::ResolvedRead {
-            fold_ts: read.fold_ts.clone(),
-            basis: read.basis,
-            sha: read.sha.clone(),
-            horizon: None,
-            dirty_at_commit: Vec::new(),
-            address: read.address,
-            parent_drift: 0,
-            fold_branch: read.fold_branch.clone(),
-        };
-        return Ok((refs, false, resolved));
+    if !crate::git_graph::is_git_root(&root) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "EngineError: source refs need a Git repository — the Macrame ledger was removed in Phase 3",
+        ));
     }
-    let store = store.ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err(
-            "No persistent store — temporal lookup needs a .coderadar store",
-        )
-    })?;
-    let resolved_result = if valid {
-        crate::graph::ingest::resolve_valid_read(&store, branch, &ts, at)
-    } else {
-        crate::graph::ingest::resolve_temporal_read(&store, read_lineage(branch), &ts, strict, at)
+    let read = py
+        .allow_threads(|| crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let projection = py
+        .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let refs = py.allow_threads(|| {
+        crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
+    });
+    let resolved = crate::graph::ingest::ResolvedRead {
+        fold_ts: read.fold_ts.clone(),
+        basis: read.basis,
+        sha: read.sha.clone(),
+        horizon: None,
+        dirty_at_commit: Vec::new(),
+        address: read.address,
+        parent_drift: 0,
+        fold_branch: read.fold_branch.clone(),
     };
-    let mut used_git_resolution = false;
-    let resolved = match resolved_result {
-        Ok(resolved) => resolved,
-        Err(error) if git_enabled && at.is_some() && !valid => {
-            match py
-                .allow_threads(|| {
-                    crate::git_graph::resolve_git_read(&root, branch, &ts, strict, at, valid)
-                })
-                .ok()
-            {
-                Some(read) => {
-                    used_git_resolution = true;
-                    crate::graph::ingest::ResolvedRead {
-                        fold_ts: read.fold_ts.clone(),
-                        basis: read.basis,
-                        sha: read.sha.clone(),
-                        horizon: None,
-                        dirty_at_commit: Vec::new(),
-                        address: read.address,
-                        parent_drift: 0,
-                        fold_branch: read.fold_branch.clone(),
-                    }
-                }
-                None => return Err(arm_err(error)),
-            }
-        }
-        Err(error) => return Err(arm_err(error)),
-    };
-    if git_enabled && (used_git_resolution || resolved.basis == "git-history") {
-        if let Some(sha) = resolved.sha.as_deref() {
-            if let Ok(projection) =
-                py.allow_threads(|| crate::git_graph::projection_for_sha(&root, sha))
-            {
-                let refs = py.allow_threads(|| {
-                    crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
-                });
-                return Ok((refs, false, resolved));
-            }
-        }
-    }
-    // Store/Macrame path (recorded/valid/analyze-only stores).
-    let (refs, predates) = py.allow_threads(|| {
-        if valid && !git_enabled {
-            let state = store
-                .reconstruct_valid(&resolved.fold_ts)
-                .map_err(temporal_err)?;
-            crate::storage::CodeGraphStore::source_refs_from_state(
-                &state,
-                entity_ids,
-                &resolved.fold_ts,
-                "main",
-            )
-            .map_err(temporal_err)
-        } else if valid {
-            // Existing valid behavior on a Git repo with a history
-            // store: resolve_valid_read is trunk-only and folds valid.
-            let state = store
-                .reconstruct_valid(&resolved.fold_ts)
-                .map_err(temporal_err)?;
-            crate::storage::CodeGraphStore::source_refs_from_state(
-                &state,
-                entity_ids,
-                &resolved.fold_ts,
-                "main",
-            )
-            .map_err(temporal_err)
-        } else {
-            store
-                .source_refs_at(entity_ids, &resolved.fold_ts, &resolved.fold_branch)
-                .map_err(temporal_err)
-        }
-    })?;
-    Ok((refs, predates, resolved))
+    Ok((refs, false, resolved))
 }
 
 /// Where one entity's bytes live at one timestamp (§3.0, DR-25):
@@ -2783,86 +2039,42 @@ fn source_refs_at(
     Ok(out.into())
 }
 
-/// Snapshot the store behind `GLOBAL_GRAPH` for a diagnostic-conn read.
-///
-/// The P1 listings (`recorded_generations`, `module_concept_ids`) run their
-/// own SQL through `open_diagnostic_conn`, so they need the store handle
-/// but must not hold the graph lock while the query runs.
-fn snapshot_store() -> PyResult<std::sync::Arc<crate::storage::CodeGraphStore>> {
-    let guard = GLOBAL_GRAPH.read();
-    let graph = guard.as_ref().ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err("No graph loaded — run coderadar init first")
-    })?;
-    graph.store.clone().ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err(
-            "No persistent store — temporal reads need a .coderadar store",
-        )
-    })
+fn ledger_removed(what: &str) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "EngineError: {what} is unavailable — the Macrame ledger was removed in Phase 3"
+    ))
 }
 
-/// Every recorded generation in a window, oldest first (P1, DR-36).
-///
-/// `from`/`to` are Macrame-canonical UTC stamps or `None` for open ends;
-/// garbage is a `ValueError` via `normalize_timestamp`, a missing graph or
-/// store a `RuntimeError`. Pure listing, no fold — safe to call in a sweep.
+/// Legacy ledger generation listing (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (from, to, branch))]
 fn recorded_generations(
-    py: Python<'_>,
+    _py: Python<'_>,
     from: Option<String>,
     to: Option<String>,
     branch: &str,
 ) -> PyResult<Vec<String>> {
-    let lo = from.map(|s| normalize_timestamp(&s)).transpose()?;
-    let hi = to.map(|s| normalize_timestamp(&s)).transpose()?;
-    let store = snapshot_store()?;
-    py.allow_threads(|| {
-        store
-            .recorded_generations(lo.as_deref(), hi.as_deref(), branch)
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "recorded_generations({lo:?}..{hi:?}, {branch:?}) failed: {e:?}"
-                ))
-            })
-    })
+    let _ = (from, to, branch);
+    Err(ledger_removed("recorded_generations"))
 }
 
-/// Ids of every module concept the ledger ever described on `branch`
-/// (P1, DR-36): the input universe for a per-generation sweep. See
-/// `CodeGraphStore::module_concept_ids` for why ever-ids, not live ones.
+/// Legacy ledger module listing (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (branch,))]
-fn module_concept_ids(py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
-    let store = snapshot_store()?;
-    py.allow_threads(|| {
-        store.module_concept_ids(branch).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "module_concept_ids({branch:?}) failed: {e:?}"
-            ))
-        })
-    })
+fn module_concept_ids(_py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
+    let _ = branch;
+    Err(ledger_removed("module_concept_ids"))
 }
 
-/// Ids of every concept the ledger ever described on `branch` (P2,
-/// DR-37): the input universe for the entity diff. See
-/// `CodeGraphStore::all_concept_ids` for the ever-not-live contract.
+/// Legacy ledger concept listing (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (branch,))]
-fn all_concept_ids(py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
-    let store = snapshot_store()?;
-    py.allow_threads(|| {
-        store.all_concept_ids(branch).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "all_concept_ids({branch:?}) failed: {e:?}"
-            ))
-        })
-    })
+fn all_concept_ids(_py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
+    let _ = branch;
+    Err(ledger_removed("all_concept_ids"))
 }
 
-/// Short names of every local branch in a repository, sorted (P5a.5, DR-41):
-/// the migration's default branch set. A read, not a write — no store is
-/// touched, so there is no mode to refuse on. Unknown repositories refuse
-/// as `ValueError`; a corrupt ref mid-walk is a `RuntimeError`.
+/// Short names of every local branch in a repository, sorted.
 #[pyfunction]
 #[pyo3(signature = (repo,))]
 fn list_branches(repo: &str) -> PyResult<Vec<String>> {
@@ -2877,91 +2089,48 @@ fn list_branches(repo: &str) -> PyResult<Vec<String>> {
     })
 }
 
-/// Every lineage the ledger knows, trunk first (P4, DR-40):
-/// `[{"name", "parent" | None, "forked_at" | None, "created_at"}]`.
-/// A listing, not a fold — one tiny table read under `snapshot_store`
-/// discipline. An unforked database answers exactly the trunk.
+/// Legacy ledger lineages (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = ())]
-fn branches(py: Python<'_>) -> PyResult<PyObject> {
-    let store = snapshot_store()?;
-    let infos = py.allow_threads(|| store.branches()).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("branches() failed: {e:?}"))
-    })?;
-    let out = PyList::empty(py);
-    for b in infos {
-        let d = PyDict::new(py);
-        d.set_item("name", b.name)?;
-        d.set_item("parent", b.parent)?;
-        d.set_item("forked_at", b.forked_at)?;
-        d.set_item("created_at", b.created_at)?;
-        out.append(d)?;
-    }
-    Ok(out.into())
+fn branches(_py: Python<'_>) -> PyResult<PyObject> {
+    Err(ledger_removed("branches"))
 }
 
-/// Cut a lineage `name` from `from_branch` ("main" by default; P4,
-/// DR-40): the write half of branch reads, and the setup P5's
-/// per-git-branch ingestion stands on. An unknown parent or a bad name
-/// is a `ValueError` (refused, never trunk-fallback). Returns the cut
-/// lineage as a `branches()`-shaped dict.
+/// Legacy ledger fork (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (name, from_branch = "main"))]
-fn fork_branch(py: Python<'_>, name: &str, from_branch: &str) -> PyResult<PyObject> {
-    let store = snapshot_store()?;
-    let b = py
-        .allow_threads(|| store.fork_branch(name, from_branch))
-        .map_err(temporal_err)?;
-    let d = PyDict::new(py);
-    d.set_item("name", b.name)?;
-    d.set_item("parent", b.parent)?;
-    d.set_item("forked_at", b.forked_at)?;
-    d.set_item("created_at", b.created_at)?;
-    Ok(d.into())
+fn fork_branch(_py: Python<'_>, name: &str, from_branch: &str) -> PyResult<PyObject> {
+    let _ = (name, from_branch);
+    Err(ledger_removed("fork_branch"))
 }
 
-/// Record divergent content for `path` on `branch` (P4, DR-40): blob put
-/// (policy-honoring) plus content-addressed spine mint and same-id
-/// branch-pointer turnover in one bulk. Multi-commit by construction
-/// (blob, then spine + pointer); a re-point to identical bytes is a
-/// gate no-op. Returns the spine id, so callers can assert chain
-/// continuity. Refuses with `ValueError`
-/// for unknown branches and `RuntimeError` when no blob is recorded
-/// (disabled, excluded, oversize — a pointer without bytes would lie).
+/// Legacy ledger branch content write (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (path, bytes, branch))]
 fn write_branch_content(
-    py: Python<'_>,
+    _py: Python<'_>,
     path: &str,
     bytes: Vec<u8>,
     branch: &str,
 ) -> PyResult<String> {
-    let store = snapshot_store()?;
-    py.allow_threads(|| store.write_branch_content(path, &bytes, branch))
-        .map_err(temporal_err)
+    let _ = (path, bytes, branch);
+    Err(ledger_removed("write_branch_content"))
 }
 
-/// Ids of every module concept visible on `branch` (P4, DR-40): own
-/// rows UNION ancestors' — what a branch sweep iterates. Unknown branches
-/// refuse (never trunk-fallback).
+/// Legacy ledger visible module set (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (branch,))]
-fn visible_module_concept_ids(py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
-    let store = snapshot_store()?;
-    py.allow_threads(|| {
-        store
-            .visible_module_concept_ids(branch)
-            .map_err(temporal_err)
-    })
+fn visible_module_concept_ids(_py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
+    let _ = branch;
+    Err(ledger_removed("visible_module_concept_ids"))
 }
 
-/// Ids of every concept visible on `branch` (P4, DR-40): the ancestry
-/// union — what P2's diff sweeps on a lineage.
+/// Legacy ledger visible concept set (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (branch,))]
-fn visible_all_concept_ids(py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
-    let store = snapshot_store()?;
-    py.allow_threads(|| store.visible_all_concept_ids(branch).map_err(temporal_err))
+fn visible_all_concept_ids(_py: Python<'_>, branch: &str) -> PyResult<Vec<String>> {
+    let _ = branch;
+    Err(ledger_removed("visible_all_concept_ids"))
 }
 
 /// Canonical read-path form of one entity id (P2, DR-37): converges
@@ -3137,29 +2306,18 @@ fn git_blob_text(repo: &str, sha: &str, path: &str) -> PyResult<String> {
     })
 }
 
-/// The sync marks a store carries (P5d slice B): `{checkout, head, dirty}`.
-/// `dirty` is the JSON object recorded by the last sync (`{path: sha256}`),
-/// which is how the sweep knows which files the left lineage was holding.
+/// Sync marks compatibility surface (Macrame store removed Phase 3).
 #[pyfunction]
 fn git_marks(py: Python<'_>, store_path: &str) -> PyResult<PyObject> {
-    let store =
-        crate::storage::CodeGraphStore::open(std::path::Path::new(store_path)).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "git_marks cannot open {store_path:?}: {e:?} — ingest_history builds stores"
-            ))
-        })?;
-    let marks = store.git_marks().map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("cannot read sync marks: {e:?}"))
-    })?;
+    let _ = store_path;
     let d = PyDict::new(py);
-    d.set_item("checkout", marks.0)?;
-    d.set_item("head", marks.1)?;
-    d.set_item("dirty", marks.2)?;
+    d.set_item("checkout", py.None())?;
+    d.set_item("head", py.None())?;
+    d.set_item("dirty", "{}")?;
     Ok(d.into())
 }
 
-/// Write the sync marks (P5d slice B): the checked-out branch (`None`
-/// clears), the head commit, and the dirty set as JSON.
+/// Write sync marks compatibility no-op.
 #[pyfunction]
 #[pyo3(signature = (store_path, checkout, head, dirty))]
 fn record_git_marks(
@@ -3168,45 +2326,15 @@ fn record_git_marks(
     head: Option<&str>,
     dirty: &str,
 ) -> PyResult<()> {
-    let store =
-        crate::storage::CodeGraphStore::open(std::path::Path::new(store_path)).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "record_git_marks cannot open {store_path:?}: {e:?}"
-            ))
-        })?;
-    store.record_git_marks(checkout, head, dirty).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("cannot write sync marks: {e:?}"))
-    })
+    let _ = (store_path, checkout, head, dirty);
+    Ok(())
 }
 
-/// Record branch names that are only addresses (P5b.6, D-6 c): `(name,
-/// tip)` pairs whose tip a lineage already holds. Writes
-/// `coderadar.branch.tip.{name}`, which is what a read resolves through —
-/// one lookup, no git at read time. Returns the number written. A pair
-/// whose tip no lineage holds is skipped: the name would resolve nowhere,
-/// and guessing is worse than a refusal.
+/// Branch address compatibility no-op.
 #[pyfunction]
 fn record_branch_addresses(store_path: &str, entries: Vec<(String, String)>) -> PyResult<usize> {
-    let store =
-        crate::storage::CodeGraphStore::open(std::path::Path::new(store_path)).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot open store {store_path:?}: {e:?}"
-            ))
-        })?;
-    let mut written = 0usize;
-    for (name, tip) in entries {
-        match store.kv_get_sync(&crate::graph::ingest::commit_lineage_key(&tip)) {
-            Ok(Some(_)) => {}
-            _ => continue,
-        }
-        store
-            .kv_put_sync(&crate::graph::ingest::branch_tip_key(&name), &tip)
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("cannot write {name:?}: {e:?}"))
-            })?;
-        written += 1;
-    }
-    Ok(written)
+    let _ = (store_path, entries);
+    Ok(0)
 }
 
 /// The store's ingest state, read-only (P9, Q-10): per name and per
@@ -3218,16 +2346,8 @@ fn record_branch_addresses(store_path: &str, entries: Vec<(String, String)>) -> 
 /// Refusals (store missing) are `ValueError`; the JSON is `StoreStatus`.
 #[pyfunction]
 fn store_status(store_path: &str) -> PyResult<String> {
-    let store = crate::storage::CodeGraphStore::open(store_path).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "store_status cannot open {store_path:?}: {e:?}"
-        ))
-    })?;
-    let report = crate::graph::ingest::store_status(&store).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("store_status failed: {e}"))
-    })?;
-    serde_json::to_string(&report)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
+    let _ = store_path;
+    Err(ledger_removed("store_status"))
 }
 
 /// Rebuild one lineage's horizon + commit index from the ledger (P5b.3a,
@@ -3240,21 +2360,8 @@ fn store_status(store_path: &str) -> PyResult<String> {
 #[pyfunction]
 #[pyo3(signature = (store_path, branch = "main"))]
 fn backfill_commit_index(store_path: &str, branch: &str) -> PyResult<String> {
-    let store = crate::storage::CodeGraphStore::open(store_path).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "backfill_commit_index cannot open {store_path:?}: {e:?} — ingest_history builds stores"
-        ))
-    })?;
-    let lineage = if branch == "main" { "main" } else { branch };
-    // Explicit migration op: rebuild, do not just fill — a pre-phase store
-    // has no keys, and a store whose completions were derived wants the
-    // ledger's newest answer.
-    let report =
-        crate::graph::ingest::backfill_commit_index(&store, lineage, true).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("backfill_commit_index failed: {e}"))
-        })?;
-    serde_json::to_string(&report)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
+    let _ = (store_path, branch);
+    Err(ledger_removed("backfill_commit_index"))
 }
 
 /// The K8 heal (Amendment 2 §10 item 4): re-ingest the trunk's merge
@@ -3340,219 +2447,139 @@ fn backfill_commit_messages(py: Python<'_>, store_path: &str, repo: &str) -> PyR
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Mint `annotation:{about}:{n}` with a linted body (P6a, DR-44).
-///
-/// Writes go through the loaded graph's store (`snapshot_store`, the
-/// mutation precedent) and always stamp the clock on the trunk —
-/// present-tense, mode-independent (INV-14's clock rule). Returns the
-/// report as JSON: `{id, about, n, body, open, repaired}`.
+/// Mint `annotation:{about}:{n}` with a linted body through OKFgraph.
 #[pyfunction]
 #[pyo3(signature = (about, body))]
 fn annotate(py: Python<'_>, about: &str, body: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let created = py
         .allow_threads(|| {
-            crate::okf::annotations::create(
-                &store,
-                crate::annotations::ANNOTATION_KIND,
-                about,
-                body,
-            )
+            crate::okf::annotations::create(crate::annotations::ANNOTATION_KIND, about, body)
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&created)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Mint `comment:{about}:{n}` with a linted body (P6a, DR-44). Same
-/// write path and report shape as [`annotate`].
+/// Mint `comment:{about}:{n}` with a linted body through OKFgraph.
 #[pyfunction]
 #[pyo3(signature = (about, body))]
 fn comment(py: Python<'_>, about: &str, body: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let created = py
         .allow_threads(|| {
-            crate::okf::annotations::create(&store, crate::annotations::COMMENT_KIND, about, body)
+            crate::okf::annotations::create(crate::annotations::COMMENT_KIND, about, body)
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&created)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Supersede an annotation/comment row with a re-linted body (P6a).
-/// The row's kind picks the gates. Returns `{id, revised, repaired,
-/// open}` — `revised: false` when the body is byte-identical (the
-/// ledger absorbs the no-op, no version minted).
+/// Supersede an annotation/comment row with a re-linted body.
 #[pyfunction]
 #[pyo3(signature = (id, body))]
 fn revise_annotation(py: Python<'_>, id: &str, body: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let revised = py
-        .allow_threads(|| crate::okf::annotations::revise(&store, id, body))
+        .allow_threads(|| crate::okf::annotations::revise(id, body))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&revised)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Soft-retire an annotation/comment row (P6a, retire-first). Returns
-/// `{id, retired}` — `retired: false` when the row was already retired
-/// (idempotent no-op, not an error).
+/// Soft-retire an annotation/comment row.
 #[pyfunction]
 #[pyo3(signature = (id,))]
 fn retire_annotation(py: Python<'_>, id: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let retired = py
-        .allow_threads(|| crate::okf::annotations::retire(&store, id))
+        .allow_threads(|| crate::okf::annotations::retire(id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&serde_json::json!({ "id": id, "retired": retired }))
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Where an id points after its renames (P5b.7, A-11): `{"id": "...",
-/// "hops": [{"from", "to", "commit", "similarity"}]}`. An id that was
-/// never renamed reads back itself with no hops — a missing link is not
-/// an error, it is the ordinary case.
+/// Rename links lived in the removed Macrame ledger (Phase 3).
 #[pyfunction]
 #[pyo3(signature = (id,))]
-fn rename_chain(py: Python<'_>, id: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
-    let (resolved, hops) = py.allow_threads(|| store.rename_chain(id)).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("rename_chain({id:?}) failed: {e:?}"))
-    })?;
-    let hops: Vec<serde_json::Value> = hops
-        .iter()
-        .map(|link| {
-            serde_json::json!({
-                "from": link.old_id,
-                "to": link.new_id,
-                "commit": link.commit,
-                "similarity": link.similarity,
-            })
-        })
-        .collect();
-    serde_json::to_string(&serde_json::json!({ "id": resolved, "hops": hops }))
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
+fn rename_chain(_py: Python<'_>, id: &str) -> PyResult<String> {
+    let _ = id;
+    Err(ledger_removed("rename_chain"))
 }
 
-/// Every version of every annotation on `about`, newest-first (P6a).
-/// Dangling targets (retired or never-indexed) read their rows anyway —
-/// annotations outlive their target by design. Returns the version list
-/// as JSON: `[{id, n, body, open, valid_from, valid_to, retired,
-/// current}]`.
+/// Every version of every annotation on `about`, newest-first.
 #[pyfunction]
 #[pyo3(signature = (target,))]
 fn annotations_on(py: Python<'_>, target: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let versions = py
         .allow_threads(|| {
-            crate::okf::annotations::versions_for_chain(
-                &store,
-                crate::annotations::ANNOTATION_KIND,
-                target,
-            )
+            crate::okf::annotations::versions_for_chain(crate::annotations::ANNOTATION_KIND, target)
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Every version of every comment on `about`, newest-first (P6a). Same
-/// shape as [`annotations_on`].
+/// Every version of every comment on `about`, newest-first.
 #[pyfunction]
 #[pyo3(signature = (target,))]
 fn comments_on(py: Python<'_>, target: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let versions = py
         .allow_threads(|| {
-            crate::okf::annotations::versions_for_chain(
-                &store,
-                crate::annotations::COMMENT_KIND,
-                target,
-            )
+            crate::okf::annotations::versions_for_chain(crate::annotations::COMMENT_KIND, target)
         })
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Every version of one annotation row, newest-first (P6a). Unknown ids
-/// read `[]` — the `history_of` honesty, not an error.
+/// Every version of one annotation row, newest-first.
 #[pyfunction]
 #[pyo3(signature = (id,))]
 fn annotation_history(py: Python<'_>, id: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let versions = py
-        .allow_threads(|| crate::okf::annotations::history(&store, id))
+        .allow_threads(|| crate::okf::annotations::history(id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Every version of one comment row, newest-first (P6a). Same shape as
-/// [`annotation_history`].
+/// Every version of one comment row, newest-first.
 #[pyfunction]
 #[pyo3(signature = (id,))]
 fn comment_history(py: Python<'_>, id: &str) -> PyResult<String> {
-    let store = snapshot_store()?;
     let versions = py
-        .allow_threads(|| crate::okf::annotations::history(&store, id))
+        .allow_threads(|| crate::okf::annotations::history(id))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&versions)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Every unchecked task item under `scope` (P6b): a prefix on each row's
-/// `about` id, or `None`/`""` for the whole store. Annotations only — the
-/// list grammar is what makes an aggregate possible.
+/// Every unchecked task item under `scope`.
 #[pyfunction]
 #[pyo3(signature = (scope=None, store_path=None))]
 fn open_items(py: Python<'_>, scope: Option<&str>, store_path: Option<&str>) -> PyResult<String> {
-    let store = annotation_store(store_path)?;
+    let _ = store_path;
     let items = py
-        .allow_threads(|| crate::okf::annotations::open_items(&store, scope))
+        .allow_threads(|| crate::okf::annotations::open_items(scope))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&items)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// The live notes anchored to any of `abouts` (P6b's "why" join).
-///
-/// A storeless graph answers `[]` honestly: there is no ledger to hold
-/// notes, and the search it accompanies already worked memory-only.
+/// The live notes anchored to any of `abouts` (OKFgraph join).
 #[pyfunction]
 fn notes_for(py: Python<'_>, abouts: Vec<String>) -> PyResult<String> {
-    let store = match snapshot_store() {
-        Ok(store) => store,
-        Err(_) => return Ok("[]".to_string()),
-    };
     let notes = py
-        .allow_threads(|| crate::okf::annotations::notes_for(&store, &abouts))
+        .allow_threads(|| crate::okf::annotations::notes_for(&abouts))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&notes)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Whether a graph is loaded in this process. P8's rebuild precondition:
-/// it moves the store file, and a loaded graph would keep reading the
-/// moved copy (on Windows the move is refused outright; on POSIX it
-/// would succeed and silently diverge).
+/// Whether a graph is loaded in this process.
 #[pyfunction]
 fn graph_is_loaded() -> bool {
     GLOBAL_GRAPH.read().is_some()
 }
 
-/// Drop this process's engine for a store path (P8's rebuild, before the
-/// move).
-///
-/// The engine cannot be shut down mid-process — a close leaves later reads
-/// in the process losing the rows the close folded into its snapshot (see
-/// `storage::StoreInner`). What this does is narrower and sufficient for a
-/// rebuild: the path's registry entry goes, so the opens that follow the
-/// move mint an engine for the *new* file instead of joining the one whose
-/// descriptor still points at the moved backup.
-///
-/// `store_path=None` means the loaded graph's store, which a rebuild cannot
-/// have (it refuses a loaded graph first) — a `None` here is a no-op.
+/// Compatibility no-op (the store registry was removed in Phase 3).
 #[pyfunction]
 #[pyo3(signature = (store_path=None))]
 fn forget_store(store_path: Option<&str>) {
@@ -3561,36 +2588,25 @@ fn forget_store(store_path: Option<&str>) {
     }
 }
 
-/// Whether this process holds an engine for `store_path` (rebuild's
-/// diagnostic; the op's own guard is `graph_is_loaded`).
+/// Compatibility diagnostic: no process-wide database handles exist.
 #[pyfunction]
 fn holds_store(store_path: &str) -> bool {
     crate::storage::holds_store(store_path)
 }
 
-/// Every annotation and comment row, with its whole version chain, as one
-/// JSON document (P8, A-9/INV-18).
-///
-/// `store_path=None` exports from the loaded graph's store; a path opens
-/// that store instead (the rebuild path, which runs with no graph loaded).
-/// The document is the store's own data — everything else is derived from
-/// git, so this plus the repository is the whole rebuild input.
+/// Export every annotation/comment row from OKFgraph as `coderadar.annotations.v1`.
 #[pyfunction]
 #[pyo3(signature = (store_path=None))]
 fn export_annotations(py: Python<'_>, store_path: Option<&str>) -> PyResult<String> {
-    let store = annotation_store(store_path)?;
+    let _ = store_path;
     let file = py
-        .allow_threads(|| crate::okf::annotations::export_all(&store))
+        .allow_threads(crate::okf::annotations::export_all)
         .map_err(annotation_ffi_error)?;
     serde_json::to_string_pretty(&file)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
-/// Import a document `export_annotations` wrote (P8, A-9/INV-18).
-///
-/// `on_conflict` is `"error"` (an id that already exists refuses) or
-/// `"skip"` (existing ids are reported and left alone). Returns
-/// `{rows, versions, imported, skipped, verified}`.
+/// Import a `coderadar.annotations.v1` document into OKFgraph.
 #[pyfunction]
 #[pyo3(signature = (payload, store_path=None, on_conflict="error"))]
 fn import_annotations(
@@ -3599,25 +2615,12 @@ fn import_annotations(
     store_path: Option<&str>,
     on_conflict: &str,
 ) -> PyResult<String> {
-    let store = annotation_store(store_path)?;
+    let _ = store_path;
     let report = py
-        .allow_threads(|| crate::okf::annotations::import_all(&store, payload, on_conflict))
+        .allow_threads(|| crate::okf::annotations::import_all(payload, on_conflict))
         .map_err(annotation_ffi_error)?;
     serde_json::to_string(&report)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
-}
-
-/// The store an annotation op reads: the loaded graph's, or the file at
-/// `store_path` (P8's import writes with no graph loaded).
-fn annotation_store(
-    store_path: Option<&str>,
-) -> PyResult<std::sync::Arc<crate::storage::CodeGraphStore>> {
-    match store_path {
-        None => snapshot_store(),
-        Some(path) => crate::storage::CodeGraphStore::open(path)
-            .map(std::sync::Arc::new)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("open {path:?}: {e}"))),
-    }
 }
 
 /// Map an annotation write/read failure onto the Python error the
@@ -3651,11 +2654,7 @@ fn history_of(py: Python<'_>, file_path: &str) -> PyResult<PyObject> {
         .to_string();
     let root = crate::git_graph::history_root();
     let git_enabled = crate::git_graph::is_git_root(&root);
-    let loaded_store = {
-        let guard = GLOBAL_GRAPH.read();
-        guard.as_ref().and_then(|graph| graph.store.clone())
-    };
-    if git_enabled && !crate::git_graph::store_has_commit_history(loaded_store.as_deref()) {
+    if git_enabled {
         let versions = py
             .allow_threads(|| crate::git_graph::git_history_of(&root, &path))
             .map_err(|e| {
@@ -3688,87 +2687,9 @@ fn history_of(py: Python<'_>, file_path: &str) -> PyResult<PyObject> {
         }
         return Ok(out.into());
     }
-    let store = snapshot_store()?;
-    let chain = py.allow_threads(|| store.history_of(&path)).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "history_of({file_path:?}) failed: {e:?}"
-        ))
-    })?;
-    // P5b.7 (A-11): history continues across a rename. Walk the links
-    // backwards to the oldest name the file had, and append each older
-    // file's chain below the newer one — newest-first overall — marking
-    // the versions reached through a link with the hop that led to them
-    // and the path they belong to. A file that was never renamed keeps
-    // exactly the shape it had.
-    let predecessors = py
-        .allow_threads(|| store.rename_predecessors(&module_id))
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "history_of({file_path:?}) rename chain failed: {e:?}"
-            ))
-        })?;
-    let mut older: Vec<(
-        crate::storage::RenameLink,
-        Vec<crate::storage::SpineVersion>,
-    )> = Vec::new();
-    for link in predecessors.iter().rev() {
-        let old_path = link
-            .old_id
-            .strip_suffix("::module")
-            .unwrap_or(&link.old_path)
-            .to_string();
-        let chain = py
-            .allow_threads(|| store.history_of(&old_path))
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "history_of({old_path:?}) failed: {e:?}"
-                ))
-            })?;
-        older.push((link.clone(), chain));
-    }
-    let out = PyList::empty(py);
-    let push_version = |py: Python<'_>,
-                        d: &pyo3::Bound<'_, PyDict>,
-                        v: &crate::storage::SpineVersion,
-                        file: &str,
-                        via: Option<&crate::storage::RenameLink>|
-     -> PyResult<()> {
-        d.set_item("digest", &v.digest)?;
-        d.set_item("valid_from", &v.valid_from)?;
-        d.set_item("valid_to", &v.valid_to)?;
-        d.set_item("open", v.open)?;
-        d.set_item("parent_digest", &v.parent_digest)?;
-        d.set_item("size_bytes", v.size_bytes)?;
-        d.set_item("line_count", v.line_count)?;
-        if let Some(link) = via {
-            d.set_item("file", file)?;
-            let hop = PyDict::new(py);
-            hop.set_item("from", &link.old_id)?;
-            hop.set_item("to", &link.new_id)?;
-            hop.set_item("commit", &link.commit)?;
-            hop.set_item("similarity", link.similarity)?;
-            d.set_item("via_rename", hop)?;
-        }
-        Ok(())
-    };
-    for v in &chain {
-        let d = PyDict::new(py);
-        push_version(py, &d, v, &path, None)?;
-        out.append(d)?;
-    }
-    for (link, old_chain) in &older {
-        let old_path = link
-            .old_id
-            .strip_suffix("::module")
-            .unwrap_or(&link.old_path)
-            .to_string();
-        for v in old_chain {
-            let d = PyDict::new(py);
-            push_version(py, &d, v, &old_path, Some(link))?;
-            out.append(d)?;
-        }
-    }
-    Ok(out.into())
+    Err(pyo3::exceptions::PyRuntimeError::new_err(
+        "EngineError: history_of needs a Git repository — the Macrame ledger was removed in Phase 3",
+    ))
 }
 
 /// `changes_between` directly over Git trees when the project is a Git
@@ -3785,12 +2706,7 @@ fn changes_between_git(
     valid: bool,
 ) -> PyResult<Option<PyObject>> {
     let root = crate::git_graph::history_root();
-    let git_enabled = crate::git_graph::is_git_root(&root);
-    let store = {
-        let guard = GLOBAL_GRAPH.read();
-        guard.as_ref().and_then(|graph| graph.store.clone())
-    };
-    if !(git_enabled && !crate::git_graph::store_has_commit_history(store.as_deref())) {
+    if !crate::git_graph::is_git_root(&root) {
         return Ok(None);
     }
     let report = py
@@ -3861,23 +2777,9 @@ fn content_hashes_at(
     branch: &str,
     valid: bool,
 ) -> PyResult<PyObject> {
-    use crate::graph::cold_start::projection_from_state;
     let ts = normalize_timestamp(timestamp)?;
     let root = crate::git_graph::history_root();
-    let git_enabled = crate::git_graph::is_git_root(&root);
-    let loaded_store = {
-        let guard = GLOBAL_GRAPH.read();
-        match guard.as_ref() {
-            Some(graph) => graph.store.clone(),
-            None if git_enabled => None,
-            None => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "No graph loaded — run coderadar init first",
-                ));
-            }
-        }
-    };
-    if git_enabled && !crate::git_graph::store_has_commit_history(loaded_store.as_deref()) {
+    if crate::git_graph::is_git_root(&root) {
         let read = py
             .allow_threads(|| {
                 crate::git_graph::resolve_git_read(&root, branch, &ts, false, None, valid)
@@ -3907,70 +2809,9 @@ fn content_hashes_at(
         out.set_item("predates_recorded_history", false)?;
         return Ok(out.into());
     }
-    let store = loaded_store.ok_or_else(|| {
-        pyo3::exceptions::PyRuntimeError::new_err(
-            "No persistent store — temporal lookup needs a .coderadar store",
-        )
-    })?;
-    // P5b.3: the valid axis folds its own state (trunk-only, refused by
-    // name for a branch before the fold).
-    if valid && branch != "main" {
-        return Err(arm_err(
-            crate::graph::ingest::ReadArmError::ValidBranchNeedsU2 {
-                branch: branch.to_string(),
-            },
-        ));
-    }
-    let state = py
-        .allow_threads(|| {
-            if valid {
-                store.reconstruct_valid(&ts)
-            } else {
-                store.reconstruct_on(&ts, branch)
-            }
-        })
-        .map_err(temporal_err)?;
-    let predates = state.predates_recorded_history;
-    let (projection, _stats) = projection_from_state(&state).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("projection at {ts:?} failed: {e}"))
-    })?;
-    let by_id = PyDict::new(py);
-    for id in &entity_ids {
-        // R2-16, H-11: raw first, then canonical — same discipline as
-        // `entities_at`, so the diff's universe agrees with `find` at
-        // every T (an old spelling resolves at an old T raw, at a new
-        // T via canonical).
-        let canon = canonical_lookup_id(id);
-        let found = entity_hash_span(&projection, id)
-            .or_else(|| {
-                if canon != *id {
-                    entity_hash_span(&projection, &canon)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                resolve_qualified_name(&projection, &canon)
-                    .and_then(|resolved| entity_hash_span(&projection, &resolved))
-            });
-        match found {
-            Some((actual, hash, start, end)) => {
-                let entry = PyDict::new(py);
-                entry.set_item("id", actual)?;
-                entry.set_item("content_hash", hash)?;
-                entry.set_item("start_line", start)?;
-                entry.set_item("end_line", end)?;
-                by_id.set_item(id, entry)?;
-            }
-            None => {
-                by_id.set_item(id, py.None())?;
-            }
-        }
-    }
-    let out = PyDict::new(py);
-    out.set_item("hashes", by_id)?;
-    out.set_item("predates_recorded_history", predates)?;
-    Ok(out.into())
+    Err(pyo3::exceptions::PyRuntimeError::new_err(
+        "EngineError: content_hashes_at needs a Git repository — the Macrame ledger was removed in Phase 3",
+    ))
 }
 
 /// One archive session at `cutoff` (§3.4, DR-25): `{links_archived,
@@ -3980,30 +2821,9 @@ fn content_hashes_at(
 /// is no ledger to archive).
 #[pyfunction]
 #[pyo3(signature = (cutoff,))]
-fn archive(py: Python<'_>, cutoff: &str) -> PyResult<PyObject> {
-    let ts = normalize_timestamp(cutoff)?;
-    let (report, effective) = with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "archive needs a stored graph (analyze with create_store=True): \
-                 there is no ledger to archive",
-            )
-        })?;
-        let report = store
-            .archive(&ts)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
-        Ok((report, ts.clone()))
-    })?;
-    let d = PyDict::new(py);
-    d.set_item("links_archived", report.links_archived)?;
-    d.set_item("concepts_archived", report.concepts_archived)?;
-    d.set_item("log_entries_archived", report.log_entries_archived)?;
-    d.set_item("horizon", report.horizon)?;
-    d.set_item("blobs_archived", report.blobs_archived)?;
-    d.set_item("blobs_restored", report.blobs_restored)?;
-    d.set_item("blob_scan_bytes", report.blob_scan_bytes)?;
-    d.set_item("cutoff", effective)?;
-    Ok(d.into())
+fn archive(_py: Python<'_>, cutoff: &str) -> PyResult<PyObject> {
+    let _ = normalize_timestamp(cutoff)?;
+    Err(ledger_removed("archive"))
 }
 
 /// Search tokens from a free-text query: whitespace-split, surrounding
@@ -4487,144 +3307,50 @@ fn traverse(
     let start_id_canon = canonical_lookup_id(start_id);
     let start_id: &str = &start_id_canon;
 
-    // ── Temporal traversal: route `as_of` to Macrame (downstream only) ──
+    // ── Temporal traversal: Git-backed full projection (Phase 3) ────────
     if let Some(ts) = as_of {
         let root = crate::git_graph::history_root();
-        let git_enabled = crate::git_graph::is_git_root(&root);
-        let git_only = if git_enabled {
-            let store = {
-                let guard = GLOBAL_GRAPH.read();
-                guard.as_ref().and_then(|g| g.store.clone())
-            };
-            !crate::git_graph::store_has_commit_history(store.as_deref())
-        } else {
-            false
-        };
-        if git_only {
-            let resolved_ts = if at.is_none() {
-                crate::api::normalize_timestamp(&ts)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?
-            } else {
-                ts.clone()
-            };
-            let read = py
-                .allow_threads(|| {
-                    crate::git_graph::resolve_git_read(
-                        &root,
-                        branch,
-                        &resolved_ts,
-                        strict,
-                        at.as_deref(),
-                        valid,
-                    )
-                })
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            let projection = py
-                .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
-                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-            let start_owned = start_id.to_string();
-            let kinds_for_bfs = kinds.clone();
-            let graph_for_bfs = projection.graph.clone();
-            let reached: Vec<(String, usize, String)> = py.allow_threads(move || {
-                crate::graph::CodeGraph::traverse_bfs(
-                    &graph_for_bfs,
-                    &start_owned,
-                    max_depth,
-                    &kinds_for_bfs,
-                    up,
-                    down,
-                )
-            });
-            let mut results = Vec::with_capacity(reached.len());
-            for (id, depth, ek) in reached {
-                let d = entity_ref_to_dict(py, &id, &projection.graph)
-                    .unwrap_or_else(|| unresolved_ref_to_dict(py, &id));
-                if let Ok(dd) = d.downcast_bound::<pyo3::types::PyDict>(py) {
-                    let _ = dd.set_item("depth", depth);
-                    let _ = dd.set_item("edge_type", &ek);
-                }
-                results.push(d);
-            }
-            return Ok(results);
-        }
-        if up {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "as_of traversal supports downstream ('out') only — Macrame's \
-                 TraversalBuilder follows outgoing edges",
+        if !crate::git_graph::is_git_root(&root) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "EngineError: as_of traversal needs a Git repository — the Macrame ledger was removed in Phase 3",
             ));
         }
-        let edge_types: Vec<String> = kinds
-            .iter()
-            .filter_map(|k| match k.as_str() {
-                "calls" => Some("CALLS".to_string()),
-                "imports" => Some("IMPORTS".to_string()),
-                "extends" => Some("EXTENDS".to_string()),
-                "overrides" => Some("OVERRIDES".to_string()),
-                _ => None,
+        let resolved_ts = if at.is_none() {
+            crate::api::normalize_timestamp(&ts).map_err(pyo3::exceptions::PyValueError::new_err)?
+        } else {
+            ts.clone()
+        };
+        let read = py
+            .allow_threads(|| {
+                crate::git_graph::resolve_git_read(
+                    &root,
+                    branch,
+                    &resolved_ts,
+                    strict,
+                    at.as_deref(),
+                    valid,
+                )
             })
-            .collect();
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let projection = py
+            .allow_threads(|| crate::git_graph::projection_for_read(&root, &read))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
         let start_owned = start_id.to_string();
-        let ts_owned = ts.to_string();
-        // Snapshot the store under the read lock, then release the lock
-        // BEFORE the DB work — a slow fold must not block a writer
-        // (`reindex`/`update_file`). Mirrors the 2.6 fix.
-        let store = {
-            let guard = GLOBAL_GRAPH.read();
-            match guard.as_ref() {
-                Some(g) => g.store.clone(),
-                None => {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                        "No graph loaded — run coderadar init first",
-                    ));
-                }
-            }
-        };
-        let store = match store {
-            Some(s) => s,
-            None => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "No persistent store — temporal traversal needs a .coderadar store",
-                ));
-            }
-        };
-        // §0.1(a): ONE fold serves topology AND bodies. `reconstruct(ts)`
-        // is the recorded-time truth; the BFS below runs over the state's
-        // edges (valid interval checked at T) and nodes materialize from
-        // the at-T projection — never the live graph.
-        //
-        // Two earlier shapes lied here, both fixed: (1) reachability came
-        // from Macrame's walk under CURRENT belief while bodies came from
-        // the live projection (a rename walked at its old timestamp wore
-        // its CURRENT name); (2) Macrame's `load_subgraph_with` at a
-        // historical instant STILL missed the retired edge — root-caused
-        // with a pure-macrame reproducer (no CodeRadar layers): the walk
-        // FINDS the edge, but `hydrate` read node attributes from live
-        // `concepts WHERE retired = 0` and `drop_dangling_adjacency` then
-        // enforced present-tense closure, pruning edges whose endpoint
-        // retired AFTER the instant. Fixed upstream in macrame-db 0.19.1
-        // (opticsWolf/Macrame#3 via D-289/D-290 `hydrate_historical` +
-        // `AttributeMode`); re-proven on the rename fixture and pinned by
-        // `repro_walk_retired` (un-ignored). Topology still reads the state
-        // fold — the primitive the plan blesses ("entity lookup via
-        // reconstruct(T)") — by decision, not necessity; do not route
-        // temporal walks back through the loader without a reason beyond
-        // parity.
-        use crate::graph::cold_start::projection_from_state;
-        let ts_for_state = ts_owned.clone();
-        let branch_owned = branch.to_string();
-        let state = py
-            .allow_threads(move || store.reconstruct_on(&ts_for_state, &branch_owned))
-            .map_err(temporal_err)?;
-        let (projection, _stats) = projection_from_state(&state).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "as_of projection at {ts_owned:?} failed: {e}"
-            ))
-        })?;
-        let reached = bfs_over_state(&state, &start_owned, max_depth, &edge_types, &ts_owned);
+        let kinds_for_bfs = kinds.clone();
+        let graph_for_bfs = projection.graph.clone();
+        let reached: Vec<(String, usize, String)> = py.allow_threads(move || {
+            crate::graph::CodeGraph::traverse_bfs(
+                &graph_for_bfs,
+                &start_owned,
+                max_depth,
+                &kinds_for_bfs,
+                up,
+                down,
+            )
+        });
         let mut results = Vec::with_capacity(reached.len());
         for (id, depth, ek) in reached {
-            // R2-1: materialize non-concept nodes instead of dropping them.
-            let d = entity_ref_to_dict(py, &id, &projection)
+            let d = entity_ref_to_dict(py, &id, &projection.graph)
                 .unwrap_or_else(|| unresolved_ref_to_dict(py, &id));
             if let Ok(dd) = d.downcast_bound::<pyo3::types::PyDict>(py) {
                 let _ = dd.set_item("depth", depth);
@@ -4667,51 +3393,6 @@ fn traverse(
         }
         Ok(results)
     })
-}
-
-/// Downstream BFS over a reconstructed state's edges — the §0.1(a) temporal
-/// topology (the `traverse(as_of=)` leg documents why Macrame's loader is
-/// not read here: its walk finds the retired edge, but present-tense node
-/// closure — `hydrate` on live `retired = 0` rows plus
-/// `drop_dangling_adjacency` — prunes edges whose endpoint retired after
-/// the instant).
-///
-/// Same contract as `subgraph_bfs`: the start id at depth 0, each reached
-/// neighbor tagged with BFS depth + the edge kind that first reached it.
-/// `edge_types` holds UPPER-CASE kinds (`CALLS`…); empty means all kinds.
-/// An edge counts only while `valid_from <= ts < valid_to` — string order
-/// is chronological for canonical UTC, same predicate as the ledger SQL.
-fn bfs_over_state(
-    state: &macrame::temporal::MaterializedState,
-    start: &str,
-    max_depth: usize,
-    edge_types: &[String],
-    ts: &str,
-) -> Vec<(String, usize, String)> {
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(start.to_string());
-    let mut out = vec![(start.to_string(), 0usize, String::new())];
-    let mut queue = vec![(start.to_string(), 0usize)];
-    let mut head = 0usize;
-    while head < queue.len() {
-        let (cur, depth) = queue[head].clone();
-        head += 1;
-        if depth >= max_depth {
-            continue;
-        }
-        for e in state.edges.iter().filter(|e| {
-            e.source_id == cur
-                && (edge_types.is_empty() || edge_types.iter().any(|k| k == &e.edge_type))
-                && e.valid_from.as_str() <= ts
-                && ts < e.valid_to.as_str()
-        }) {
-            if visited.insert(e.target_id.clone()) {
-                out.push((e.target_id.clone(), depth + 1, e.edge_type.clone()));
-                queue.push((e.target_id.clone(), depth + 1));
-            }
-        }
-    }
-    out
 }
 
 /// Every call site extracted from one function and how the resolver classified
@@ -5298,12 +3979,9 @@ fn find_scaffolding(
     Ok(results)
 }
 
-/// Persist in-memory embedding vectors to the ledger's per-model table
-/// (DR-11 slice 2): `{persisted, model, dimension, healed}`. `entries`
-/// are `(id, hash)` pairs for vectors set this run — the vectors are read
-/// from the projection, not passed back. Storeless graphs get the honest
-/// error (vectors stay memory-only without a ledger). Empty entries +
-/// agreeing table = no-op; empty entries + missing/divergent table = heal.
+/// Persist in-memory vectors to the configured store (OKFgraph default or
+/// the local disposable `vectors.bin`): `{persisted, skipped, model,
+/// dimension, healed, store}`.
 #[pyfunction]
 #[pyo3(signature = (model, entries))]
 fn persist_embeddings(
@@ -5311,106 +3989,55 @@ fn persist_embeddings(
     model: &str,
     entries: Vec<(String, String)>,
 ) -> PyResult<PyObject> {
-    let report = with_graph(|graph, snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "persist_embeddings needs a stored graph (analyze with create_store=True): \
-                 vectors are memory-only without a ledger to persist them to",
-            )
-        })?;
-        store
-            .persist_projection_embeddings(model, snap, &entries)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
-    })?;
+    let report = py
+        .allow_threads(|| crate::api::persist_embeddings(model, entries))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let out = PyDict::new(py);
-    out.set_item("persisted", report.persisted)?;
-    out.set_item("model", report.model_table)?;
-    out.set_item("dimension", report.dimension)?;
-    out.set_item("healed", report.healed)?;
+    let field = |key: &str| report.get(key).cloned().unwrap_or(serde_json::Value::Null);
+    out.set_item("persisted", json_to_py(py, &field("persisted"))?)?;
+    out.set_item("skipped", json_to_py(py, &field("skipped"))?)?;
+    out.set_item("model", json_to_py(py, &field("model"))?)?;
+    out.set_item("dimension", json_to_py(py, &field("dimension"))?)?;
+    out.set_item("healed", json_to_py(py, &field("healed"))?)?;
+    out.set_item("store", json_to_py(py, &field("store"))?)?;
     Ok(out.into())
 }
 
-/// Refill in-memory vectors from the ledger's per-model table (DR-11
-/// slice 3): `{rehydrated, skipped_no_hash, skipped_present,
-/// skipped_unknown, table_rows, model, dimension}`. Only entities whose
-/// ledger hash is present but whose memory vector is empty are filled —
-/// hashes are the provenance, and pre-S1 rows (hash empty) stay out
-/// rather than load unverifiable vectors. Missing table = honest zeros.
-/// Storeless graphs get the honest error.
+/// Refill in-memory vectors from the local disposable cache. For the
+/// OKFgraph store this is an honest no-op (search reads the shared space
+/// directly): zeros with the configured pins.
 #[pyfunction]
 fn rehydrate_embeddings(py: Python<'_>, model: &str) -> PyResult<PyObject> {
-    let (done, skipped_no_hash, skipped_present, skipped_unknown, table_rows, model_table, dim) =
-        with_graph(|graph, snap| {
-            let store = graph.store.as_ref().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "rehydrate_embeddings needs a stored graph (analyze with create_store=True): \
-                     there is no ledger to read vectors back from",
-                )
-            })?;
-            let mv = store
-                .read_model_vectors(model)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
-            let by_id: std::collections::HashMap<&str, &[f32]> = mv
-                .rows
-                .iter()
-                .map(|(id, v)| (id.as_str(), v.as_slice()))
-                .collect();
-            let mut entries: Vec<(String, Vec<f64>, String)> = Vec::new();
-            let mut skipped_no_hash = 0usize;
-            let mut skipped_present = 0usize;
-            let mut consider = |id: &String, vec: &[f64], hash: &str| {
-                if let Some(table_vec) = by_id.get(id.as_str()) {
-                    if !vec.is_empty() {
-                        skipped_present += 1;
-                    } else if hash.is_empty() {
-                        skipped_no_hash += 1;
-                    } else {
-                        entries.push((
-                            id.clone(),
-                            table_vec.iter().map(|x| *x as f64).collect(),
-                            hash.to_string(),
-                        ));
-                    }
+    let pins = crate::vector_store::active_pins();
+    if model != pins.model {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "InvalidRequest: embedding model {model:?} differs from configured pin {:?}",
+            pins.model
+        )));
+    }
+    let kind = crate::vector_store::store_kind(&pins)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let (done, skipped_no_hash, skipped_present, skipped_unknown, table_rows) =
+        with_graph(|graph, snap| match kind {
+            crate::vector_store::StoreKind::Okfgraph => {
+                Ok::<_, pyo3::PyErr>((0usize, 0usize, 0usize, 0usize, 0usize))
+            }
+            crate::vector_store::StoreKind::Local => {
+                let root = crate::indexed_root();
+                let (entries, no_hash, present, unknown, rows, _, _) =
+                    crate::vector_store::local_rehydrate_entries(snap, model, &root)
+                        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                let (done, missing) = graph
+                    .set_embeddings_bulk(entries)
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                if !missing.is_empty() {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "rehydrate race: {} entities vanished between snapshot and write — retry",
+                        missing.len()
+                    )));
                 }
-            };
-            for (id, e) in &snap.functions {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
+                Ok((done, no_hash, present, unknown, rows))
             }
-            for (id, e) in &snap.classes {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
-            }
-            for (id, e) in &snap.modules {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
-            }
-            for (id, e) in &snap.imports {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
-            }
-            for (id, e) in &snap.constants {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
-            }
-            for (id, e) in &snap.type_aliases {
-                consider(id, &e.embedding.vec, &e.embedding.hash);
-            }
-            let found = entries.len() + skipped_no_hash + skipped_present;
-            let skipped_unknown = mv.rows.len().saturating_sub(found);
-            let (done, missing) = graph
-                .set_embeddings_bulk(entries)
-                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-            if !missing.is_empty() {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "rehydrate race: {} entities vanished between snapshot and write — retry",
-                    missing.len()
-                )));
-            }
-            Ok((
-                done,
-                skipped_no_hash,
-                skipped_present,
-                skipped_unknown,
-                mv.rows.len(),
-                mv.model_table,
-                mv.dimension,
-            ))
         })?;
     let out = PyDict::new(py);
     out.set_item("rehydrated", done)?;
@@ -5418,15 +4045,13 @@ fn rehydrate_embeddings(py: Python<'_>, model: &str) -> PyResult<PyObject> {
     out.set_item("skipped_present", skipped_present)?;
     out.set_item("skipped_unknown", skipped_unknown)?;
     out.set_item("table_rows", table_rows)?;
-    out.set_item("model", model_table)?;
-    out.set_item("dimension", dim)?;
+    out.set_item("model", &pins.model)?;
+    out.set_item("dimension", pins.dimension)?;
     Ok(out.into())
 }
 
-/// Hybrid keyword+vector search (DR-11 slice 4 / §2.10): `{id, score,
-/// vector_rank, keyword_rank}` fused by macrame's `HybridSearch` (RRF_K=60,
-/// depth `max(5×top_k,50)`), `top_k` clamped to [1, 50]. Storeless graphs
-/// and missing vector tables get honest errors naming the repair.
+/// Hybrid keyword+vector search: `{id, score, vector_rank, keyword_rank}`
+/// fused by reciprocal rank fusion (RRF_K=60, depth max(5*top_k,50)).
 #[pyfunction]
 #[pyo3(signature = (model, query_text, query_vec, top_k = 10))]
 fn search_hybrid(
@@ -5436,264 +4061,28 @@ fn search_hybrid(
     query_vec: Vec<f64>,
     top_k: usize,
 ) -> PyResult<PyObject> {
-    let hits = with_graph(|graph, _snap| {
-        let store = graph.store.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "search_hybrid needs a stored graph (analyze with create_store=True): \
-                 hybrid search reads the ledger's FTS index and vector tables",
-            )
-        })?;
-        store
-            .search_hybrid(model, query_text, &query_vec, top_k)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
-    })?;
-    let out = PyList::empty(py);
-    for h in hits {
-        let hit = PyDict::new(py);
-        hit.set_item("id", h.concept_id)?;
-        hit.set_item("score", h.score)?;
-        hit.set_item("vector_rank", h.vector_rank)?;
-        hit.set_item("keyword_rank", h.keyword_rank)?;
-        out.append(hit)?;
-    }
-    Ok(out.into())
+    let value = py
+        .allow_threads(|| crate::api::search_hybrid_vec(model, query_text, &query_vec, top_k))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    json_to_py(py, &value)
 }
 
-/// Vector similarity search against entity embeddings.
-///
-/// DR-11 epilogue: the persisted per-model table is the source of truth,
-/// not the in-memory vecs. After `analyze()` memory vecs are empty by
-/// design (vectors live in the ledger tables) — the old memory-only scan
-/// came back empty and forced a recompute. The single registered model
-/// table at the query width is scanned instead; no table at this width
-/// (or no store) falls back to the legacy memory scan, which preserves
-/// `set_embeddings_bulk`-without-persist flows and honest emptiness
-/// (Python auto-computes on `[]`).
-/// Scans ALL entity types (functions, classes, modules, imports, constants, type aliases).
+/// Vector similarity search against the configured vector store.
 #[pyfunction]
 fn search_similar(py: Python<'_>, query_vec: Vec<f64>, top_k: usize) -> PyResult<Vec<PyObject>> {
-    with_graph(|graph, snap| {
-        if let Some(store) = graph.store.as_ref() {
-            match store
-                .model_tables_at_dim(query_vec.len())
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
-            {
-                Ok(hits) if hits.len() == 1 => {
-                    return table_search_similar(py, store, snap, &hits[0], &query_vec, top_k);
-                }
-                Ok(hits) if hits.len() > 1 => {
-                    let tables: Vec<String> =
-                        hits.iter().map(|m| format!("embeddings_{m}")).collect();
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "embedding dimension {} matches {} model tables ({}) — one model per store is the contract. \
-                         Recompute from clean with a single model: compute_embeddings(recompute=True).",
-                        query_vec.len(),
-                        tables.len(),
-                        tables.join(", ")
-                    )));
-                }
-                // No table at this width, or the diagnostic read failed:
-                // the memory scan below is the old behavior exactly.
-                Ok(_) | Err(_) => {}
-            }
-        }
-        memory_search_similar(py, snap, &query_vec, top_k)
-    })
-}
-
-/// Score one persisted model table's rows against the query (DR-11 epilogue).
-///
-/// The finder already matched the declared dimension; re-check against the
-/// rows read (cheap race-proofing — a concurrent recompute with another
-/// model between the two reads must error, never score across widths).
-fn table_search_similar(
-    py: Python<'_>,
-    store: &crate::storage::CodeGraphStore,
-    snap: &ProjectedGraph,
-    model_inner: &str,
-    query_vec: &[f64],
-    top_k: usize,
-) -> PyResult<Vec<PyObject>> {
-    let mv = store
-        .read_model_vectors(model_inner)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
-    if mv.rows.is_empty() {
-        return Ok(Vec::new());
+    let value = py
+        .allow_threads(|| crate::api::search_similar_vec(&query_vec, top_k))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let obj = json_to_py(py, &value)?;
+    let bound = obj.bind(py);
+    let list = bound
+        .downcast::<PyList>()
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e}")))?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        out.push(item.unbind());
     }
-    if mv.dimension != query_vec.len() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "embedding dimension mismatch: query is {}-dim but {} holds {}-dim vectors \
-             (model switch at query time?). Recompute from clean: compute_embeddings(recompute=True).",
-            query_vec.len(),
-            mv.model_table,
-            mv.dimension
-        )));
-    }
-    let scored = rank_table_rows(query_vec, &mv.rows);
-    Ok(materialize_scored(py, snap, scored, top_k))
-}
-
-/// Pure cosine ranking over one model table's rows (DR-11 epilogue).
-/// Kept interpreter-free so lib tests can pin the ordering without
-/// a Python interpreter; the FFI arms only materialize its output.
-pub(crate) fn rank_table_rows(
-    query_vec: &[f64],
-    rows: &[(String, Vec<f32>)],
-) -> Vec<(f64, String)> {
-    rows.iter()
-        .map(|(id, v)| {
-            let v64: Vec<f64> = v.iter().map(|x| *x as f64).collect();
-            (cosine_similarity(query_vec, &v64), id.clone())
-        })
-        .collect()
-}
-
-/// Legacy in-memory scan: the pre-epilogue `search_similar` body, kept as
-/// the no-table fallback (storeless graphs, `set_embeddings_bulk` flows
-/// that never persisted, honest emptiness for Python's auto-compute).
-fn memory_search_similar(
-    py: Python<'_>,
-    snap: &ProjectedGraph,
-    query_vec: &[f64],
-    top_k: usize,
-) -> PyResult<Vec<PyObject>> {
-    {
-        // DR-11 dimension gate (query side): mixed store widths or a query
-        // width the store never saw used to score 0.0 everywhere — ranked
-        // nonsense. Fail explicitly with the recompute remedy instead.
-        let mut dims: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        for e in snap.functions.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        for e in snap.classes.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        for e in snap.modules.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        for e in snap.imports.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        for e in snap.constants.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        for e in snap.type_aliases.values() {
-            if !e.embedding.vec.is_empty() {
-                dims.insert(e.embedding.vec.len());
-            }
-        }
-        if dims.len() > 1 {
-            let widths: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "embedding dimension mismatch: store holds mixed widths {} — \
-                 recompute from clean: compute_embeddings(recompute=True).",
-                widths.join(", ")
-            )));
-        }
-        if let Some(&stored) = dims.iter().next() {
-            if stored != query_vec.len() {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "embedding dimension mismatch: query is {}-dim but the store holds \
-                     {stored}-dim vectors (model switch at query time?). Recompute from clean: \
-                     compute_embeddings(recompute=True).",
-                    query_vec.len()
-                )));
-            }
-        }
-        let mut scored: Vec<(f64, String)> = Vec::new();
-
-        // Scan all entity maps for non-empty embeddings
-        let collect = |scored: &mut Vec<(f64, String)>, id: &str, emb: &EmbeddingVec| {
-            if !emb.vec.is_empty() {
-                let sim = cosine_similarity(query_vec, &emb.vec);
-                scored.push((sim, id.to_string()));
-            }
-        };
-
-        for (id, f) in &snap.functions {
-            collect(&mut scored, id, &f.embedding);
-        }
-        for (id, c) in &snap.classes {
-            collect(&mut scored, id, &c.embedding);
-        }
-        for (id, m) in &snap.modules {
-            collect(&mut scored, id, &m.embedding);
-        }
-        for (id, i) in &snap.imports {
-            collect(&mut scored, id, &i.embedding);
-        }
-        for (id, c) in &snap.constants {
-            collect(&mut scored, id, &c.embedding);
-        }
-        for (id, ta) in &snap.type_aliases {
-            collect(&mut scored, id, &ta.embedding);
-        }
-
-        Ok(materialize_scored(py, snap, scored, top_k))
-    }
-}
-
-/// Rank, truncate and materialize scored ids (shared tail of the table
-/// and memory arms). Ids missing from the snapshot are dropped: a table
-/// row for a pruned entity scores but cannot display.
-fn materialize_scored(
-    py: Python<'_>,
-    snap: &ProjectedGraph,
-    scored: Vec<(f64, String)>,
-    top_k: usize,
-) -> Vec<PyObject> {
-    let mut scored = scored;
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(top_k);
-    scored
-        .into_iter()
-        .filter_map(|(sim, id)| {
-            let dict: Option<PyObject> = snap
-                .functions
-                .get(&id)
-                .and_then(|f| function_to_dict(py, f).ok())
-                .or_else(|| {
-                    snap.classes
-                        .get(&id)
-                        .and_then(|c| class_to_dict(py, c).ok())
-                })
-                .or_else(|| {
-                    snap.modules
-                        .get(&id)
-                        .and_then(|m| module_to_dict(py, m).ok())
-                })
-                .or_else(|| {
-                    snap.imports
-                        .get(&id)
-                        .and_then(|i| import_to_dict(py, i).ok())
-                })
-                .or_else(|| {
-                    snap.constants
-                        .get(&id)
-                        .and_then(|c| constant_to_dict(py, c).ok())
-                })
-                .or_else(|| {
-                    snap.type_aliases
-                        .get(&id)
-                        .and_then(|ta| type_alias_to_dict(py, ta).ok())
-                });
-            dict.inspect(|d| {
-                if let Ok(dict) = d.downcast_bound::<PyDict>(py) {
-                    let _ = dict.set_item("similarity", sim);
-                }
-            })
-        })
-        .collect()
+    Ok(out)
 }
 
 /// Cosine similarity between two vectors.
@@ -5719,22 +4108,6 @@ pub(crate) fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
 // ledger instead of re-analyzing. `export_snapshot` is gone — the ledger
 // itself is the snapshot; there is no separate export surface.
 
-/// Live ids spelled the pre-plan-5.1 way (dot prefix or native backslashes).
-///
-/// A store holding them cannot be loaded honestly: ids are canonical
-/// (forward slashes, no dot prefix) since the migration, so every id lookup
-/// would miss while search and queries kept working — a half-broken graph.
-/// The caller re-analyzes instead, which re-keys the store.
-fn legacy_spelled_concept_ids(
-    store: &crate::storage::CodeGraphStore,
-) -> macrame::Result<Vec<String>> {
-    Ok(store
-        .live_concept_ids()?
-        .into_iter()
-        .filter(|id| is_legacy_spelled_id(id))
-        .collect())
-}
-
 /// Whether a concept id's file head is a pre-plan-5.1 spelling.
 ///
 /// One rule, shared with the re-index migration
@@ -5742,124 +4115,61 @@ fn legacy_spelled_concept_ids(
 /// form — dot-prefixed (`./x.py`, `.\x.py`), backslashed (`.\pkg\x.py`),
 /// absolute (`D:\proj\x.py`, `/home/proj/x.py`). Name-like heads
 /// (`external::len`, `Date::now`) are canonical and never flagged.
+#[cfg(test)]
 fn is_legacy_spelled_id(id: &str) -> bool {
     let head = id.split("::").next().unwrap_or("");
     !head.is_empty() && !crate::graph::module_resolution::is_canonical_file_head(head)
 }
 
-/// Cold-start a project from the Macrame ledger (v0.8 P1).
+/// Load a project projection from Git/worktree + the disposable cache.
 ///
-/// Reads the ledger snapshot (`reconstruct(now)`), parses the concept
-/// JSON v2 into a `ProjectedGraph` (`graph::cold_start`), re-runs the
-/// cheap resolution cascade (imports → methods → MRO → hierarchy →
-/// overrides) on it, and commits the result into the process global.
-/// Call indices come from `Function.resolved_calls` plus the ledger's
-/// synthetic-kind edges — see `cold_start` module docs.
-///
-/// `root` should be the same project root passed to `analyze` (entity ids
-/// are keyed by file path); it becomes `INDEXED_ROOT` for mutation policy
-/// and staleness checks.
-///
-/// `indexed_at` is set from the store file's mtime (last ledger write),
-/// not from "now".
-///
-/// Returns a dict: `revision` (ledger seq anchor — the Stage 0.3 cache
-/// key, also surfaced in `graph_stats`), `indexed_at`, and
-/// reconstruction counts.
+/// `db_path` is a compatibility parameter only; the Macrame store is never
+/// opened by the runtime in Phase 3. `root` names the project directory
+/// (derived from a `.coderadar/cache/graph.bin` path when omitted).
 #[pyfunction]
 #[pyo3(signature = (db_path, root=None))]
 fn load_snapshot(py: Python<'_>, db_path: &str, root: Option<&str>) -> PyResult<PyObject> {
-    use crate::graph::cold_start::{projection_from_state, ColdStartStats};
-    use crate::storage::{now_iso8601, CodeGraphStore};
+    use crate::graph::cold_start::ColdStartStats;
 
-    let db = db_path.to_string();
-    let root_owned = root.map(|r| r.to_string());
-    let (revision, stats, indexed_at): (i64, ColdStartStats, f64) =
-        py.allow_threads(|| -> PyResult<(i64, ColdStartStats, f64)> {
-            // Canonical timestamp: macrame's `timestamp::normalize`
-            // rejects "now" — the same helper every persistence path uses.
-            let store = CodeGraphStore::open(&db).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "failed to open Macrame store {db}: {e:?}"
-                ))
-            })?;
-            let legacy = legacy_spelled_concept_ids(&store).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "failed to inspect Macrame store {db}: {e:?}"
-                ))
-            })?;
-            if !legacy.is_empty() {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "store {db} predates the 0.10 canonical id format: {} live id(s) \
-                     are spelled with a dot prefix or native separators (e.g. {:?}). \
-                     Re-analyze to migrate it — `coderadar analyze` (cold start does \
-                     this automatically), or `coderadar store-repair` to inspect it.",
-                    legacy.len(),
-                    legacy.first().cloned().unwrap_or_default(),
-                )));
-            }
-            let now = now_iso8601();
-            let state = store.reconstruct(&now).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "ledger reconstruct failed for {db}: {e:?}"
-                ))
-            })?;
-            // §0.1(a) (DR-9): keep the store on the loaded graph. Dropping
-            // it here left `store: None`, which made EVERY temporal read —
-            // `_core.traverse(as_of=)` included — fail with "No persistent
-            // store" on exactly the cold-start path MCP/CLI always use.
-            // The analyze path already holds its store open; load matches it.
-            let (mut projection, stats) =
-                projection_from_state(&state).map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-            // Same cascade as `analyze_inner`, minus `resolve_all_calls`
-            // (resolved_calls already restored from v2 concepts) and
-            // `persist_edges` (the ledger already is the truth).
-            let config = active_config();
-            let graph = CodeGraph::new((*config).clone()).with_store(store);
-            // §2.5: re-discover path maps at load so an edited tsconfig /
-            // pyproject takes effect on the next cold start without a
-            // re-analyze. `root` absent ⇒ empty maps (old behaviour).
-            if let Some(r) = root {
-                projection.path_maps =
-                    crate::graph::path_maps::PathMaps::discover(r, &config.project, &[]);
-            }
-            graph.resolve_imports(&mut projection);
-            graph.populate_class_methods(&mut projection);
-            graph.compute_all_mro(&mut projection);
-            graph.resolve_class_hierarchy(&mut projection);
-            graph.resolve_overrides(&mut projection);
-            graph.resolve_decorators(&mut projection);
-            graph.resolve_instantiations(&mut projection);
-            graph.resolve_references(&mut projection);
-            graph.commit_projection(projection);
-
-            // `commit_projection` stamped "now"; the honest value is the
-            // last write to the store.
-            let indexed_at = std::fs::metadata(&db)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            *graph.indexed_at.write() = indexed_at;
-
-            let revision = state.seq_anchor;
-            *LEDGER_REVISION.write() = Some(revision);
-            // §1.9: a loaded generation has no blob activity backing it yet.
-            crate::storage::reset_blob_stats();
-            // H-12: nor any edge write of its own to have failed.
-            crate::storage::reset_edge_persist_error();
-            *GLOBAL_GRAPH.write() = Some(graph);
-            // F14: canonicalized absolute, exactly like analyze_inner — a
-            // relative root here made every later strip_prefix fail and
-            // every update fall back to unrooted spelling.
-            if let Some(r) = root_owned {
-                *INDEXED_ROOT.write() =
-                    Some(std::fs::canonicalize(&r).unwrap_or_else(|_| std::path::PathBuf::from(r)));
-            }
-            Ok((revision, stats, indexed_at))
-        })?;
+    let root_owned = root.map(|r| r.to_string()).or_else(|| {
+        let path = std::path::Path::new(db_path);
+        if path.file_name().and_then(|n| n.to_str()) == Some("graph.bin") {
+            path.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    });
+    let root_for_load = root_owned.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let (snap, indexed_at): (Arc<ProjectedGraph>, f64) = py.allow_threads(|| -> PyResult<_> {
+        let _ = crate::config_activation::activate_root(std::path::Path::new(&root_for_load));
+        let snap = crate::api::load_projection(db_path, Some(&root_for_load))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let indexed_at = crate::cache::cache_path(std::path::Path::new(&root_for_load))
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        Ok((snap, indexed_at))
+    })?;
+    let stats = ColdStartStats::from_projection(&snap);
+    let revision = 0i64;
+    *LEDGER_REVISION.write() = Some(revision);
+    crate::storage::reset_blob_stats();
+    crate::storage::reset_edge_persist_error();
+    if let Some(r) = root_owned {
+        *INDEXED_ROOT.write() =
+            Some(std::fs::canonicalize(&r).unwrap_or_else(|_| std::path::PathBuf::from(r)));
+    }
 
     let dict = PyDict::new(py);
     dict.set_item("revision", revision)?;
@@ -5876,52 +4186,12 @@ fn load_snapshot(py: Python<'_>, db_path: &str, root: Option<&str>) -> PyResult<
     Ok(dict.into())
 }
 
-/// Inspect a Macrame store for load-blocking rows and retire what's safely
-/// retireable (F6: backs `coderadar store-repair`).
-///
-/// Reports live v1 leftovers (retired by this call), live unreadable rows
-/// (reported only — the content is corrupt, not merely old), and edges
-/// closed by the retirement. Never deletes: `--delete` on the CLI drops a
-/// store that repair cannot save.
+/// Legacy Macrame store repair was removed in Phase 3.
 #[pyfunction]
-fn store_repair(py: Python<'_>, db_path: &str) -> PyResult<PyObject> {
-    use crate::storage::{classify_v2_concept, CodeGraphStore, V2ConceptClass};
-    let db = db_path.to_string();
-    let outcome = py.allow_threads(
-        move || -> std::result::Result<(usize, usize, usize, usize, usize), String> {
-            let store = CodeGraphStore::open(&db).map_err(|e| format!("{e:?}"))?;
-            let live = store
-                .live_concept_contents()
-                .map_err(|e| format!("{e:?}"))?;
-            let mut v1 = 0usize;
-            let mut unreadable = 0usize;
-            for (_, content) in &live {
-                match classify_v2_concept(content) {
-                    V2ConceptClass::V1Leftover => v1 += 1,
-                    V2ConceptClass::Unreadable => unreadable += 1,
-                    _ => {}
-                }
-            }
-            let (retired, edges) = store.retire_v1_leftovers().map_err(|e| format!("{e:?}"))?;
-            let legacy_ids = legacy_spelled_concept_ids(&store)
-                .map_err(|e| format!("{e:?}"))?
-                .len();
-            Ok((v1, unreadable, retired, edges, legacy_ids))
-        },
-    );
-    let (v1_live, unreadable_live, v1_retired, edges_retired, legacy_live) =
-        outcome.map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "store repair failed for {db_path}: {e}"
-            ))
-        })?;
-    let dict = PyDict::new(py);
-    dict.set_item("v1_found", v1_live)?;
-    dict.set_item("v1_retired", v1_retired)?;
-    dict.set_item("edges_retired", edges_retired)?;
-    dict.set_item("unreadable_live", unreadable_live)?;
-    dict.set_item("legacy_ids", legacy_live)?;
-    Ok(dict.into())
+fn store_repair(_py: Python<'_>, db_path: &str) -> PyResult<PyObject> {
+    Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "EngineError: store-repair is unavailable for {db_path:?} — the Macrame ledger was removed in Phase 3"
+    )))
 }
 
 // File watcher bindings live in ffi/watcher.rs (DR-28 split).
@@ -5934,7 +4204,7 @@ mod tests {
     use crate::ffi_convert::unresolved_ref_kind;
     use crate::graph::ProjectConfig;
     use crate::types::{
-        ByteSpan, FunctionKind, FunctionMetrics, Parameter, ParseQuality, SourceType,
+        ByteSpan, EmbeddingVec, FunctionKind, FunctionMetrics, Parameter, ParseQuality, SourceType,
     };
 
     #[test]

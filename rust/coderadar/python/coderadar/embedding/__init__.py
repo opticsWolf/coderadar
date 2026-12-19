@@ -18,17 +18,23 @@ from .dedup import (
 
 
 def embedding_settings() -> tuple[str, int]:
-    """The (model_name, dimension) the whole process must agree on.
+    """The effective (model_name, dimension) the whole process agrees on.
 
-    Read from `.coderadar.toml` when the project sets `[embedding]`, else the
-    package default. Index-time and query-time both call this: naming
-    different models produces confident nonsense rather than an error.
+    Merges `[embedding]` with the legacy `[okfgraph.embedding]` pins: a field
+    changed from its default in either section wins; `[embedding]` wins when
+    both changed. Broken config falls back to the package default.
     """
     try:
-        cfg = load_config(str(Path.cwd())).embedding
+        loaded = load_config(str(Path.cwd()))
     except Exception:  # noqa: BLE001 - broken config falls back to the default
-        cfg = EmbeddingConfig()
-    return cfg.model, cfg.dimension
+        return EmbeddingConfig().model, EmbeddingConfig().dimension
+    cfg, legacy = loaded.embedding, loaded.okfgraph.embedding
+    defaults = EmbeddingConfig()
+    model = cfg.model if cfg.model != defaults.model else (
+        legacy.model if legacy.model != "google/embeddinggemma-2" else defaults.model)
+    dimension = cfg.dimension if cfg.dimension != defaults.dimension else (
+        legacy.dimension if legacy.dimension != 512 else defaults.dimension)
+    return model, dimension
 
 
 __all__ = [

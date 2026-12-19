@@ -15,10 +15,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 FACADE = ROOT / "rust" / "coderadar" / "python"
 REFERENCE = ROOT / "py_agent" / "src"
 FIXTURE = ROOT / "rust" / "golden" / "parity_fixture"
+
+pytestmark = pytest.mark.skip(
+    reason=(
+        "legacy recorded Macrame temporal snapshot was removed in Phase 3; "
+        "Git-backed snapshot/history reads are covered by test_okf_phase2_history.py"
+    ),
+)
 
 PROBE = r"""
 import json

@@ -219,6 +219,7 @@ pub(crate) fn canonical_file_form_with_root(path: &str, root: &std::path::Path) 
 /// canonical ids and this pass closes the old ones. (A POSIX file whose own
 /// name contains `:` or `\` reads as non-canonical and is re-minted each
 /// analyze — exotic enough to prefer the simple predicate.)
+#[cfg(test)]
 pub(crate) fn is_canonical_file_head(head: &str) -> bool {
     !head.is_empty()
         && !head.starts_with("./")

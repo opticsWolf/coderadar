@@ -41,7 +41,7 @@ class TestConfigLoading:
         cfg = CodeRadarConfig()
         assert cfg.project.roots == []
         assert cfg.resolution.min_confidence == 0.3
-        assert cfg.embedding.dimension == 384
+        assert cfg.embedding.dimension == 512
         assert cfg.mutation.enabled is True
         assert cfg.query.default_top_k == 10
 
@@ -101,14 +101,14 @@ class TestConfigLoading:
         assert cfg.servers["rust"] == "rust-analyzer"
 
     def test_embedding_config_dimensions(self):
-        """Embedding config carries both full and truncated dimensions.
+        """Embedding config pins Gemma-2 512d, the one model both paths load.
 
-        384 is BAAI/bge-small-en-v1.5, the model both the index path and the
-        search path load. The pair moves together or similarity breaks.
+        The pair moves together or similarity breaks.
         """
         from coderadar.config import EmbeddingConfig
         cfg = EmbeddingConfig()
-        assert cfg.dimension == 384
+        assert cfg.model == "google/embeddinggemma-2"
+        assert cfg.dimension == 512
         # §3.1 (DR-11): `truncated_dimension` is gone — nothing ever
         # truncated, vectors store full width under the Rust write gate.
         assert not hasattr(cfg, "truncated_dimension")
@@ -222,13 +222,13 @@ class TestQueryCache:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestEmbeddingDedup:
-    """Content-addressed embedding cache with xxHash dedup."""
+    """Content-addressed embedding cache with BLAKE3 dedup."""
 
     def test_dedup_initialization(self):
         from coderadar.embedding.dedup import EmbeddingDedup
         dedup = EmbeddingDedup()
-        assert dedup.model_name == "BAAI/bge-small-en-v1.5"
-        assert dedup.dimension == 384
+        assert dedup.model_name == "google/embeddinggemma-2"
+        assert dedup.dimension == 512
         # §3.1 (DR-11): the dead truncation knob is gone with the config.
         assert not hasattr(dedup, "truncated_dimension")
         assert dedup.batch_size == 32
@@ -302,29 +302,21 @@ class TestEmbeddingDedup:
                 assert results[0] is not None
                 assert len(results[0]) == 896
 
-    def test_missing_fastembed_raises_instead_of_returning_zero_vectors(self):
+    def test_missing_embedding_engine_raises_instead_of_returning_zero_vectors(self):
         """A placeholder vector is indistinguishable from a real one downstream.
 
         Stored with a valid content hash it makes `has_embedding` true, the
         dedup cache treats it as fresh for ever, and semantic search is
         silently and permanently poisoned. It must fail loudly instead.
         """
-        import builtins
-
+        from coderadar.embedding import dedup as dedup_module
         from coderadar.embedding.dedup import EmbeddingDedup, EmbeddingUnavailable
 
         dedup = EmbeddingDedup()
-        real_import = builtins.__import__
-
-        def no_fastembed(name, *args, **kwargs):
-            if name == "fastembed" or name.startswith("fastembed."):
-                raise ImportError("No module named 'fastembed'")
-            return real_import(name, *args, **kwargs)
-
-        with patch.object(builtins, "__import__", no_fastembed), pytest.raises(
+        with patch.object(dedup_module, "_native_core", None), pytest.raises(
             EmbeddingUnavailable
         ):
-                dedup._model_embed(["def foo(): pass"])
+            dedup._model_embed(["def foo(): pass"])
 
     def test_embed_batch_propagates_the_unavailable_model(self):
         """The failure must reach the caller, not be swallowed into a batch."""
@@ -680,33 +672,40 @@ class TestCodeRadarAPI:
             b.update_file("a.py", "def foo(): pass\n")
         # Should not raise
 
-    def test_compute_embeddings_writes_in_one_bulk_call(self, monkeypatch):
+    def test_compute_embeddings_writes_in_one_bulk_call(self, monkeypatch, tmp_path):
         """Looping set_embedding cloned the whole projection per entity."""
-        pytest.importorskip("fastembed")
         try:
             import coderadar._core as core
             from coderadar import CodeGraph
             from coderadar._core import analyze
         except ImportError:
             pytest.skip("Rust _core extension not built")
+        import shutil
         from pathlib import Path
-        e2e = Path(__file__).parent / "fixtures" / "python" / "e2e_project"
-        analyze(str(e2e))
+        source = Path(__file__).parent / "fixtures" / "python" / "e2e_project"
+        e2e = tmp_path / "e2e_project"
+        shutil.copytree(source, e2e)
+        monkeypatch.chdir(e2e)
+        monkeypatch.setenv("CODERADAR_DETERMINISTIC_EMBEDDINGS", "1")
+        core.set_config({"embedding": {"store": "local"}})
+        try:
+            analyze(str(e2e))
 
-        calls = []
-        real_bulk = core.set_embeddings_bulk
+            calls = []
+            real_bulk = core.set_embeddings_bulk
 
-        def counting_bulk(entries):
-            calls.append(len(entries))
-            return real_bulk(entries)
+            def counting_bulk(entries):
+                calls.append(len(entries))
+                return real_bulk(entries)
 
-        monkeypatch.setattr(core, "set_embeddings_bulk", counting_bulk)
+            monkeypatch.setattr(core, "set_embeddings_bulk", counting_bulk)
 
-        report = CodeGraph().compute_embeddings()
-        assert isinstance(report, dict)
-        if report["generated"]:
+            report = CodeGraph().compute_embeddings()
+            assert report["generated"] > 0, report
             assert len(calls) == 1, f"expected one bulk write, got {len(calls)}"
             assert calls[0] == report["generated"] + report["errors"]
+        finally:
+            core.set_config({})
 
     def test_update_file_reports_failure(self):
         try:
@@ -1126,19 +1125,24 @@ class TestConfiguredStorePath:
         yield
         set_config({})
 
-    def test_store_lands_where_the_config_says(self, tmp_path):
+    def test_legacy_database_path_maps_to_the_disposable_cache(self, tmp_path):
         from coderadar._core import analyze, set_config
         (tmp_path / "m.py").write_text("def f(): pass\n", encoding="utf-8")
+        (tmp_path / ".coderadar").mkdir()
         set_config({"database": {"path": "custom/place/graph.db"}})
         analyze(str(tmp_path), create_store=True)
-        assert (tmp_path / "custom" / "place" / "graph.db").exists()
+        assert (tmp_path / ".coderadar" / "cache" / "graph.bin").exists()
+        assert not (tmp_path / "custom").exists()
+        assert not (tmp_path / ".coderadar" / "store").exists()
 
-    def test_the_default_store_path_is_unchanged(self, tmp_path):
+    def test_the_default_cache_path_is_graph_bin(self, tmp_path):
         from coderadar._core import analyze, set_config
         (tmp_path / "m.py").write_text("def f(): pass\n", encoding="utf-8")
+        (tmp_path / ".coderadar").mkdir()
         set_config({})
         analyze(str(tmp_path), create_store=True)
-        assert (tmp_path / ".coderadar" / "store" / "coderadar.db").exists()
+        assert (tmp_path / ".coderadar" / "cache" / "graph.bin").exists()
+        assert not (tmp_path / ".coderadar" / "store").exists()
 
 
 class TestAnalyzeDoesNotPlantTheRootMarker:
@@ -1163,7 +1167,7 @@ class TestAnalyzeDoesNotPlantTheRootMarker:
         assert not (tmp_path / ".coderadar").exists(), (
             "analyze planted the marker that root discovery keys on")
 
-    def test_an_existing_store_directory_is_still_used(self, tmp_path):
+    def test_an_existing_store_directory_still_allows_the_disposable_cache(self, tmp_path):
         try:
             from coderadar._core import analyze, set_config
         except ImportError:
@@ -1175,8 +1179,9 @@ class TestAnalyzeDoesNotPlantTheRootMarker:
             analyze(str(tmp_path))
         finally:
             set_config({})
-        # An initialised project persists without having to ask again.
-        assert (tmp_path / ".coderadar" / "store" / "coderadar.db").exists()
+        # The legacy store is never created; runtime state is the cache.
+        assert (tmp_path / ".coderadar" / "cache" / "graph.bin").exists()
+        assert not (tmp_path / ".coderadar" / "store" / "coderadar.db").exists()
 
 
 class TestEmbeddingModelAgreement:

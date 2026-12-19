@@ -63,7 +63,8 @@ pub const SECRET_BLOB_EXCLUDE_DEFAULTS: &[&str] = &[
     "id_dsa*",
 ];
 
-/// Where the Macrame store lives.
+/// Legacy database settings (kept accepted; runtime state is the
+/// disposable `.coderadar/cache/graph.bin`).
 #[derive(Clone, Debug)]
 pub struct DatabaseConfig {
     /// Relative to the project root, or absolute. The default is the path
@@ -84,7 +85,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            path: ".coderadar/store/coderadar.db".to_string(),
+            path: ".coderadar/cache/graph.bin".to_string(),
             store_source_blobs: true,
             blob_exclude: SECRET_BLOB_EXCLUDE_DEFAULTS
                 .iter()
@@ -247,21 +248,32 @@ impl Default for QueryConfig {
     }
 }
 
-/// `[embedding]` — one model and one dimension per store.
+/// `[embedding]` — one model, dimension, explicit precision/device and store
+/// backend per project. Defaults are CodeRadar's own OKFgraph embedding pins
+/// (Gemma-2 INT8 512d); legacy BGE/384 configs are refused at embed time
+/// unless the caller explicitly supplies vectors.
 #[derive(Clone, Debug)]
 pub struct EmbeddingConfig {
     pub model: String,
     pub dimension: usize,
     pub max_body_tokens: usize,
     pub batch_size: usize,
+    pub precision: String,
+    pub device: String,
+    /// `"okfgraph"` (default) writes code vectors through OKFgraph;
+    /// `"local"` uses the disposable `.coderadar/cache/vectors.bin`.
+    pub store: String,
 }
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
-            model: "BAAI/bge-small-en-v1.5".into(),
-            dimension: 384,
+            model: "google/embeddinggemma-2".into(),
+            dimension: 512,
             max_body_tokens: 2000,
             batch_size: 32,
+            precision: "int8".into(),
+            device: "cpu".into(),
+            store: "okfgraph".into(),
         }
     }
 }
@@ -297,12 +309,13 @@ pub struct AnalysisConfig {
 
 /// `[okfgraph]` — bridge configuration for the OKFgraph 0.19.0 owner.
 ///
-/// `enabled` is the Phase 1 migration gate: when false CodeRadar keeps its
-/// existing Macrame behaviour. A `[okfgraph]` section supplied without an
-/// explicit `enabled` key activates the bridge; an explicit `enabled = false`
-/// disables it. `allow_macrame_fallback` is the explicit migration flag that
-/// permits annotation writes to fall back to Macrame while OKFgraph is
-/// unreachable (otherwise the bridge returns `OKF_UNAVAILABLE`).
+/// `enabled` gates annotation/comment access and provenance recording. A
+/// `[okfgraph]` section supplied without an explicit `enabled` key activates
+/// the bridge; an explicit `enabled = false` disables it. When the bridge is
+/// disabled or the owner is unreachable, annotation operations return
+/// `OKF_UNAVAILABLE` naming the remedy; the Phase 3 runtime has no local
+/// annotation database to fall back to. `allow_macrame_fallback` and
+/// `dual_read` are accepted as inert legacy fields for config compatibility.
 #[derive(Clone, Debug)]
 pub struct OkfgraphConfig {
     pub enabled: bool,
@@ -318,11 +331,9 @@ pub struct OkfgraphConfig {
     /// Optional bearer-token file for an explicit URL. When absent the client
     /// reads the discovery-adjacent token / `OKFGRAPH_TOKEN`.
     pub token_file: Option<String>,
-    /// Explicit migration flag: allow annotation writes to fall back to the
-    /// old Macrame store while OKFgraph is unavailable.
+    /// Inert legacy Phase 2 migration field (no local Macrame fallback exists).
     pub allow_macrame_fallback: bool,
-    /// Compare annotation reads against the old Macrame store and fail closed
-    /// on any mismatch during migration.
+    /// Inert legacy Phase 2 dual-read field (no local Macrame store exists).
     pub dual_read: bool,
     /// CodeRadar-owned embedding pins for its own OKFgraph database. These are
     /// explicit CodeRadar configuration values, never assumptions about
