@@ -4612,7 +4612,18 @@ fn concept_changed(concept: &ConceptUpsert, current: Option<&CurrentRow>) -> boo
         content_hash_of(&concept.content),
         cur.get(annotation::CONTENT_HASH).and_then(|h| h.as_str()),
     ) {
-        (Some(a), Some(b)) => a != b,
+        (Some(a), Some(b)) => {
+            if a != b {
+                return true;
+            }
+            if concept.content == content {
+                return false;
+            }
+            // Same content hash does not mean same row: line and byte spans
+            // live in the concept but are not part of the source hash, so a
+            // moved-but-unchanged entity still needs its position persisted.
+            serde_json::from_str::<serde_json::Value>(&concept.content).map_or(true, |v| v != cur)
+        }
         // Neither side hashable: compare the full content (parsed, so
         // key order cannot fake a change). The P3 spine deliberately
         // carries no `content_hash` — a digest in content would land in
@@ -6597,6 +6608,9 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["confidence"], "direct");
         assert_eq!(parsed["line"], "42");
+        // Legacy edge-property rows keep the stored resolution vocabulary
+        // even though the Stack Graphs crate itself is gone.
+        assert_eq!(parsed["resolution_method"], "stack_graph");
     }
 
     // ── Retirement (plan §1.1) ───────────────────────────────────────────

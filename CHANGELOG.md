@@ -255,7 +255,8 @@ the top one is the store contract all of them stand on — one engine per path, 
 - Temporal P5a (DR-41, **accepted — Q-6 yes (`bf618e0`); released in 0.15.0 with P5b.1,
   P5b.3a and P5b.6, at store format 1 — D-7 d in `docs/temporal-p5b-and-beyond.md`;
   Q-7, Q-8 answered, Q-9, Q-10 open; migrating a pre-0.15 store is the store owner's
-  `migrate-to-commit-time` run, not a release step**):
+  `migrate-to-commit-time` run, not a release step**; Q-9 closed later in
+  this release by P8 `rebuild-store`, Q-10 by P9 `ingest_status` in 0.16.0):
   commit-driven ingestion writes history at commit time. `plan_ingest` walker (P5a.1),
   stamped valid_from threading with the INV-11 nudge and Zulu boundary (P5a.2),
   `ingest_history` op + CLI `ingest-history` with per-commit stamped flushes, commit

@@ -136,9 +136,9 @@ impl CodeGraph {
                 if name.is_empty() {
                     continue;
                 }
-                // Full dotted path first, then the leaf
-                // (`app.route` resolves like a qualified base).
-                let leaf = name.rsplit('.').next().unwrap_or(name);
+                // Full dotted/namespaced path first, then the leaf
+                // (`app.route` / `App\Route` resolve like a qualified base).
+                let leaf = name.rsplit(['.', '\\']).next().unwrap_or(name);
                 for cand in [name, leaf] {
                     let mut hits = Self::decorator_candidates(projection, cand, module);
                     hits.retain(|hit| hit != id);
@@ -423,6 +423,9 @@ fn decorator_name(text: &str) -> &str {
     t = t.strip_prefix('#').unwrap_or(t);
     t = t.strip_prefix('[').unwrap_or(t);
     t = t.trim_end_matches(']');
+    // PHP namespaced names (`#[\App\Route]`): drop the root marker; the
+    // full name and its `\`-leaf are tried by `resolve_decorators`.
+    t = t.trim_start_matches('\\');
     // Arguments (and Rust generics) are not identity: `@deco(args)`,
     // `#[derive(Debug)]`, `@Component({...})`.
     t = t.split(['(', '<']).next().unwrap_or(t);
@@ -446,6 +449,10 @@ mod decorator_name_tests {
         assert_eq!(decorator_name("#[derive(Debug)]"), "derive");
         assert_eq!(decorator_name("#[pyfunction]"), "pyfunction");
         assert_eq!(decorator_name("[TestCase(\"x\")]"), "TestCase");
+        // PHP attributes (`#[Route("/x")]` text is `Route("/x")`) and
+        // namespaced forms reduce to the resolvable leaf.
+        assert_eq!(decorator_name("Route(\"/x\")"), "Route");
+        assert_eq!(decorator_name("#[\\App\\Route(\"/x\")]"), "App\\Route");
         assert_eq!(decorator_name("@"), "");
         assert_eq!(decorator_name("  "), "");
     }

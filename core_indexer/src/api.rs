@@ -1003,6 +1003,16 @@ pub fn traverse(
     out
 }
 
+/// Normalize and validate `traverse` edge kinds like the Python binding.
+///
+/// # Errors
+/// Returns the binding's unknown-edge-kind message.
+pub fn normalize_traverse_edge_kinds(kinds: &[String]) -> Result<Vec<String>, String> {
+    let normalized = crate::normalize_edge_kinds(kinds);
+    crate::validate_edge_kinds(&normalized)?;
+    Ok(normalized)
+}
+
 /// Index a project from source and make it the engine's loaded graph.
 ///
 /// # Errors
@@ -3233,12 +3243,20 @@ fn record_cold_config(root: &std::path::Path, config: &ColdConfig) {
         "exclude": config.excludes,
         "toml_present": config.present,
         "toml_mtime": config.mtime,
-        "text": config.raw,
     });
     let _ = std::fs::write(
         marker.join("indexed_config.json"),
         serde_json::to_string(&document).unwrap_or_default(),
     );
+}
+
+/// Snapshot the config an analyze honored, in the Python sidecar shape.
+pub fn record_indexed_config(root: &str) {
+    let resolved = crate::fs::strip_verbatim_prefix(
+        std::fs::canonicalize(root).unwrap_or_else(|_| std::path::PathBuf::from(root)),
+    );
+    let config = cold_config(&resolved);
+    record_cold_config(&resolved, &config);
 }
 
 fn cold_config_changed(root: &std::path::Path, config: &ColdConfig) -> bool {
@@ -3249,7 +3267,27 @@ fn cold_config_changed(root: &std::path::Path, config: &ColdConfig) -> bool {
     let Ok(recorded) = serde_json::from_str::<Value>(&text) else {
         return config.present && !config.excludes.is_empty();
     };
-    recorded.get("text").and_then(Value::as_str) != Some(config.raw.as_str())
+    if recorded.get("toml_present").and_then(Value::as_bool) != Some(config.present) {
+        return true;
+    }
+    let recorded_excludes: Vec<String> = recorded
+        .get("exclude")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if recorded_excludes != config.excludes {
+        return true;
+    }
+    let old_mtime = recorded.get("toml_mtime").and_then(Value::as_f64);
+    match (old_mtime, config.mtime) {
+        (Some(old), Some(new)) => old != new,
+        _ => false,
+    }
 }
 
 fn indexable_file(path: &std::path::Path) -> bool {

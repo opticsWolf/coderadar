@@ -602,7 +602,43 @@ impl CodeGraph {
         }
         for unit in units {
             let id = unit.entity_id();
-            let needs_insert = match unit {
+            let canon_id = canonical(&id);
+            // An edit above an untouched entity moves its line and byte spans.
+            // The content hash still matches, so skipping it would leave every
+            // reader (`read-source`, `replace_body`, `node`) pointing at the
+            // old bytes. Refresh moved entities in place without counting them
+            // as added.
+            let position_stale = match unit {
+                ExtractedUnit::Function(f) => {
+                    projection.functions.get(&canon_id).is_some_and(|old| {
+                        old.line != f.line
+                            || old.exit_line != f.exit_line
+                            || old.span != f.span
+                            || old.name_span != f.name_span
+                            || old.params_span != f.params_span
+                            || old.body_span != f.body_span
+                            || old.decorators_span != f.decorators_span
+                    })
+                }
+                ExtractedUnit::Class(c) => projection.classes.get(&canon_id).is_some_and(|old| {
+                    old.line != c.line
+                        || old.exit_line != c.exit_line
+                        || old.span != c.span
+                        || old.name_span != c.name_span
+                        || old.body_span != c.body_span
+                        || old.decorators_span != c.decorators_span
+                }),
+                ExtractedUnit::Constant(k) => projection
+                    .constants
+                    .get(&canon_id)
+                    .is_some_and(|old| old.span != k.span || old.name_span != k.name_span),
+                ExtractedUnit::TypeAlias(t) => projection
+                    .type_aliases
+                    .get(&canon_id)
+                    .is_some_and(|old| old.span != t.span || old.name_span != t.name_span),
+                _ => false,
+            };
+            let content_changed = match unit {
                 ExtractedUnit::Function(f) => old_hashes
                     .get(&normalize_id(&f.id))
                     .is_none_or(|(_, sig, body)| f.signature_hash != *sig || f.body_hash != *body),
@@ -629,6 +665,7 @@ impl CodeGraph {
                 },
                 ExtractedUnit::Field(_) => true,
             };
+            let needs_insert = content_changed || position_stale;
 
             if !needs_insert {
                 continue;
@@ -658,7 +695,9 @@ impl CodeGraph {
                         f.parent_class.as_deref().map(canonical),
                     );
                     projection.functions.insert(entity_id, Arc::new(func));
-                    inserted += 1;
+                    if content_changed {
+                        inserted += 1;
+                    }
                 }
                 ExtractedUnit::Class(c) => {
                     let entity_id = canonical(&c.id);
@@ -669,7 +708,9 @@ impl CodeGraph {
                         c.parent_class.as_deref().map(canonical),
                     );
                     projection.classes.insert(entity_id, Arc::new(class));
-                    inserted += 1;
+                    if content_changed {
+                        inserted += 1;
+                    }
                 }
                 ExtractedUnit::Import(i) => {
                     let entity_id = canonical(&i.id);
@@ -719,7 +760,9 @@ impl CodeGraph {
                             }
                         }
                     }
-                    inserted += 1;
+                    if content_changed {
+                        inserted += 1;
+                    }
                 }
                 ExtractedUnit::Constant(k) => {
                     let entity_id = canonical(&k.id);
@@ -734,7 +777,9 @@ impl CodeGraph {
                         embedding: EmbeddingVec::default(),
                     };
                     projection.constants.insert(entity_id, Arc::new(constant));
-                    inserted += 1;
+                    if content_changed {
+                        inserted += 1;
+                    }
                 }
                 ExtractedUnit::TypeAlias(ta) => {
                     let entity_id = canonical(&ta.id);
@@ -748,7 +793,9 @@ impl CodeGraph {
                         embedding: EmbeddingVec::default(),
                     };
                     projection.type_aliases.insert(entity_id, Arc::new(alias));
-                    inserted += 1;
+                    if content_changed {
+                        inserted += 1;
+                    }
                 }
                 ExtractedUnit::Module(m) => {
                     let file_stem = std::path::Path::new(file_path)

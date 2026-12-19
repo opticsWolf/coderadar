@@ -1,6 +1,8 @@
 # CodeRadar Rust port — closure plan
 
-Status: **in progress**, written after unit S8-partial (`32c3c35`).
+Status: **units G1–G9 landed; only the D5 cutover flip (explicit
+maintainer decision) remains**. Last updated after `9ecf33e`, written after
+unit S8-partial (`32c3c35`).
 Companion docs: `rust/FULL_PORT_PLAN.md` (contract gates D1–D6),
 `rust/PORT.md` (decisions + unit log), `rust/IMPLEMENTATION_PLAN.md`
 (original forward plan). This file supersedes the “remaining” sections of all
@@ -393,8 +395,9 @@ Suggested order and effort:
 | P5 (reproducibility) | G8, G9 | ✅ done | pinned reference, lint, docs |
 | P6 (flip) | G6 flip | 0.5 d + 2-week shadow | `coderadar` on PATH |
 
-**Total remaining: ~7–9 working days**, of which the flip itself is 0.5 day
-plus the shadow window.
+**Total remaining: only the flip decision (0.5 day + two-week shadow
+window).** The P1–P5 estimates above are the historical plan; their units
+landed in G1–G9 (`1a9866e`, `7b10f67`, `45a2957`, `9ecf33e`).
 
 ---
 

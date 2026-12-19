@@ -450,7 +450,10 @@ pub fn history_of(result: &Value) -> Result<String, String> {
             ""
         };
         let digest = string_at(version, "digest").unwrap_or_default();
-        let parent = string_at(version, "parent_digest").unwrap_or_default();
+        let parent = match version.get("parent_digest") {
+            Some(Value::Null) | None => String::new(),
+            Some(value) => py_str(value),
+        };
         let parent = if parent.is_empty() {
             "-".to_string()
         } else {
@@ -541,7 +544,7 @@ pub fn as_of(
     let entities = result.get("entities").and_then(Value::as_object);
     for name_value in &names {
         let name = py_str(name_value);
-        let entity = entities.and_then(|map| map.get(&name));
+        let entity = entities.and_then(|map| map.get(&name)).filter(is_truthy);
         match entity {
             Some(entity) => {
                 lines.push(format!(

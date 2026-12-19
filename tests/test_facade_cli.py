@@ -176,7 +176,9 @@ raise SystemExit(main(sys.argv[1:]))
 
 def test_the_delegating_main_runs_the_binary_and_returns_its_exit_code(tmp_path: Path):
     project = tmp_path / "project"
-    shutil.copytree(FIXTURE, project)
+    shutil.copytree(
+        FIXTURE, project, ignore=shutil.ignore_patterns(".coderadar", ".coderadar.toml")
+    )
 
     init = run_script(DELEGATE_SCRIPT, tmp_path, ["-C", str(project), "init"])
     assert init.returncode == 0, init.stderr[-2000:]

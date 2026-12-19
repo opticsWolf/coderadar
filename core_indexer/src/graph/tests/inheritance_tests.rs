@@ -532,6 +532,27 @@ fn test_csharp_attribute_decorates() {
 }
 
 #[test]
+fn test_php_attribute_decorates() {
+    // §2.6 gap: PHP `#[..]` lives under
+    // `attribute_list → attribute_group → attribute`; recursing through
+    // the group yields every attribute in `#[AttrA, AttrB]` too.
+    let p = snapshot_from(&[(
+        "<?php\nclass Route {}\nclass AttrA {}\nclass AttrB {}\n#[Route(\"/x\")]\nclass C {}\n#[AttrA, AttrB]\nclass D {}\n",
+        "C.php",
+    )]);
+    let c = p.classes.get("C.php::C").expect("C indexed");
+    assert_eq!(c.resolved_decorators, vec!["C.php::Route".to_string()]);
+    assert!(p.decorated_by["C.php::Route"].contains("C.php::C"));
+    let d = p.classes.get("C.php::D").expect("D indexed");
+    assert_eq!(
+        d.resolved_decorators,
+        vec!["C.php::AttrA".to_string(), "C.php::AttrB".to_string()]
+    );
+    assert!(p.decorated_by["C.php::AttrA"].contains("C.php::D"));
+    assert!(p.decorated_by["C.php::AttrB"].contains("C.php::D"));
+}
+
+#[test]
 fn test_type_arguments_are_not_bases() {
     // §2.8 torture.kt: `class SubK : OpenBase(n), Drawable,
     // Comparable<SubK>` — the `<SubK>` type argument was collected as a

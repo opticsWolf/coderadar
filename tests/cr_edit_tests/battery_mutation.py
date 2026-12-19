@@ -1,36 +1,63 @@
-"""Live mutation battery — applied ONLY to tests/cr_edit_tests/demo_* files.
+"""Self-contained mutation battery — never touches repository files.
 
-Every mutating call targets an entity inside tests/cr_edit_tests/. After each
-applied mutation the file on disk is re-checked, `coderadar_update_file` is
-called, and the graph is queried to confirm the edit landed. At the end all
-demo files are restored from git.
+Copies the demo sources into a temporary project, creates its store at runtime,
+exercises all four mutation tools with ``dry_run=False``, verifies on disk and
+in the graph, checks stale-hash and policy refusals, then deletes the temp tree.
 
-Outputs a machine-readable summary.
+Usage: python tests/cr_edit_tests/battery_mutation.py
 """
 import os
-import subprocess
+import shutil
 import sys
+import tempfile
 import time
 import traceback
+from pathlib import Path
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:  # noqa: BLE001, S110 - best-effort console setup for Windows pipes
     pass
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+TMP = tempfile.mkdtemp(prefix="coderadar_mutation_")
 LOG = open(  # noqa: SIM115 - module-global run log, lives until process exit
-    os.path.join(os.path.dirname(__file__), "battery_mutation_output.txt"), "w", encoding="utf-8"
+    os.path.join(TMP, "battery_mutation_output.txt"), "w", encoding="utf-8"
 )
+
+
 def log(*a):
     s = " ".join(str(x) for x in a)
-    print(s); LOG.write(s + "\n"); LOG.flush()
+    print(s)
+    LOG.write(s + "\n")
+    LOG.flush()
+
+
+DEMO_FILES = ("demo_billing.py", "demo_router.ts", "demo_ledger.rs")
+for _name in DEMO_FILES:
+    shutil.copy2(os.path.join(HERE, _name), os.path.join(TMP, _name))
+
+# A file excluded from mutation policy: the refusal check below must leave it
+# untouched. The demo files keep the default "anywhere inside the root" allow.
+with open(os.path.join(TMP, "blocked.py"), "w", encoding="utf-8") as _fh:
+    _fh.write("def blocked_fn():\n    return 1\n")
+with open(os.path.join(TMP, ".coderadar.toml"), "w", encoding="utf-8") as _fh:
+    _fh.write('[mutation]\ndeny = ["blocked.py"]\n')
 
 import coderadar
+from coderadar._core import search_entities
+from coderadar.config import activate_config
 from coderadar.mcp import server as mcp
 
-graph = coderadar.load(r".coderadar/store/coderadar.db", ".")
-
+checks = []
 results = {}
+
+
+def check(name, cond, detail=""):
+    checks.append((name, bool(cond), str(detail)[:400]))
+    log(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if not cond else ""))
+
+
 def run(name, fn, *args, **kwargs):
     t = time.time()
     try:
@@ -41,99 +68,145 @@ def run(name, fn, *args, **kwargs):
         status = "ERROR"
     ms = int((time.time() - t) * 1000)
     results[name] = {"status": status, "ms": ms, "out": out}
-    log(f"\n{'='*70}\n[{status}] {name} ({ms}ms)")
+    log(f"\n{'=' * 70}\n[{status}] {name} ({ms}ms)")
     log(str(out)[:1500])
+    return out
 
-def git(*args):
-    # check=False: empty stdout on git failure is the long-standing contract here.
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=False).stdout.strip()
 
-# ── entity ids (full relative form, as discovered by the read battery) ────
-PY_TOTAL   = r".\tests\cr_edit_tests\demo_billing.py::Invoice.calculate_total"
-PY_LOYALTY = r".\tests\cr_edit_tests\demo_billing.py::Invoice.apply_loyalty_discount"
-PY_SUMMARY = r".\tests\cr_edit_tests\demo_billing.py::Invoice.summary"
-TS_MATCH   = r".\tests\cr_edit_tests\demo_router.ts::Router.match"
-RS_TOTAL   = r".\tests\cr_edit_tests\demo_ledger.rs::Ledger.total_cents"
-RS_FMT     = r".\tests\cr_edit_tests\demo_ledger.rs::Ledger.fmt_total_for_display"
+def read_demo(name):
+    with open(os.path.join(TMP, name), encoding="utf-8") as fh:
+        return fh.read()
 
-DEMO_FILES = [
-    r"tests\cr_edit_tests\demo_billing.py",
-    r"tests\cr_edit_tests\demo_router.ts",
-    r"tests\cr_edit_tests\demo_ledger.rs",
-]
-for f in DEMO_FILES:
-    log(f"before: {f} sha={git('hash-object', f)}")
 
-# ── 1. replace_body on Python: fix the tax/discount order bug ─────────────
-NEW_PY = """        subtotal = sum(price * qty for _, price, qty in self.items)
+def find_id(query, name=None):
+    hits = search_entities(query, 10, None)
+    if name is not None:
+        hits = [h for h in hits if h.get("name") == name]
+    return hits[0]["id"] if hits else ""
+
+
+NEW_PY = """subtotal = sum(price * qty for _, price, qty in self.items)
         taxed = subtotal * (1 + self.tax_rate)
         return taxed * 0.9"""
-run("replace_body demo_billing.calculate_total (apply)",
-    mcp._replace_body, graph, PY_TOTAL, NEW_PY, None, False)
-
-# verify on disk
-with open("tests/cr_edit_tests/demo_billing.py", encoding="utf-8") as _fh:
-    disk = _fh.read()
-log("on-disk verify: 'taxed = subtotal' present:", "taxed = subtotal" in disk)
-
-# graph update + verify
-run("update_file demo_billing.py after replace_body",
-    mcp._update_file, graph, r"tests\cr_edit_tests\demo_billing.py", None)
-from coderadar._core import search_entities
-
-e = search_entities("calculate_total", 5)
-log("graph verify: calculate_total entries:", [(x["id"], x.get("line")) for x in e])
-
-# ── 2. replace_body on Rust: fix refund-dropping bug ──────────────────────
-NEW_RS = """        self.entries.iter().map(|e| e.amount_cents).sum()
-    }
-
-    /// Refunds are included (amount_cents may be negative)."""
-run("replace_body demo_ledger.total_cents (apply)",
-    mcp._replace_body, graph, RS_TOTAL, NEW_RS, None, False)
-
-# ── 3. replace_body on TypeScript: fix last-match-wins bug ────────────────
-NEW_TS = """    const ranked = this.routes
+NEW_TS = """const ranked = this.routes
       .filter((r) => r.path === path)
       .sort((a, b) => b.priority - a.priority);
     return ranked[0];"""
-run("replace_body demo_router.ts Router.match (apply)",
-    mcp._replace_body, graph, TS_MATCH, NEW_TS, None, False)
+NEW_RS = "self.entries.iter().filter(|e| e.amount_cents > 0).map(|e| e.amount_cents).sum()"
 
-# ── 4. update_signature on Python: give tier a default ────────────────────
-run("update_signature demo_billing.apply_loyalty_discount (apply)",
-    mcp._update_signature, graph, PY_LOYALTY,
-    "def apply_loyalty_discount(self, pct: float, tier: str = 'none') -> float", False, False)
+try:
+    graph = coderadar.analyze(TMP, create_store=True)
+    activate_config(Path(TMP))
 
-# ── 5. rename on Rust: fmt_total_for_display -> formatted_total ───────────
-run("rename demo_ledger.fmt_total_for_display (apply)",
-    mcp._rename, graph, RS_FMT, "formatted_total", False)
+    PY_TOTAL = find_id("calculate_total")
+    PY_LOYALTY = find_id("apply_loyalty_discount")
+    TS_MATCH = find_id("match", name="match")
+    RS_TOTAL = find_id("total_cents")
+    RS_FMT = find_id("fmt_total_for_display")
+    BLOCKED = find_id("blocked_fn")
+    log(
+        "ids:",
+        {
+            "py_total": PY_TOTAL,
+            "py_loyalty": PY_LOYALTY,
+            "ts_match": TS_MATCH,
+            "rs_total": RS_TOTAL,
+            "rs_fmt": RS_FMT,
+            "blocked": BLOCKED,
+        },
+    )
+    check("temp fixture ids resolved",
+          all((PY_TOTAL, PY_LOYALTY, TS_MATCH, RS_TOTAL, RS_FMT, BLOCKED)),
+          f"{PY_TOTAL!r} {PY_LOYALTY!r} {TS_MATCH!r} {RS_TOTAL!r} {RS_FMT!r} {BLOCKED!r}")
 
-# ── 6. create_entity on Python demo file ──────────────────────────────────
-run("create_entity demo_billing.py (apply)",
-    mcp._create_entity, graph, r"tests\cr_edit_tests\demo_billing.py", "python",
-    "function", "demo_review_stamp", "return 'created by cr_edit_tests battery'",
-    None, "end", "def demo_review_stamp() -> str", False)
+    # 1. update_signature on Python (fresh index: no stale spans)
+    out = run("update_signature demo_billing.apply_loyalty_discount (apply)",
+              mcp._update_signature, graph, PY_LOYALTY,
+              "def apply_loyalty_discount(self, pct: float, tier: str = 'none') -> float",
+              False, False)
+    disk = read_demo("demo_billing.py")
+    check("update_signature python applied on disk",
+          "Applied" in str(out) and "tier: str = 'none'" in disk, str(out)[:300])
+    run("update_file demo_billing.py after update_signature",
+        mcp._update_file, graph, os.path.join(TMP, "demo_billing.py"), None)
 
-# ── 7. stale-write rejection: replace_body with a WRONG expected_hash ─────
-run("replace_body demo_billing.calculate_total (stale hash guard)",
-    mcp._replace_body, graph, PY_TOTAL, "        return 0", "deadbeef", False)
+    # Re-analyze after an applied mutation: the next mutation plans fresh spans.
+    graph = coderadar.analyze(TMP, create_store=True)
+    activate_config(Path(TMP))
 
-# ── 8. attempt mutation OUTSIDE the allow list (must be refused by policy) ─
-CORE_ID = r".\py_agent\src\coderadar\coldstart.py::store_is_fresh"
-run("replace_body coldstart.store_is_fresh (policy refusal expected)",
-    mcp._replace_body, graph, CORE_ID, "        return True", None, False)
+    # 2. replace_body on Python
+    out = run("replace_body demo_billing.calculate_total (apply)",
+              mcp._replace_body, graph, PY_TOTAL, NEW_PY, None, False)
+    disk = read_demo("demo_billing.py")
+    check("replace_body python applied on disk",
+          "Applied" in str(out) and "taxed = subtotal" in disk, str(out)[:300])
+    out = run("update_file demo_billing.py after replace_body",
+              mcp._update_file, graph, os.path.join(TMP, "demo_billing.py"), None)
+    check("update_file python refreshed", "File Updated" in str(out), str(out)[:300])
+    graph = coderadar.analyze(TMP, create_store=True)
+    activate_config(Path(TMP))
 
-# ── restore demo files + resync graph ─────────────────────────────────────
-log("\n" + "=" * 70)
-for f in DEMO_FILES:
-    git("checkout", "--", f)
-    log(f"restored: {f} sha={git('hash-object', f)}")
-mcp._update_file(graph, r"tests\cr_edit_tests\demo_billing.py", None)
-mcp._update_file(graph, r"tests\cr_edit_tests\demo_ledger.rs", None)
-mcp._update_file(graph, r"tests\cr_edit_tests\demo_router.ts", None)
-log("graph resynced to restored files")
+    # 3. replace_body on Rust
+    out = run("replace_body demo_ledger.total_cents (apply)",
+              mcp._replace_body, graph, RS_TOTAL, NEW_RS, None, False)
+    disk = read_demo("demo_ledger.rs")
+    check("replace_body rust applied on disk",
+          "Applied" in str(out) and "amount_cents > 0" in disk, str(out)[:300])
+    run("update_file demo_ledger.rs after replace_body",
+        mcp._update_file, graph, os.path.join(TMP, "demo_ledger.rs"), None)
+    graph = coderadar.analyze(TMP, create_store=True)
+    activate_config(Path(TMP))
 
-log("\nSUMMARY")
-for name, r in results.items():
-    log(f"  {r['status']:5s} {r['ms']:7d}ms  {name}")
+    # 4. replace_body on TypeScript
+    out = run("replace_body demo_router.ts Router.match (apply)",
+              mcp._replace_body, graph, TS_MATCH, NEW_TS, None, False)
+    disk = read_demo("demo_router.ts")
+    check("replace_body typescript applied on disk",
+          "Applied" in str(out) and "const ranked = this.routes" in disk, str(out)[:300])
+    run("update_file demo_router.ts after replace_body",
+        mcp._update_file, graph, os.path.join(TMP, "demo_router.ts"), None)
+
+    # 5. rename on Rust
+    out = run("rename demo_ledger.fmt_total_for_display (apply)",
+              mcp._rename, graph, RS_FMT, "formatted_total", False)
+    disk = read_demo("demo_ledger.rs")
+    check("rename rust applied on disk",
+          "Applied" in str(out) and "fn formatted_total" in disk, str(out)[:300])
+    run("update_file demo_ledger.rs after rename",
+        mcp._update_file, graph, os.path.join(TMP, "demo_ledger.rs"), None)
+
+    # 6. create_entity on Python
+    out = run("create_entity demo_billing.py (apply)",
+              mcp._create_entity, graph, os.path.join(TMP, "demo_billing.py"),
+              "python", "function", "demo_review_stamp",
+              "return 'created by cr_edit_tests battery'", None, "end",
+              "def demo_review_stamp() -> str", False)
+    disk = read_demo("demo_billing.py")
+    check("create_entity python applied on disk",
+          "Applied" in str(out) and "def demo_review_stamp()" in disk, str(out)[:300])
+
+    # 7. stale-write rejection: replace_body with a WRONG expected_hash
+    out = run("replace_body demo_billing.calculate_total (stale hash guard)",
+              mcp._replace_body, graph, PY_TOTAL, "return 0", "deadbeef", False)
+    check("stale hash refused",
+          "stale" in str(out).lower() and "RejectedStale" in str(out), str(out)[:300])
+    check("stale hash left disk unchanged", "return 0" not in read_demo("demo_billing.py"))
+
+    # 8. policy refusal on a deny-listed file
+    out = run("replace_body blocked.py (policy refusal)",
+              mcp._replace_body, graph, BLOCKED, "return 2", None, False)
+    check("policy refused blocked.py",
+          "policy" in str(out).lower() or "RejectedPolicy" in str(out), str(out)[:300])
+    check("policy refusal left blocked.py unchanged",
+          "return 1" in read_demo("blocked.py") and "return 2" not in read_demo("blocked.py"))
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+log("\n" + "=" * 70 + "\nSUMMARY")
+npass = sum(1 for _, ok, _ in checks if ok)
+log(f"{npass}/{len(checks)} checks passed")
+for name, ok, detail in checks:
+    if not ok:
+        log(f"  FAIL {name} — {detail}")
+log("FAIL-LIST-END")
+sys.exit(0 if npass == len(checks) else 1)

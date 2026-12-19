@@ -190,9 +190,10 @@ jobs:
     # suite level) while covering all CLI commands + all MCP tools
     # against a self-contained fixture (~90s). Wired here so surface
     # drift fails the build instead of waiting for a human run.
-    # `battery_readonly` stays manual: it needs the repo's own
-    # (gitignored) store. `battery_mutation` stays manual: it rewrites
-    # the demo files with dry_run=False.
+    # `battery_mutation.py` and `battery_slop.py` are now self-contained
+    # temp-fixture runs too (no working-tree writes) and are wired below.
+    # `battery_readonly` stays manual: it dogfoods a self-indexed
+    # checkout (the repo's own gitignored store).
     steps:
       - uses: actions/checkout@v4
 
@@ -216,3 +217,8 @@ jobs:
 
       - name: Run round-2 battery
         run: uv run python tests/cr_edit_tests/battery_round2.py
+
+      - name: Run self-contained mutation and slop batteries
+        run: |
+          uv run python tests/cr_edit_tests/battery_mutation.py
+          uv run python tests/cr_edit_tests/battery_slop.py

@@ -667,12 +667,15 @@ model tables, rehydrate, hybrid RRF; §2.6 slice A landed on dev —
 IMPLEMENTS split from EXTENDS (TS/Java/C#/PHP), traverse both directions;
 all §1 + §2.1 + §3.1 resolved
 in v0.12; §2.4 landed on dev — field-type-aware CBO (cyclomatic already
-AST-based); §2.5 path maps, §2.6 done on dev (all 8 assertable kinds;
-detection gaps closed: Go/Kotlin/Protocol/Swift interfaces,
-Java annotations descended + `@interface` tagged, C# attributes;
-remaining micro-gaps: Go struct embedding, PHP attributes),
-§2.8 TS throughput, §2.9 SQLite internals still
-deferred; §2.2/§2.7 decided). Bugs/quirks:
+AST-based); §2.5 path maps, §2.6 done on dev (8 walkable/assertable kinds in
+`ALL_EDGE_KINDS`; `CONTAINS` is stored vocabulary only; detection gaps
+closed: Go/Kotlin/Protocol/Swift interfaces, Java annotations descended
++ `@interface` tagged, C# attributes, PHP `attribute_group` attributes;
+Go struct embedding is a deliberate non-goal — promotion, not inheritance,
+pinned by `test_go_embedded_interface_implements`), §2.8 TS throughput
+(cliffs fixed; throughput parity unimplemented/post-v1), §2.9 SQLite
+internals (post-v1 deferred; only Macrame-internal `analysis_limit`)
+still deferred; §2.2/§2.7 decided). Bugs/quirks:
 `CODERADAR_BUGS_QUIRKS.md` (9 fixed, #10 harness-side carried,
 #1 apply-semantics implemented on dev: guarded compensation + explicit
 synchronization outcomes, DR-35).

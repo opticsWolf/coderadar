@@ -84,6 +84,18 @@ def test_module_children_counts_categories():
     })
     assert "## Module: `app.py::module`" in out and "2 children" in out
     assert "### Classes (1)" in out and "### Functions (1)" in out
+    assert "`Store`" in out and "`helper`" in out
+    assert "app.py::Store" in out and "app.py::helper" in out
+
+
+def test_module_children_empty_lists_still_names_module():
+    out = render.module_children({
+        "module_id": "app.py::module",
+        "classes": [], "functions": [], "imports": [], "constants": [],
+    })
+    assert "## Module: `app.py::module`" in out
+    assert "0 children" in out
+    assert "### Classes" not in out and "### Functions" not in out
 
 
 def test_resolve_route_names_handler_and_confidence():

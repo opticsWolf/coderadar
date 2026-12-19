@@ -1,12 +1,12 @@
 {
  "ok": true,
  "python_commands": 59,
- "rust_commands": 72,
- "json_compared": 15,
+ "rust_commands": 71,
+ "json_compared": 16,
  "payload_differences": [],
  "payload_details": {},
  "skipped": [],
- "text_compared": 7,
+ "text_compared": 15,
  "text_differences": [],
  "text_details": {},
  "problems": []

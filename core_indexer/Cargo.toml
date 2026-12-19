@@ -16,7 +16,6 @@ crate-type = ["cdylib", "rlib"]
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
 tree-sitter = "0.26"
 tree-sitter-language-pack = { version = "1.14", features = ["config"] }
-stack-graphs = "0.14"
 petgraph = "0.6"
 ropey = "1.6"
 similar = "2.3"

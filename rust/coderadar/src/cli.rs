@@ -30,8 +30,85 @@ impl Failure {
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, code: 1 }
+        classify_error(message)
     }
+}
+
+/// Translate the port's typed error strings into the CLI contract the
+/// Python reference exposes through `_fail`/`_edit`: usage and invalid
+/// input exit 2, not-found and engine failures exit 1, and mutation
+/// policy/stale refusals render as mutation prose and exit 2.
+fn classify_error(message: String) -> Failure {
+    if let Some(detail) = message.strip_prefix("InvalidRequest: ") {
+        return Failure {
+            message: detail.to_string(),
+            code: 2,
+        };
+    }
+    if let Some(detail) = message.strip_prefix("NotFound: ") {
+        let rendered = if detail.starts_with("Entity `")
+            && detail.ends_with("not found.")
+            && !detail.contains("Try ")
+            && !detail.contains("Did you mean")
+        {
+            format!("{detail}\nTry `coderadar search` to locate it.")
+        } else {
+            detail.to_string()
+        };
+        return Failure {
+            message: rendered,
+            code: 1,
+        };
+    }
+    if let Some(raw) = message.strip_prefix("MutationFailed: ") {
+        let rendered = crate::render_remaining::mutation_error(
+            raw.to_string(),
+            "`coderadar_update_file`".to_string(),
+        )
+        .unwrap_or_else(|_| message.clone());
+        let lower = raw.to_lowercase();
+        let refusal = raw.contains("PolicyViolation")
+            || raw.contains("RejectedPolicy")
+            || lower.contains("policy")
+            || lower.contains("allow list")
+            || raw.contains("StaleIndex")
+            || raw.contains("HashMismatch")
+            || raw.contains("RejectedStale")
+            || lower.contains("stale edit rejected")
+            || lower.contains("content changed since planning");
+        return Failure {
+            message: rendered,
+            code: if refusal { 2 } else { 1 },
+        };
+    }
+    if let Some(detail) = message.strip_prefix("EngineError: ") {
+        return Failure {
+            message: detail.to_string(),
+            code: 1,
+        };
+    }
+    if let Some(detail) = message.strip_prefix("ContentUnavailable: ") {
+        return Failure {
+            message: detail.to_string(),
+            code: 1,
+        };
+    }
+    if let Some(detail) = message.strip_prefix("TemporalUnsupported: ") {
+        return Failure {
+            message: detail.to_string(),
+            code: 2,
+        };
+    }
+    if message.starts_with("NoIndex:") {
+        return Failure {
+            message: "No index for this project. Run `coderadar init` to create one.".to_string(),
+            code: 1,
+        };
+    }
+    if message.starts_with("usage: ") || message.starts_with("missing ") {
+        return Failure { message, code: 2 };
+    }
+    Failure { message, code: 1 }
 }
 use serde_json::{Value, json};
 
@@ -64,7 +141,7 @@ enum Command {
     },
     /// Index freshness and graph statistics
     Status {
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Keyword search over names, signatures and docstrings
@@ -72,9 +149,9 @@ enum Command {
         query: String,
         #[arg(long)]
         kind: Option<String>,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
         top_k: i64,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// One entity's full record
@@ -90,7 +167,7 @@ enum Command {
     /// Transitive callers (blast radius)
     Affected {
         id: String,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 5, allow_hyphen_values = true)]
         max_depth: i64,
     },
     /// Source and call paths for named symbols
@@ -100,33 +177,37 @@ enum Command {
         /// Free text naming the symbols
         #[arg(short = 'q', long)]
         query: Option<String>,
-        #[arg(long, default_value = "both")]
+        #[arg(long, default_value = "both", value_parser = ["downstream", "upstream", "both"])]
         direction: String,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 8, allow_hyphen_values = true)]
         max_files: i64,
     },
     /// Breadth-first graph traversal
     Traverse {
         id: String,
-        #[arg(long, default_value = "both")]
+        #[arg(long, default_value = "both", value_parser = ["downstream", "upstream", "both"])]
         direction: String,
         /// Comma-separated edge kinds: calls, imports, extends
         #[arg(long, value_delimiter = ',')]
         edge_kinds: Vec<String>,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, allow_hyphen_values = true)]
         max_depth: i64,
     },
     /// Run a Pest query over the projection
-    Query { text: String },
+    Query {
+        text: String,
+        #[arg(long, default_value = "text", value_parser = ["text", "table", "json"])]
+        format: String,
+    },
     /// Functions unreachable from any entry point
     DeadCode {
-        #[arg(long, default_value_t = 0.6)]
+        #[arg(long, default_value_t = 0.6, allow_hyphen_values = true)]
         min_confidence: f64,
         #[arg(long)]
         include_test_reachable: bool,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, allow_hyphen_values = true)]
         max_findings: i64,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Code-smell findings
@@ -137,27 +218,27 @@ enum Command {
         rule_id: Option<String>,
         #[arg(long, default_value = "normal")]
         strictness: String,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Duplicate-code groups
     Clones {
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
         min_lines: i64,
-        #[arg(long, default_value_t = 0.8)]
+        #[arg(long, default_value_t = 0.8, allow_hyphen_values = true)]
         min_similarity: f64,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, allow_hyphen_values = true)]
         max_groups: i64,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Scaffolding debt and (optionally) secrets
     Scaffolding {
         #[arg(long)]
         include_secrets: bool,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, allow_hyphen_values = true)]
         max_findings: i64,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
     /// Raw blob bytes by content digest
@@ -193,19 +274,20 @@ enum Command {
         from_ts: Option<String>,
         #[arg(long = "to", alias = "to-ts")]
         to_ts: Option<String>,
-        #[arg(long, default_value_t = 25)]
+        #[arg(long, default_value_t = 25, allow_hyphen_values = true)]
         generations: i64,
         #[arg(long)]
         all: bool,
         #[arg(long, default_value = "main")]
         branch: String,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
         offenders: i64,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         max_generations: Option<i64>,
     },
     /// Every content version of a file
-    HistoryOf { file: String },
+    #[command(name = "history", alias = "history-of")]
+    History { file: String },
     /// Entity changes between two instants
     ChangesBetween {
         #[arg(long)]
@@ -280,7 +362,7 @@ enum Command {
     ComputeEmbeddings {
         #[arg(long)]
         model: Option<String>,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 32, allow_hyphen_values = true)]
         batch_size: i64,
         #[arg(long)]
         recompute: bool,
@@ -288,13 +370,13 @@ enum Command {
     /// Semantic search over entity embeddings
     SearchSimilar {
         query: String,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
         top_k: i64,
     },
     /// Hybrid keyword + vector search
     SearchHybrid {
         query: String,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, allow_hyphen_values = true)]
         top_k: i64,
         #[arg(long, default_value = "")]
         query_text: String,
@@ -629,7 +711,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let export = external_flag("--export");
             let on_conflict = external_flag("--on-conflict").unwrap_or_else(|| "error".to_string());
             let embed = tail.iter().any(|value| value == "--embed");
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             let result = port::rebuild_op(
                 repo,
                 store,
@@ -810,11 +892,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             )?;
             let entity_id = external_flag("--entity-id");
             let rule_id = external_flag("--rule-id");
-            emit_result(
-                &Value::Array(rows.clone()),
-                &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |_| crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref()),
-            )?;
+            let format = external_format(tail)?;
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref())
+            })?;
         }
         "find-clones" => {
             ensure_loaded(project)?;
@@ -835,11 +916,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let min_similarity = external_flag("--min-similarity")
                 .and_then(|value| value.parse::<f64>().ok())
                 .unwrap_or(0.8);
-            emit_result(
-                &Value::Array(rows.clone()),
-                &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |_| crate::render_data::find_clones(&rows, min_lines, min_similarity),
-            )?;
+            let format = external_format(tail)?;
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::find_clones(&rows, min_lines, min_similarity)
+            })?;
         }
         "find-scaffolding" => {
             ensure_loaded(project)?;
@@ -850,36 +930,15 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     .unwrap_or(100),
             )?;
             let include_secrets = tail.iter().any(|value| value == "--include-secrets");
-            emit_result(
-                &Value::Array(rows.clone()),
-                &external_flag("--format").unwrap_or_else(|| "text".to_string()),
-                |_| crate::render_data::find_scaffolding(&rows, include_secrets),
-            )?;
+            let format = external_format(tail)?;
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::find_scaffolding(&rows, include_secrets)
+            })?;
         }
         "exclude" => {
             let root = find_root(project);
             match tail.first().map(String::as_str) {
-                Some("list") => {
-                    println!("Effective excludes (baseline +  exclude + .gitignore):");
-                    for pattern in core_indexer::api::default_excludes() {
-                        println!("  baseline  {pattern}");
-                    }
-                    for pattern in config_excludes(&root) {
-                        println!("  config    {pattern}");
-                    }
-                    let gitignore = root.join(".gitignore");
-                    match std::fs::read_to_string(&gitignore) {
-                        Ok(text) => {
-                            for line in text.lines() {
-                                let trimmed = line.trim();
-                                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                                    println!("  gitignore {trimmed}");
-                                }
-                            }
-                        }
-                        Err(_) => println!("  gitignore  (no .gitignore)"),
-                    }
-                }
+                Some("list") => print_effective_excludes(&root),
                 Some("add") => {
                     let pattern = tail
                         .get(1)
@@ -945,7 +1004,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 core_indexer::api::store_repair(&shown)?
             };
             let text = port::store_repair(shown, result)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             if format == "json" {
                 println!("{}", text);
             } else {
@@ -956,7 +1015,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             ensure_loaded(project)?;
             let file = tail.first().ok_or_else(|| "missing file".to_string())?;
             let result = port::history_of(file.clone(), None)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit_result(&result, &format, crate::render_data::history_of)?;
         }
         "revise-annotation" => {
@@ -967,9 +1026,16 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let body = tail
                 .get(1)
                 .ok_or_else(|| "missing revision body".to_string())?;
-            let value = notes::revise_annotation(id, body)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            let body = if body == "-" {
+                read_stdin()?
+            } else {
+                body.clone()
+            };
+            let value = notes::revise_annotation(id, &body)?;
+            let format = external_format(tail)?;
+            emit_result(&value, &format, |value| {
+                port::annotation_stored(value.clone())
+            })?;
         }
         "retire-annotation" => {
             ensure_loaded(project)?;
@@ -977,8 +1043,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing annotation id".to_string())?;
             let value = notes::retire_annotation(id)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            let format = external_format(tail)?;
+            emit_result(&value, &format, |value| {
+                port::annotation_stored(value.clone())
+            })?;
         }
         "comments-on" => {
             ensure_loaded(project)?;
@@ -986,8 +1054,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing target id".to_string())?;
             let value = notes::comments_on(target)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            let format = external_format(tail)?;
+            emit_result(&value, &format, |value| {
+                port::annotation_versions(value.clone())
+            })?;
         }
         "annotation-history" => {
             ensure_loaded(project)?;
@@ -995,8 +1065,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing annotation id".to_string())?;
             let value = notes::annotation_history(id)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            let format = external_format(tail)?;
+            emit_result(&value, &format, |value| {
+                port::annotation_versions(value.clone())
+            })?;
         }
         "comment-history" => {
             ensure_loaded(project)?;
@@ -1004,8 +1076,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing comment id".to_string())?;
             let value = notes::comment_history(id)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
-            emit(&value, &format, render::json_text)?;
+            let format = external_format(tail)?;
+            emit_result(&value, &format, |value| {
+                port::annotation_versions(value.clone())
+            })?;
         }
         "module-children" => {
             ensure_loaded(project)?;
@@ -1013,7 +1087,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing module id".to_string())?;
             let value = port::module_children(id.clone())?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit_result(&value, &format, crate::render_data::module_children)?;
         }
         "resolve" => {
@@ -1026,7 +1100,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(5);
             let value = port::resolve(name.clone(), limit)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit_result(&value, &format, |value| {
                 crate::render_data::resolve(value, "`coderadar_search`")
             })?;
@@ -1040,7 +1114,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 low_confidence = true;
             }
             let result = port::diagnose(unresolved, low_confidence)?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit(&result, &format, |_| {
                 port::render_diagnose(result.clone()).unwrap_or_default()
             })?;
@@ -1086,7 +1160,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 !tail.iter().any(|v| v == "--no-catch-up"),
                 flag("--source").unwrap_or_else(|| "watch".to_string()),
             )?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit(&result, &format, render::json_text)?;
         }
         "migrate-to-commit-time" => {
@@ -1120,10 +1194,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 !tail.iter().any(|v| v == "--no-embed"),
                 !tail.iter().any(|v| v == "--no-verify"),
             )?;
-            let format = external_flag("--format").unwrap_or_else(|| "text".to_string());
+            let format = external_format(tail)?;
             emit(&result, &format, render::json_text)?;
         }
-        other => return Err(format!("unknown command `{other}`")),
+        other => return Err(format!("usage: No such command '{other}'.")),
     }
     Ok(())
 }
@@ -1258,6 +1332,118 @@ fn flush_stdout() {
     let _ = std::io::stdout().flush();
 }
 
+fn read_stdin() -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
+fn external_format(tail: &[String]) -> Result<String, String> {
+    let Some(value) = tail
+        .iter()
+        .position(|v| v == "--format")
+        .and_then(|i| tail.get(i + 1))
+        .cloned()
+    else {
+        return Ok("text".to_string());
+    };
+    if value == "text" || value == "json" {
+        Ok(value)
+    } else {
+        Err(format!(
+            "usage: Invalid value for '--format': '{value}' is not one of 'text', 'json'."
+        ))
+    }
+}
+
+fn finish_edit(outcome: &Value, format: &str) -> Result<(), Failure> {
+    if format == "json" {
+        println!("{}", pretty(outcome).map_err(Failure::from)?);
+    } else {
+        let text =
+            crate::render_remaining::edit(outcome.clone(), "re-run with `--apply`".to_string())
+                .map_err(Failure::from)?;
+        println!("{text}");
+    }
+    let status = outcome
+        .get("result")
+        .and_then(|result| result.get("status"))
+        .and_then(Value::as_str);
+    let code = match status {
+        None | Some("Applied") => 0,
+        Some("RejectedStale") | Some("RejectedPolicy") => 2,
+        _ => 1,
+    };
+    if code != 0 {
+        return Err(Failure {
+            message: String::new(),
+            code,
+        });
+    }
+    Ok(())
+}
+
+fn print_effective_excludes(root: &Path) {
+    println!("Effective excludes (baseline +  exclude + .gitignore):");
+    println!(
+        "Effect counts use the baseline+config matcher; .gitignore is honored at walk level and listed, not counted."
+    );
+    for pattern in core_indexer::api::default_excludes() {
+        println!("  baseline  {pattern}");
+    }
+    for pattern in config_excludes(root) {
+        println!("  config    {pattern}");
+    }
+    let gitignore = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+    let mut ignored = 0usize;
+    for line in gitignore.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            println!("  gitignore {trimmed}");
+            ignored += 1;
+        }
+    }
+    if ignored == 0 {
+        println!("  gitignore  (no .gitignore)");
+    }
+    let baseline = core_indexer::api::default_excludes();
+    let config = config_excludes(root);
+    if baseline.is_empty() && config.is_empty() && ignored == 0 {
+        println!("  (none)");
+    }
+    fn count_files(dir: &Path, root: &Path, total: &mut usize, excluded: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files(&path, root, total, excluded);
+            } else if path.is_file() {
+                *total += 1;
+                if core_indexer::api::is_excluded(
+                    &root.to_string_lossy(),
+                    &path.to_string_lossy(),
+                    false,
+                    &[],
+                ) {
+                    *excluded += 1;
+                }
+            }
+        }
+    }
+    let mut total = 0usize;
+    let mut excluded = 0usize;
+    count_files(root, root, &mut total, &mut excluded);
+    println!(
+        "Effect on .: {total} file(s), {excluded} excluded, {} indexed",
+        total.saturating_sub(excluded)
+    );
+}
+
 fn find_root(start: &Path) -> PathBuf {
     let mut dir = start.to_path_buf();
     loop {
@@ -1310,41 +1496,30 @@ fn emit_result(
     Ok(())
 }
 
-fn print_value(value: &Value, format: &str, text: impl FnOnce(&Value) -> String) {
-    if format == "json" {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_default()
-        );
-    } else {
-        println!("{}", text(value));
-    }
-}
-
-fn status_value(root: &Path) -> Value {
+pub(crate) fn status_value(root: &Path) -> Value {
     let config = root.join(".coderadar.toml");
     let store = state::default_store_path(root);
+    let store_dir = root.join(".coderadar").join("store");
     let loaded = state::projection();
     let (stats, store_fresh) = match &loaded {
         Some(snap) => {
-            let fresh = std::fs::metadata(&store)
-                .and_then(|m| m.modified())
-                .ok()
-                .is_some();
+            let fresh = std::fs::metadata(&store).ok().map(|_| true);
             (Some(core_indexer::api::stats_full(snap)), fresh)
         }
-        None => (None, false),
+        None => (None, None),
     };
-    let age_seconds = std::fs::metadata(&store)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
-        .map(|elapsed| elapsed.as_secs_f64())
-        .unwrap_or(0.0);
+    let age_seconds = stats.as_ref().and_then(|stats| {
+        let indexed_at = stats.get("indexed_at").and_then(Value::as_f64)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        Some((now - indexed_at).max(0.0))
+    });
     serde_json::json!({
         "root": root.to_string_lossy(),
-        "config": config.to_string_lossy(),
-        "store": store.to_string_lossy(),
+        "config": if config.is_file() { json!(config.to_string_lossy()) } else { Value::Null },
+        "store": if store_dir.exists() { json!(store_dir.to_string_lossy()) } else { Value::Null },
         "loaded": loaded.is_some(),
         "store_fresh": store_fresh,
         "age_seconds": age_seconds,
@@ -1370,23 +1545,133 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
     };
     let project = root(&cli);
+    let cli_project = cli.project.clone();
     let _activation = core_indexer::api::activate_config(&project.to_string_lossy());
 
     match cli.command {
         Command::Init { path, force } => {
-            let target = path.unwrap_or_else(|| project.clone());
+            // `-C` and an explicit PATH name the project to initialize
+            // directly; walking up to a marker here let a missing config in
+            // the target initialize an unrelated ancestor (including $HOME)
+            // instead of creating the requested project.
+            let target = path
+                .or(cli_project)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
             let target = target.to_string_lossy().to_string();
-            let _activation = core_indexer::api::activate_config(&target);
-            let result = port::analyze_with_routes(&target, true, &[])?;
-            state::clear();
-            state::load(Path::new(&target))?;
-            let _ = force;
-            println!("{}", render::reindex(&result));
+            let root = Path::new(&target);
+            let config_file = root.join(".coderadar.toml");
+            if config_file.exists() && !force {
+                println!(
+                    "{} already exists in {}",
+                    config_file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(".coderadar.toml"),
+                    root.display()
+                );
+                println!("Use --force to re-initialize.");
+            } else {
+                let _ = std::fs::create_dir_all(root.join(".coderadar").join("store"));
+                if force && config_file.exists() {
+                    let backup = root.join(".coderadar.toml.bak");
+                    if let Ok(text) = std::fs::read_to_string(&config_file) {
+                        let _ = std::fs::write(&backup, text);
+                    }
+                    println!("  Backed up existing config to {}", backup.display());
+                }
+                if force {
+                    let store_db = root.join(".coderadar").join("store").join("coderadar.db");
+                    if store_db.exists() {
+                        let _ = std::fs::remove_file(&store_db);
+                        println!(
+                            "  Removed existing store {} (fresh ledger)",
+                            store_db.display()
+                        );
+                    }
+                }
+                let stamp = core_indexer::storage::now_iso8601();
+                let config_content = format!(
+                    "# CodeRadar project configuration\n# Generated by `coderadar init` on {stamp}\n#\n# `coderadar reindex` prints a line naming any key it could not use, so a\n# stale or misspelled setting here will say so rather than sit silent.\n\n[project]\n# Narrow the walk to these subdirectories; omitted, the whole root is walked.\n# roots = [\"src/\", \"tests/\"]\nexclude = [\"**/__pycache__/**\", \"**/.venv/**\", \"**/node_modules/**\"]\n\n[database]\npath = \".coderadar/store/coderadar.db\"\n\n[embedding]\n# Index-time and query-time must name the same model: a dimension mismatch\n# produces confident nonsense rather than an error.\nmodel = \"BAAI/bge-small-en-v1.5\"\ndimension = 384\nbatch_size = 32\n\n[watch]\ndebounce_ms = 100\nmax_file_size_bytes = 1048576\n\n[mutation]\nenabled = true\ndefault_dry_run = true\nallow = [\"src/\", \"lib/\", \"tests/\", \"scripts/\"]\ndeny = [\".git/\", \".coderadar/\", \"/migrations/\", \"/*.lock\", \"/generated/\"]\n\n[resolution]\nmin_confidence = 0.3\n\n[resolution.import_graph]\nmax_import_depth = 3\ninclude_same_package = true\n"
+                );
+                std::fs::write(&config_file, config_content).map_err(|e| e.to_string())?;
+                let gitignore = root.join(".gitignore");
+                if gitignore.exists() {
+                    let updated = std::fs::read_to_string(&gitignore)
+                        .ok()
+                        .filter(|content| !content.contains(".coderadar/"))
+                        .and_then(|_| {
+                            std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(&gitignore)
+                                .ok()
+                        })
+                        .map(|mut file| {
+                            use std::io::Write;
+                            let _ = writeln!(file, "\n# CodeRadar\n.coderadar/");
+                        });
+                    let _ = updated;
+                } else {
+                    let _ = std::fs::write(&gitignore, ".coderadar/\n");
+                }
+                println!("OK  Initialized CodeRadar in {}", root.display());
+                println!("  Config:    {}", config_file.display());
+                println!(
+                    "  Store:     {}",
+                    root.join(".coderadar").join("store").display()
+                );
+                if gitignore.exists() {
+                    println!("  Gitignore: .coderadar/ added to {}", gitignore.display());
+                }
+                let _activation = core_indexer::api::activate_config(&target);
+                port::analyze_with_routes(&target, true, &[])?;
+                state::clear();
+                state::load(Path::new(&target))?;
+                println!("\nRunning initial analysis...");
+                let stats = state::projection()
+                    .map(|snap| core_indexer::api::stats(&snap))
+                    .unwrap_or(Value::Null);
+                println!(
+                    "  Modules:    {}",
+                    stats.get("modules").and_then(Value::as_u64).unwrap_or(0)
+                );
+                println!(
+                    "  Classes:    {}",
+                    stats.get("classes").and_then(Value::as_u64).unwrap_or(0)
+                );
+                println!(
+                    "  Functions:  {}",
+                    stats.get("functions").and_then(Value::as_u64).unwrap_or(0)
+                );
+                println!(
+                    "  Imports:    {}",
+                    stats.get("imports").and_then(Value::as_u64).unwrap_or(0)
+                );
+                println!(
+                    "  Call edges: {}",
+                    stats.get("call_edges").and_then(Value::as_u64).unwrap_or(0)
+                );
+                if let Some(routes) = stats.get("routes").and_then(Value::as_u64)
+                    && routes > 0
+                {
+                    println!("  Routes:     {routes}");
+                    println!(
+                        "  Handlers:   {}",
+                        stats
+                            .get("route_edges")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                }
+                println!("OK  Analysis complete");
+            }
         }
         Command::Status { format } => {
             let _ = ensure_loaded(&project);
             let value = status_value(&project);
-            print_value(&value, &format, render::status);
+            emit_result(&value, &format, |value| port::status(value.clone()))?;
+            if format == "text" {
+                print_effective_excludes(&project);
+            }
         }
         Command::Search {
             query,
@@ -1396,42 +1681,57 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let rows = port::search(query.clone(), kind.clone(), top_k)?;
-            let text = |v: &Value| render::search(&query, kind.as_deref(), rows_as_array(v));
-            if format == "json" {
-                println!("{}", pretty(&Value::Array(rows))?);
-            } else {
-                println!("{}", text(&serde_json::Value::Array(rows)));
-            }
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::search(
+                    &query,
+                    kind.as_deref(),
+                    &rows,
+                    "`coderadar search-similar`",
+                    "`coderadar explore`",
+                )
+            })?;
         }
         Command::Node { id, neighbors } => {
             ensure_loaded(&project)?;
             let entity = port::node(id, neighbors)?;
-            if cli.format == "json" {
-                println!("{}", pretty(&entity)?);
-            } else if let Some(Value::String(strategy)) = entity.get("_strategy") {
-                println!("{strategy}");
-            } else {
-                println!("{}", render::node(&entity));
-            }
+            emit_result(&entity, &cli.format, crate::render_data::node)?;
         }
         Command::Callers { id } => {
             ensure_loaded(&project)?;
             let rows = port::callers(id.clone())?;
-            emit(&Value::Array(rows.clone()), &cli.format, |_| {
-                render::callers(&id, &rows)
-            })?;
+            if cli.format == "json" {
+                println!("{}", pretty(&Value::Array(rows))?);
+            } else if rows.is_empty() {
+                if port::find_entity(id.clone())?.is_none() && !id.starts_with("external::") {
+                    println!("Unknown entity: {id}");
+                } else {
+                    println!("No callers found for {id}");
+                }
+            } else {
+                println!("{}", crate::render_data::callers(&id, &rows));
+            }
         }
         Command::Callees { id } => {
             ensure_loaded(&project)?;
             let rows = port::callees(id.clone())?;
-            emit(&Value::Array(rows.clone()), &cli.format, |_| {
-                render::callees(&id, &rows)
-            })?;
+            if cli.format == "json" {
+                println!("{}", pretty(&Value::Array(rows))?);
+            } else if rows.is_empty() {
+                if port::find_entity(id.clone())?.is_none() && !id.starts_with("external::") {
+                    println!("Unknown entity: {id}");
+                } else {
+                    println!("No callees from {id}");
+                }
+            } else {
+                println!("{}", crate::render_data::callees(&id, &rows));
+            }
         }
         Command::Affected { id, max_depth } => {
             ensure_loaded(&project)?;
             let result = port::affected(id.clone(), max_depth)?;
-            emit(&result, &cli.format, |value| render::affected(&id, value))?;
+            emit_result(&result, &cli.format, |value| {
+                crate::render_data::affected(&id, value)
+            })?;
         }
         Command::Explore {
             symbols,
@@ -1440,17 +1740,43 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             max_files,
         } => {
             ensure_loaded(&project)?;
-            let result = port::explore(
-                query.unwrap_or_default(),
-                if symbols.is_empty() {
-                    None
-                } else {
-                    Some(symbols)
-                },
+            let query_text = query.unwrap_or_default();
+            let symbol_list = if symbols.is_empty() {
+                None
+            } else {
+                Some(symbols.clone())
+            };
+            let result = match port::explore(
+                query_text.clone(),
+                symbol_list.clone(),
                 direction,
                 max_files,
-            )?;
-            emit(&result, &cli.format, render::explore)?;
+            ) {
+                Ok(result) => result,
+                Err(error) if error.starts_with("InvalidRequest: ") => {
+                    let text = crate::render_remaining::explore_usage(Some(
+                        "coderadar explore \"User.save authenticate\"".to_string(),
+                    ))?;
+                    return Err(Failure {
+                        message: text,
+                        code: 2,
+                    });
+                }
+                Err(error) if error.starts_with("NotFound: ") => {
+                    let names = port::parse_names(query_text, symbol_list)?;
+                    let text = crate::render_remaining::explore_miss(
+                        names,
+                        "`coderadar search`".to_string(),
+                        "`coderadar search-similar`".to_string(),
+                    )?;
+                    return Err(Failure {
+                        message: text,
+                        code: 1,
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            };
+            emit_result(&result, &cli.format, crate::render_data::explore)?;
         }
         Command::Traverse {
             id,
@@ -1469,13 +1795,13 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 },
                 max_depth,
             )?;
-            emit(&result, &cli.format, render::traverse)?;
+            emit_result(&result, &cli.format, crate::render_data::traverse)?;
         }
-        Command::Query { text } => {
+        Command::Query { text, format } => {
             ensure_loaded(&project)?;
-            let rows = port::query(text)?;
-            emit(&Value::Array(rows.clone()), &cli.format, |_| {
-                render::query(&rows)
+            let rows = port::query(text.clone())?;
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::query(&text, &rows, Some(30))
             })?;
         }
         Command::DeadCode {
@@ -1497,10 +1823,10 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::get_smells(entity_id, rule_id, strictness)?;
-            print_value(&Value::Array(rows), &format, |v| {
-                render::rows(rows_as_array(v))
-            });
+            let rows = port::get_smells(entity_id.clone(), rule_id.clone(), strictness)?;
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref())
+            })?;
         }
         Command::Clones {
             min_lines,
@@ -1510,9 +1836,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let rows = port::find_clones(min_lines, min_similarity, max_groups)?;
-            print_value(&Value::Array(rows), &format, |v| {
-                render::rows(rows_as_array(v))
-            });
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::find_clones(&rows, min_lines, min_similarity)
+            })?;
         }
         Command::Scaffolding {
             include_secrets,
@@ -1521,9 +1847,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let rows = port::find_scaffolding(include_secrets, max_findings)?;
-            print_value(&Value::Array(rows), &format, |v| {
-                render::rows(rows_as_array(v))
-            });
+            emit_result(&Value::Array(rows.clone()), &format, |_| {
+                crate::render_data::find_scaffolding(&rows, include_secrets)
+            })?;
         }
         Command::BlobGet { digest } => {
             let value = port::blob_get(digest)?.unwrap_or(Value::Null);
@@ -1609,7 +1935,7 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 crate::render_data::verify_history(value, offenders)
             })?;
         }
-        Command::HistoryOf { file } => {
+        Command::History { file } => {
             ensure_loaded(&project)?;
             let result = port::history_of(file, None)?;
             emit_result(&result, &cli.format, crate::render_data::history_of)?;
@@ -1738,7 +2064,7 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let result = port::replace_body(id, body, expected_hash, !apply, None)?;
-            emit(&result, &cli.format, render::json_text)?;
+            finish_edit(&result, &cli.format)?;
         }
         Command::UpdateSignature {
             id,
@@ -1748,7 +2074,7 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let result = port::update_signature(id, signature, inject_defaults, !apply, None)?;
-            emit(&result, &cli.format, render::json_text)?;
+            finish_edit(&result, &cli.format)?;
         }
         Command::Rename {
             id,
@@ -1757,7 +2083,7 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let result = port::rename(id, new_name, !apply, None)?;
-            emit(&result, &cli.format, render::json_text)?;
+            finish_edit(&result, &cli.format)?;
         }
         Command::CreateEntity {
             file,
@@ -1787,40 +2113,66 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 !apply,
                 None,
             )?;
-            emit(&result, &cli.format, render::json_text)?;
+            finish_edit(&result, &cli.format)?;
         }
         Command::UpdateFile { file, content } => {
             ensure_loaded(&project)?;
+            let content = match content {
+                Some(text) if text == "-" => Some(read_stdin()?),
+                other => other,
+            };
+            let from_content = content.is_some();
             let result = port::update_file(file.to_string_lossy().to_string(), content, None)?;
-            let from_content = false;
             emit_result(&result, &cli.format, |value| {
                 crate::render_data::update_file(&file.to_string_lossy(), value, from_content)
             })?;
+            if !result
+                .get("fully_applied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(Failure {
+                    message: String::new(),
+                    code: 1,
+                });
+            }
         }
         Command::Annotate { about, body } => {
             ensure_loaded(&project)?;
+            let body = if body == "-" { read_stdin()? } else { body };
             let result = notes::annotate(&about, &body)?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, |value| {
+                port::annotation_stored(value.clone())
+            })?;
         }
         Command::Comment { about, body } => {
             ensure_loaded(&project)?;
+            let body = if body == "-" { read_stdin()? } else { body };
             let result = notes::comment(&about, &body)?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, |value| {
+                port::annotation_stored(value.clone())
+            })?;
         }
         Command::AnnotationsOn { target } => {
             ensure_loaded(&project)?;
             let result = notes::annotations_on(&target)?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, |value| {
+                port::annotation_versions(value.clone())
+            })?;
         }
         Command::CommentsOn { target } => {
             ensure_loaded(&project)?;
             let result = notes::comments_on(&target)?;
-            emit(&result, &cli.format, render::json_text)?;
+            emit_result(&result, &cli.format, |value| {
+                port::annotation_versions(value.clone())
+            })?;
         }
         Command::OpenItems { scope, scope_pos } => {
             ensure_loaded(&project)?;
             let result = notes::open_items(scope.or(scope_pos).as_deref())?;
-            emit(&result, &cli.format, render::open_items)?;
+            emit_result(&result, &cli.format, |value| {
+                port::open_items(value.clone())
+            })?;
         }
         Command::ExportAnnotations { out, store } => {
             if let Some(store) = store {
@@ -1862,13 +2214,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         },
     }
     Ok(())
-}
-
-fn rows_as_array(value: &Value) -> &[Value] {
-    match value {
-        Value::Array(rows) => rows,
-        _ => &[],
-    }
 }
 
 fn pretty(value: &Value) -> Result<String, String> {

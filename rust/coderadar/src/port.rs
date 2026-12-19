@@ -237,6 +237,9 @@ pub fn search(query: String, kind: Option<String>, top_k: i64) -> Result<Vec<Val
             ));
         }
     }
+    if top_k < 0 {
+        return Err("EngineError: can't convert negative int to unsigned".to_string());
+    }
     let hits = backend_text_search(&query, top_k.min(20), kind.as_deref())?;
     let take = top_k.clamp(0, i64::MAX) as usize;
     Ok(hits.into_iter().take(take).collect())
@@ -336,8 +339,11 @@ pub fn module_children(module_id: String) -> Result<Value, String> {
     }
     let module_id = canonical_entity_id(module_id)?;
     let snap = graph()?;
-    core_indexer::api::module_children(&snap, &module_id)
-        .ok_or_else(|| format!("NotFound: Module `{module_id}` not found or error: not in graph"))
+    core_indexer::api::module_children(&snap, &module_id).ok_or_else(|| {
+        format!(
+            "NotFound: Module `{module_id}` not found or error: 'Module not found: {module_id}'"
+        )
+    })
 }
 
 /// Port of `resolve` (`py_agent/src/coderadar/ops.py:531`).
@@ -596,8 +602,13 @@ pub fn traverse(
     }
     let entity = entity_or_raise(&entity_id)?;
     let canonical = canonical_entity_id(entity_id)?;
-    let snap = graph()?;
+    if max_depth < 0 {
+        return Err("EngineError: can't convert negative int to unsigned".to_string());
+    }
     let kinds = edge_kinds.unwrap_or_default();
+    let normalized_kinds = core_indexer::api::normalize_traverse_edge_kinds(&kinds)
+        .map_err(|error| format!("InvalidRequest: {error}"))?;
+    let snap = graph()?;
     let echo_kinds = if kinds.is_empty() {
         Value::Null
     } else {
@@ -612,7 +623,7 @@ pub fn traverse(
         &snap,
         &canonical,
         core_direction,
-        &kinds,
+        &normalized_kinds,
         max_depth.clamp(0, 10) as usize,
     );
     Ok(json!({
@@ -811,7 +822,7 @@ pub fn dead_code(
 ) -> Result<Vec<Value>, String> {
     require_index()?;
     let max = usize::try_from(max_findings)
-        .map_err(|_| "InvalidRequest: max_findings must be non-negative".to_string())?;
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let snap = graph()?;
     core_indexer::api::dead_code(&snap, min_confidence, include_test_reachable, max)
 }
@@ -835,9 +846,9 @@ pub fn find_clones(
 ) -> Result<Vec<Value>, String> {
     require_index()?;
     let min_lines = usize::try_from(min_lines)
-        .map_err(|_| "InvalidRequest: min_lines must be non-negative".to_string())?;
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let max_groups = usize::try_from(max_groups)
-        .map_err(|_| "InvalidRequest: max_groups must be non-negative".to_string())?;
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let snap = graph()?;
     core_indexer::api::clones(&snap, min_lines, min_similarity, max_groups)
 }
@@ -894,7 +905,7 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
 pub fn find_scaffolding(include_secrets: bool, max_findings: i64) -> Result<Vec<Value>, String> {
     require_index()?;
     let max = usize::try_from(max_findings)
-        .map_err(|_| "InvalidRequest: max_findings must be non-negative".to_string())?;
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let snap = graph()?;
     core_indexer::api::scaffolding(&snap, include_secrets, max)
 }
@@ -1170,7 +1181,212 @@ pub fn update_file(
     }
     require_index()?;
     let _ = graph_arg;
-    core_indexer::api::update_file(&file_path, content.as_deref())
+    let root = crate::state::root()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let root_abs = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let input = std::path::Path::new(&file_path);
+    let resolved = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        root_abs.join(input)
+    };
+    let resolved_abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    if content.is_none() && !resolved_abs.exists() {
+        let removed = core_indexer::api::remove_file_observed(&file_path, None)?;
+        let count = removed.get("removed").and_then(Value::as_u64).unwrap_or(0);
+        if count > 0 {
+            let warning = ico_route_warning(&root_abs, &resolved_abs, &file_path, None);
+            return Ok(json!({
+                "affected_files": [file_path],
+                "changed_symbols": [],
+                "new_unresolved_references": [],
+                "newly_resolved_references": [],
+                "elapsed_ms": 0.0,
+                "parse_quality": "Removed",
+                "parse_errors": 0,
+                "fully_applied": true,
+                "epoch_before": 0,
+                "epoch_after": 0,
+                "source_hash": "",
+                "update_error": Value::Null,
+                "persistence_error": Value::Null,
+                "blob_error": Value::Null,
+                "route_warning": warning,
+                "removed": true,
+                "entities_removed": count,
+                "observed_at": "",
+                "source": "",
+                "lineage": "",
+                "blobs_stored": 0,
+                "blobs_skipped_oversize": 0,
+                "blobs_skipped_excluded": 0,
+                "blobs_bytes": 0,
+            }));
+        }
+    }
+    match core_indexer::api::update_file(&file_path, content.as_deref()) {
+        Ok(result) => {
+            let warning =
+                ico_route_warning(&root_abs, &resolved_abs, &file_path, content.as_deref());
+            Ok(update_report_value(&file_path, &result, warning))
+        }
+        Err(error) => {
+            let text = error
+                .strip_prefix("EngineError: ")
+                .unwrap_or(&error)
+                .to_string();
+            Ok(json!({
+                "affected_files": [file_path],
+                "changed_symbols": [],
+                "new_unresolved_references": [],
+                "newly_resolved_references": [],
+                "elapsed_ms": 0.0,
+                "parse_quality": format!("Error: {text}"),
+                "parse_errors": 1,
+                "fully_applied": false,
+                "epoch_before": 0,
+                "epoch_after": 0,
+                "source_hash": "",
+                "update_error": text,
+                "persistence_error": Value::Null,
+                "blob_error": Value::Null,
+                "route_warning": Value::Null,
+                "removed": false,
+                "entities_removed": 0,
+                "observed_at": "",
+                "source": "",
+                "lineage": "",
+                "blobs_stored": 0,
+                "blobs_skipped_oversize": 0,
+                "blobs_skipped_excluded": 0,
+                "blobs_bytes": 0,
+            }))
+        }
+    }
+}
+
+fn ico_route_warning(
+    root: &std::path::Path,
+    resolved: &std::path::Path,
+    original: &str,
+    content: Option<&str>,
+) -> Option<String> {
+    let rel = resolved
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.starts_with("..") {
+        return None;
+    }
+    match refresh_framework_file(
+        json!(root.to_string_lossy()),
+        rel,
+        content.map(str::to_string),
+    ) {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "framework-route refresh failed for {original}: {error}"
+        )),
+    }
+}
+
+fn update_report_value(file_path: &str, result: &Value, warning: Option<String>) -> Value {
+    let changed: Vec<Value> = result
+        .get("changed_symbols")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let id = row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let file = id.split("::").next().unwrap_or_default().to_string();
+                    json!({
+                        "kind": row.get("kind").cloned().unwrap_or(Value::Null),
+                        "operation": row.get("operation").cloned().unwrap_or(Value::Null),
+                        "qualified_name": id,
+                        "file": file,
+                        "line": row.get("line").cloned().unwrap_or(json!(0)),
+                        "id": Value::Null,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let affected = result
+        .get("affected_files")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty())
+        .cloned()
+        .unwrap_or_else(|| vec![json!(file_path)]);
+    let text_field = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null)
+    };
+    let empty = |key: &str| -> Vec<Value> {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    json!({
+        "affected_files": affected,
+        "changed_symbols": changed,
+        "new_unresolved_references": empty("new_unresolved"),
+        "newly_resolved_references": empty("newly_resolved"),
+        "elapsed_ms": result.get("elapsed_ms").cloned().unwrap_or(json!(0.0)),
+        "parse_quality": result.get("parse_quality").cloned().unwrap_or(json!("Clean")),
+        "parse_errors": result.get("parse_errors").cloned().unwrap_or(json!(0)),
+        "fully_applied": result.get("fully_applied").cloned().unwrap_or(json!(true)),
+        "epoch_before": result.get("epoch_before").cloned().unwrap_or(json!(0)),
+        "epoch_after": result.get("epoch_after").cloned().unwrap_or(json!(0)),
+        "source_hash": result.get("source_hash").map(py_str_clone).unwrap_or_default(),
+        "update_error": Value::Null,
+        "persistence_error": text_field("persistence_error"),
+        "blob_error": text_field("blob_error"),
+        "route_warning": warning.map(Value::String).unwrap_or(Value::Null),
+        "removed": false,
+        "entities_removed": 0,
+        "observed_at": result
+            .get("observed_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        "source": result
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        "lineage": result
+            .get("lineage")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        "blobs_stored": result.get("blobs_stored").cloned().unwrap_or(json!(0)),
+        "blobs_skipped_oversize": result
+            .get("blobs_skipped_oversize")
+            .cloned()
+            .unwrap_or(json!(0)),
+        "blobs_skipped_excluded": result
+            .get("blobs_skipped_excluded")
+            .cloned()
+            .unwrap_or(json!(0)),
+        "blobs_bytes": result.get("blobs_bytes").cloned().unwrap_or(json!(0)),
+    })
+}
+
+fn py_str_clone(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn round_even(value: f64) -> f64 {
@@ -1210,17 +1426,37 @@ fn sample_generations(stamps: &[String], n: i64) -> Vec<String> {
 }
 
 fn fold_store_path() -> (String, String) {
-    let root = crate::state::root()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string());
-    let db = crate::state::store_path()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".coderadar/store/coderadar.db".to_string());
-    let store = if Path::new(&db).is_absolute() {
-        db
-    } else {
-        Path::new(&root).join(db).to_string_lossy().to_string()
-    };
+    let root_buf = crate::state::root().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let root_abs = std::fs::canonicalize(&root_buf).unwrap_or_else(|_| {
+        if root_buf.is_absolute() {
+            root_buf.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&root_buf))
+                .unwrap_or_else(|_| root_buf.clone())
+        }
+    });
+    let root = core_indexer::fs::strip_verbatim_prefix(root_abs)
+        .to_string_lossy()
+        .to_string();
+    let db_buf = crate::state::store_path().unwrap_or_else(|| {
+        root_buf
+            .join(".coderadar")
+            .join("store")
+            .join("coderadar.db")
+    });
+    let db_abs = std::fs::canonicalize(&db_buf).unwrap_or_else(|_| {
+        if db_buf.is_absolute() {
+            db_buf.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&db_buf))
+                .unwrap_or_else(|_| db_buf.clone())
+        }
+    });
+    let store = core_indexer::fs::strip_verbatim_prefix(db_abs)
+        .to_string_lossy()
+        .to_string();
     (root, store)
 }
 
@@ -1409,8 +1645,15 @@ pub fn verify_history(
     if let (Some(lo), Some(hi)) = (&lo, &hi) {
         if lo > hi {
             return Err(format!(
-                "InvalidRequest: empty window: from {:?} sorts after to {:?} once normalized.",
-                from_ts, to_ts
+                "InvalidRequest: empty window: from {} sorts after to {} once normalized.",
+                from_ts
+                    .as_deref()
+                    .map(|value| format!("'{value}'"))
+                    .unwrap_or_else(|| "None".to_string()),
+                to_ts
+                    .as_deref()
+                    .map(|value| format!("'{value}'"))
+                    .unwrap_or_else(|| "None".to_string())
             ));
         }
     }
@@ -1585,7 +1828,7 @@ pub fn changes_between(
     let end = core_indexer::api::normalize_timestamp(&t2)?;
     if start > end {
         return Err(format!(
-            "InvalidRequest: empty window: t1 {t1:?} sorts after t2 {t2:?} once normalized."
+            "InvalidRequest: empty window: t1 '{t1}' sorts after t2 '{t2}' once normalized."
         ));
     }
     let ever = core_indexer::api::visible_all_concept_ids(&store, &branch)?;
@@ -4038,6 +4281,7 @@ pub fn analyze_with_routes(
 ) -> Result<serde_json::Value, String> {
     let report = core_indexer::api::analyze(root, create_store, exclude)?;
     let _ = run_framework_extraction(serde_json::json!(root));
+    core_indexer::api::record_indexed_config(root);
     Ok(report)
 }
 

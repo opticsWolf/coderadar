@@ -6,17 +6,12 @@ use serde_json::{Value, json};
 use core_indexer::annotations as ann;
 
 fn err(e: ann::AnnError) -> String {
-    match e {
-        ann::AnnError::Lint(fault) => format!("InvalidRequest: {fault}"),
-        ann::AnnError::InvalidAbout(msg)
-        | ann::AnnError::InvalidId(msg)
-        | ann::AnnError::Import(msg) => format!("InvalidRequest: {msg}"),
-        ann::AnnError::NotFound(msg) => format!("NotFound: {msg}"),
-        ann::AnnError::WrongKind { id, kind } => {
-            format!("NotFound: row {id} is a {kind}, not the requested kind")
-        }
-        ann::AnnError::AlreadyRetired(msg) => format!("NotFound: {msg}"),
-        ann::AnnError::Store(msg) => format!("EngineError: {msg}"),
+    let is_store = matches!(e, ann::AnnError::Store(_));
+    let text = e.to_string();
+    if is_store {
+        format!("EngineError: {text}")
+    } else {
+        format!("InvalidRequest: {text}")
     }
 }
 
@@ -72,7 +67,9 @@ pub fn retire_annotation(id: &str) -> Result<Value, String> {
 fn versions(kind: &str, target: &str) -> Result<Value, String> {
     let store = crate::state::store()?;
     let rows = ann::versions_for_chain(&store, kind, target).map_err(err)?;
-    Ok(json!({"target": target, "versions": json_of(rows, "versions")?}))
+    let versions = json_of(rows, "versions")?;
+    let count = versions.as_array().map_or(0, Vec::len);
+    Ok(json!({"target": target, "versions": versions, "count": count}))
 }
 
 /// Every annotation version on a concept, newest first.
@@ -88,7 +85,9 @@ pub fn comments_on(target: &str) -> Result<Value, String> {
 fn history(id: &str) -> Result<Value, String> {
     let store = crate::state::store()?;
     let rows = ann::history(&store, id).map_err(err)?;
-    Ok(json!({"id": id, "versions": json_of(rows, "history")?}))
+    let versions = json_of(rows, "history")?;
+    let count = versions.as_array().map_or(0, Vec::len);
+    Ok(json!({"id": id, "versions": versions, "count": count}))
 }
 
 /// Every version of one annotation row.

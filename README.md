@@ -285,7 +285,7 @@ not assume the cwd is the project:
 
 > **L5 (LSP Override) is planned, not shipped.** `py_agent/src/coderadar/lsp/` holds a server pool and an override type, but no production path reaches them — the resolution cascade runs L1–L4 only. The row is kept here because the layer numbering is referenced throughout the specs; it will move to shipped when the override is wired behind its config flag.
 
-> **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1 and its placeholder module has been removed.** CodeGraph ships 30+ languages at production scale with zero Stack Graphs dependency — compiler-grade scope disambiguation is not required for MCP agent use cases.
+> **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1 and its placeholder module has been removed.** CodeGraph ships 30+ languages at production scale with zero Stack Graphs crate dependency — compiler-grade scope disambiguation is not required for MCP agent use cases. `EdgeProvenance::StackGraph` and `ResolutionMethod::StackGraph` remain as stored vocabulary for legacy records.
 
 ## Framework Resolvers
 

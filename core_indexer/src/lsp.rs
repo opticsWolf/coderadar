@@ -204,6 +204,36 @@ impl ManagedServer {
                     ));
                 }
             };
+            // A server-to-client request carries both `method` and `id`.
+            // Dropping it leaves the server waiting forever (rust-analyzer
+            // registers capabilities and creates progress tokens before it
+            // finishes loading), turning every later definition into a
+            // timeout.
+            if message.get("method").is_some() {
+                if let Some(request_id) = message.get("id") {
+                    let result = match message.get("method").and_then(Value::as_str) {
+                        Some("workspace/configuration") => {
+                            let items = message
+                                .get("params")
+                                .and_then(|params| params.get("items"))
+                                .and_then(Value::as_array)
+                                .map_or(0, Vec::len);
+                            Value::Array(vec![Value::Null; items])
+                        }
+                        Some("workspace/applyEdit") => json!({
+                            "applied": false,
+                            "failureReason": "CodeRadar does not apply workspace edits",
+                        }),
+                        _ => Value::Null,
+                    };
+                    self.write_message(&json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id.clone(),
+                        "result": result,
+                    }))?;
+                }
+                continue;
+            }
             if message.get("id").and_then(Value::as_i64) == Some(id) {
                 if let Some(error) = message.get("error") {
                     return Err(format!("EngineError: LSP {method}: {error}"));
@@ -461,6 +491,10 @@ pub fn definition(
             .get_mut(&key)
             .ok_or_else(|| "EngineError: LSP server vanished".to_string())?;
         server.last_activity = now;
+        // A freshly spawned server may answer null while it is still loading
+        // its workspace. Only that first lookup gets the null retry budget;
+        // every later "no definition" is an answer, not a 20-second wait.
+        let warming = server.opened.is_empty();
         let uri = file_uri(&absolute);
         if !server.opened.contains(&uri) {
             server.notify(
@@ -504,6 +538,10 @@ pub fn definition(
                 Ok(result) => {
                     location = first_location(&result);
                     if !location.is_null() {
+                        transient_error = None;
+                        break;
+                    }
+                    if !warming {
                         transient_error = None;
                         break;
                     }

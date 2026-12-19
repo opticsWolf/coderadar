@@ -78,7 +78,7 @@ PROBES: dict[str, list[str]] = {
     "stale-files": [],
     "read-source": ["app.py::Stock.add"],
     "as-of": ["--at", "HEAD"],
-    "history-of": ["app.py"],
+    "history": ["app.py"],
     "branches": [],
     "ingest-status": [],
     "diagnose": [],
@@ -90,14 +90,23 @@ PROBES: dict[str, list[str]] = {
 #: `verify-history` needs a commit-time store, so they are covered by their
 #: renderer tests instead.
 TEXT_COMMANDS = {
+    "affected",
     "as-of",
+    "callers",
+    "callees",
     "dead-code",
+    "explore",
     "find-clones",
     "find-scaffolding",
     "get-smells",
-    "history-of",
+    "history",
     "module-children",
+    "node",
+    "query",
     "resolve",
+    "search",
+    "status",
+    "traverse",
 }
 
 VOLATILE_KEYS = {
@@ -280,7 +289,11 @@ def prepare_fixture(binary: str | list[str]) -> tuple[Path | None, list[str]]:
     problems: list[str] = []
     work = Path(tempfile.mkdtemp(prefix="clI-parity-"))
     target = work / "project"
-    shutil.copytree(FIXTURE, target, ignore=shutil.ignore_patterns(".coderadar"))
+    shutil.copytree(
+        FIXTURE,
+        target,
+        ignore=shutil.ignore_patterns(".coderadar", ".coderadar.toml"),
+    )
     init = run(binary, ["-C", str(target), "init"], timeout=300)
     if init.returncode != 0:
         problems.append(f"fixture init failed: {init.stderr.strip()[:200]}")

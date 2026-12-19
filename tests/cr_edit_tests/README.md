@@ -16,13 +16,18 @@ and a small call chain so `callers`/`callees`/`affected` have edges to walk.
 Harnesses (kept for reproduction of every finding in
 [docs/dogfood-review-2026-09.md](../../docs/dogfood-review-2026-09.md)):
 
-- `battery_readonly.py` — drives all 15 read-only MCP tools + dry-run mutations;
-  writes `battery_output.txt`
-- `battery_mutation.py` — applies all four mutation tools with `dry_run=False`
-  **only to the demo files above**, verifies on disk and in the graph, tests
-  the stale-hash guard and the policy gate, then tries to restore (note: git
-  checkout is a no-op for untracked files — the `.coderadar-bak` backups are
-  the real undo path); writes `battery_mutation_output.txt`
+- `battery_readonly.py` — **manual**: drives the read-only MCP tools + dry-run mutations
+  against a self-indexed checkout (the repo's gitignored store by default; override
+  with `CODERADAR_DOGFOOD_ROOT` / `CODERADAR_DOGFOOD_STORE`); writes its log to the
+  temp dir unless `CODERADAR_DOGFOOD_LOG` is set. No source file is written.
+- `battery_mutation.py` — **self-contained / CI**: copies `demo_*` into a temp project
+  at runtime, applies all four mutation tools with `dry_run=False`, checks on-disk
+  results plus stale-hash and policy refusals, then deletes the temp tree; never
+  modifies the working tree; writes a log to the temp dir.
+- `battery_slop.py` — **self-contained / CI**: writes runtime-generated slop files
+  into a temp project (with the log outside it), exercises the full option matrix
+  (scaffolding/secrets, smells, dead code, clones), checks content, and deletes the
+  temp tree.
 - `mcp_stdio_probe.py` — real protocol test of `coderadar mcp serve`
   (initialize → tools/list → tools/call)
 - `battery_round2.py` — round-2 sweep: ALL 22 CLI commands (flags + error

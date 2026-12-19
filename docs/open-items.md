@@ -173,20 +173,23 @@ and downstream `as_of` was round-trip tested but upstream was a hole.
 *(`v1-readiness-plan.md` "Explicitly Deferred")*
 
 Mitigated for v1 by §2.4's `unverified_sites` warning, and further by v0.7
-§0.1's byte-span verification. Still the reason `update_signature` cannot
-rewrite its own call sites.
+§0.1's byte-span verification. Originally the reason `update_signature`
+could not rewrite its own call sites; the status below is the current
+behaviour.
 
 > **Status (dev_0.13): landed in four slices.** `UnresolvedRef.args_span`
 > indexed at extraction (`walker`/`single_pass` via `call_args_span`),
 > persisted as function-concept `call_sites` (parallel to
 > `resolved_calls`) with cold-start rehydrate, consumed by
 > `plan_signature_update` two ways: explicit `call_site_values` become
-> real edits on disk verification, and `inject_defaults` synthesizes
-> `name=default` keywords for pure-addition Python signatures. Removals,
-> reorderings, required params, non-Python callers and stale spans keep
-> manual review. `update-file` needed no change (re-extraction carries
-> spans; scoped re-resolution keeps `calls ∥ resolved_calls` aligned).
-> Commits `d535cf5`, `5888633`, `37c8f0b` (+ wording `dada196`).
+> real verified edits when the value and byte span verify (including
+> removal, reordering, and required-param cases); `inject_defaults`
+> synthesizes `name=default` keywords only for pure-addition Python
+> signatures. Missing values, non-Python callers, stale spans, or
+> unverified values fall back to `unverified`/manual review.
+> `update-file` needed no change (re-extraction carries spans; scoped
+> re-resolution keeps `calls ∥ resolved_calls` aligned). Commits
+> `d535cf5`, `5888633`, `37c8f0b` (+ wording `dada196`).
 
 ### 2.4 Smell-metric approximations
 
@@ -295,10 +298,14 @@ from class inheritance in a traversal.
 > suffix. Java annotations are descended (`extract_decorators` recurses
 > into `modifiers` for `marker_annotation`/`annotation`; C#
 > `attribute_list` in the same arm), and Java `@interface` declarations
-> are tagged as classes so annotation targets resolve. Remaining
-> micro-gaps: Go struct embedding (`struct { I }` — promotion, not
-> inheritance) and PHP `#[...]` attributes (the grammar parses the file
-> as text — parser-level, out of scope). Commit `e3eb350` (+ this one).
+> are tagged as classes so annotation targets resolve. PHP attributes are
+> now closed: `extract_decorators` also recurses into
+> `attribute_list → attribute_group → attribute`, collecting every
+> attribute in `#[AttrA, AttrB]` for classes, methods, and functions
+> (`test_php_attribute_decorates`). Go struct embedding (`struct { I }`)
+> is a deliberate non-goal — method promotion, not inheritance/MRO; it is
+> pinned by `test_go_embedded_interface_implements`. Commit `e3eb350`
+> (+ this one).
 >
 > Slice C (dev): DECORATES edges. `resolve_decorators` reduces decorator
 > text (`@validate`, dotted `@helpers.route("/x")`, applied, Rust `#[..]`,
@@ -334,9 +341,11 @@ from class inheritance in a traversal.
 > a value reference is not a call, and the traverse test pins the
 > calls arm silent). New `resolve_references` pass builds the
 > `referenced_by` reverse index; traverse both directions, keep-set,
-> STRUCTURAL 7->8, kind list 7->8. §2.6 is now 8 of 9 edge kinds
-> asserted; only `references`-adjacent gaps (none structural) remain.
-> Remaining: nothing structural -- the kind list is complete.
+> STRUCTURAL 7->8, kind list 7->8. §2.6 has 8 walkable/assertable edge
+> kinds in `ALL_EDGE_KINDS`; the ninth declared kind, `CONTAINS`
+> (`storage.rs:41`), is stored vocabulary only and is not walkable.
+> Only `references`-adjacent gaps (none structural) remain. Remaining:
+> nothing structural -- the walkable kind list is complete.
 >
 > (Verified live 2026-10-26 with slice E in the rebuilt `_core.pyd`:
 > new Python `test_traverse_references_kind` passes (calls arm pinned
@@ -347,16 +356,24 @@ from class inheritance in a traversal.
 *(`v0.7-improvement-plan.md` "out of scope")*
 
 Correctly deferred; the placeholder module was deleted in Phase 4 and the
-README documents the omission. Nothing to do — listed so it is not
+README documents the omission. The unused `stack-graphs = "0.14"`
+dependency was removed from `core_indexer/Cargo.toml` and its entries
+dropped from `Cargo.lock`; `ResolutionMethod::StackGraph` and
+`EdgeProvenance::StackGraph` remain in `types.rs` as stored vocabulary
+for legacy records. Nothing else to do — listed so it is not
 rediscovered as a gap.
 
 ### 2.8 TypeScript throughput
 
-*(`v0.7-improvement-plan.md` "out of scope" → `performance-roadmap.md`)*
+*(`v0.7-improvement-plan.md` "out of scope"; the old
+`performance-roadmap.md` was retired into the knowledge graph, not a file
+in this tree)*
 
 Phase 2 removed the algorithmic cliffs (the O(F²) scans, the whole-projection
 clone). Closing the remaining throughput gap to CodeGraph is a separate
-programme.
+programme and remains post-v1: the crash fixes below are in, but
+throughput parity is unimplemented and `test_real_repo_traversal_latency`
+skips when `codegraph-main` is absent, so it is not a CI gate.
 
 > (2026-10-27) Fixed on dev. Root cause, found by file logging
 > (abort swallows captured output): not the parser but
@@ -387,6 +404,16 @@ programme.
 
 *(`v1-readiness-plan.md` "Explicitly Deferred" — "high-risk, explicitly
 post-v1")*
+
+**Status: post-v1 deferred; nothing implemented beyond Macrame's
+internals.** The only PRAGMA path is the Macrame-internal
+`PRAGMA analysis_limit` reached from `analyze()`
+(`core_indexer/src/storage.rs:1453-1462`). CodeRadar has no configured
+SQLite PRAGMAs, no string interner, and no columnar extraction. When
+prioritized: benchmark first; evaluate PRAGMAs against
+durability/sync semantics; design interning with store migration and
+equivalence tests; gate columnar extraction on benchmarks and golden
+equivalence tests.
 
 ### 2.10 Hybrid search (RRF fusion) — blocked on vector persistence (DR-11 → 0.13)
 
@@ -493,11 +520,16 @@ have that property and no test — see the v0.8 plan §4.
 >   resolution had outgrown — now pins `store.ts::Store`). `render.py`
 >   formatters have direct unit tests (`tests/test_render.py`, 27
 >   tests, no `_core`); `callees` pinned at ops level.
->   Remaining manual: `battery_readonly` (needs the repo's own
->   gitignored store), `battery_mutation` (rewrites demos with
->   dry_run=False), `battery_slop` (synthetic option matrix,
->   unmeasured runtime); `as_of` content and MCP-text `module_children`
->   stay thin.
+>   Remaining manual: `battery_readonly` (dogfoods a self-indexed
+>   checkout — needs the repo's own gitignored store; parameterized via
+>   `CODERADAR_DOGFOOD_ROOT`/`STORE`). `battery_mutation.py` and
+>   `battery_slop.py` are now self-contained temp-fixture batteries and
+>   wired into CI's dogfood job with `battery_round2.py`. The
+>   fixture-backed `as_of` content is pinned in
+>   `tests/mcp/test_temporal_args.py`; `TestAsOf` in `tests/test_mcp.py`
+>   pins the empty-timestamp wrapper. `module_children` rendered content
+>   (child names, not just the heading) is pinned in
+>   `TestModuleChildren` and `tests/test_render.py`.
 
 ---
 

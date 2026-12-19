@@ -154,7 +154,7 @@ pub fn node(entity: &Value) -> String {
         lines.push(format!("\n```\n{doc}\n```"));
     }
     if let Some(sig) = entity.get("signature") {
-        lines.push(format!("\n**Signature:** `{sig}`"));
+        lines.push(format!("\n**Signature:** `{}`", plain(Some(sig))));
     }
     let decorators = arr(entity.get("decorators"));
     if !decorators.is_empty() {
@@ -228,30 +228,75 @@ pub fn traverse(result: &Value) -> String {
     );
     let title = format!("## Traverse from `{entity_name}`");
     let rows = arr(result.get("results"));
+    let max_depth = s(result.get("max_depth"), "3");
+    let direction = s(result.get("direction"), "both");
     if rows.is_empty() {
         return format!(
-            "{title}\n\nNo neighbors found (direction={}, max_depth={})",
-            s(result.get("direction"), "both"),
-            s(result.get("max_depth"), "3")
+            "{title}\n\nNo neighbors found (direction={direction}, max_depth={max_depth})"
         );
     }
+    let edge_kinds = match result.get("edge_kinds") {
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let listed: Vec<String> = items
+                .iter()
+                .map(|item| format!("'{}'", s(Some(item), "?")))
+                .collect();
+            format!("[{}]", listed.join(", "))
+        }
+        _ => "all".to_string(),
+    };
+    let mut by_depth: Vec<(i64, Vec<Value>)> = Vec::new();
+    for row in rows {
+        let depth = row.get("depth").and_then(Value::as_i64).unwrap_or(1);
+        match by_depth.iter_mut().find(|(key, _)| *key == depth) {
+            Some((_, items)) => items.push(row.clone()),
+            None => by_depth.push((depth, vec![row.clone()])),
+        }
+    }
+    by_depth.sort_by_key(|(key, _)| *key);
     let mut lines = vec![
         title,
-        format!(
-            "Direction: {}, max depth: {}, edge kinds: all",
-            s(result.get("direction"), "both"),
-            s(result.get("max_depth"), "3")
-        ),
+        format!("Direction: {direction}, max depth: {max_depth}, edge kinds: {edge_kinds}"),
         format!("Found {} reachable entities", rows.len()),
         String::new(),
     ];
-    for row in rows {
+    let unresolved = result
+        .get("unresolved")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if unresolved > 0 {
         lines.push(format!(
-            "- `{}` ({}) — `{}`",
-            s(row.get("name").or_else(|| row.get("id")), "?"),
-            s(row.get("edge_type").or_else(|| row.get("kind")), "?"),
-            s(row.get("id"), "?")
+            "⚠️ Traversal incomplete: {unresolved} outgoing target(s) could not be resolved and were excluded from the walk."
         ));
+    }
+    for (depth, items) in by_depth {
+        lines.push(format!("### Depth {depth} ({})", items.len()));
+        for item in items.iter().take(15) {
+            let name = s(
+                item.get("name")
+                    .or_else(|| item.get("id"))
+                    .or_else(|| item.get("entity_id")),
+                "?",
+            );
+            let kind = s(item.get("kind").or_else(|| item.get("edge_type")), "?");
+            let id = s(item.get("id").or_else(|| item.get("entity_id")), "");
+            let file = s(item.get("file_path"), "");
+            let file_str = if !file.is_empty() && file != "?" {
+                format!(" — `{file}`")
+            } else {
+                String::new()
+            };
+            let id_str = if !id.is_empty() && id != name {
+                format!(" — `{id}`")
+            } else {
+                String::new()
+            };
+            lines.push(format!("- `{name}` ({kind}){file_str}{id_str}"));
+        }
+        if items.len() > 15 {
+            lines.push(format!("  ... and {} more", items.len() - 15));
+        }
+        lines.push(String::new());
     }
     lines.join("\n")
 }

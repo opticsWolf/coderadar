@@ -833,6 +833,7 @@ class TestModuleChildren:
     """coderadar_module_children backend."""
 
     def test_module_children_empty_id(self):
+        analyze(str(E2E_DIR))
         from coderadar.mcp.server import _module_children
         result = _module_children(None, "")
         assert "module" in result.lower()
@@ -843,11 +844,15 @@ class TestModuleChildren:
         from coderadar._core import search_entities as _se
         from coderadar.mcp.server import _module_children
         entries = _se("User", 3, None)
-        if entries:
-            fp = entries[0].get("file_path", "")
-            module_id = f"{fp}::module"
-            result = _module_children(None, module_id)
-            assert "## Module" in result
+        assert entries, "fixture search should find User"
+        fp = entries[0].get("file_path", "")
+        module_id = f"{fp}::module"
+        result = _module_children(None, module_id)
+        assert f"## Module: `{module_id}`" in result
+        # Content, not just the heading: the fixture module's real children.
+        assert "`User`" in result and "`AdminUser`" in result
+        assert "`find_user_by_id`" in result
+        assert "### Imports" in result
 
 
 class TestTraverse:
@@ -1388,6 +1393,8 @@ class TestAsOf:
         from coderadar.mcp.server import _as_of
         result = _as_of(None, "", "", [])
         assert "timestamp" in result.lower()
+        # Fixture-backed MCP content (valid/default axis + unknown commit)
+        # lives in tests/mcp/test_temporal_args.py::TestTheAnswersNameTheirAxis.
 
 class TestDiagnoseContent:
     """`coderadar_diagnose` must name what it found — §3.2.

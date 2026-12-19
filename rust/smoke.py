@@ -128,7 +128,11 @@ def main(argv: list[str] | None = None) -> int:
 
     work = Path(tempfile.mkdtemp(prefix="coderadar-smoke-"))
     project = work / "project"
-    shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".coderadar"))
+    shutil.copytree(
+        FIXTURE,
+        project,
+        ignore=shutil.ignore_patterns(".coderadar", ".coderadar.toml"),
+    )
 
     problems: list[str] = []
 

@@ -1243,10 +1243,13 @@ pub fn extract_decorators(node: Node, source: &str) -> Vec<String> {
                 }
                 // Java/Kotlin `modifiers` wrap annotations next to
                 // keywords (`public`, `static` — ignored by the match);
-                // C# `attribute_list` wraps `[..]` attributes. Neither
-                // wrapper can contain a nested declaration, so one-level
-                // recursion cannot misattribute another item's decorator.
-                "modifiers" | "attribute_list" => collect(child, source, out),
+                // C# `attribute_list` wraps `[..]` attributes; PHP
+                // `attribute_list → attribute_group → attribute` wraps
+                // `#[..]` attributes. None of these wrappers can contain
+                // a nested declaration, so recursion cannot misattribute
+                // another item's decorator. The group is one wrapper for
+                // `#[AttrA, AttrB]`, and recursing visits every attribute.
+                "modifiers" | "attribute_list" | "attribute_group" => collect(child, source, out),
                 _ => {}
             }
         }
@@ -1605,6 +1608,47 @@ mod decorator_capture_tests {
                 "method_declaration"
             ),
             vec!["Test"]
+        );
+    }
+
+    #[test]
+    fn php_attributes_are_captured() {
+        // §2.6 gap: PHP attributes live one level deeper than C#'s:
+        // `attribute_list → attribute_group → attribute`, and one group
+        // can hold `#[AttrA, AttrB]` (both must be collected). Classes,
+        // methods, and free functions all carry attributes as children.
+        use crate::types::Language::Php;
+        assert_eq!(
+            decorators_of_kind(
+                "<?php\n#[Route(\"/x\")]\nclass C {}\n",
+                Php,
+                "class_declaration"
+            ),
+            vec!["Route(\"/x\")"]
+        );
+        assert_eq!(
+            decorators_of_kind(
+                "<?php\n#[AttrA, AttrB]\nclass D {}\n",
+                Php,
+                "class_declaration"
+            ),
+            vec!["AttrA", "AttrB"]
+        );
+        assert_eq!(
+            decorators_of_kind(
+                "<?php\nclass C { #[Deprecated] public function m() {} }\n",
+                Php,
+                "method_declaration"
+            ),
+            vec!["Deprecated"]
+        );
+        assert_eq!(
+            decorators_of_kind(
+                "<?php\n#[Route(\"/x\")]\nfunction f() {}\n",
+                Php,
+                "function_definition"
+            ),
+            vec!["Route(\"/x\")"]
         );
     }
 }
