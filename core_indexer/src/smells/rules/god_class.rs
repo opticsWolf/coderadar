@@ -51,15 +51,24 @@ impl SmellRule for GodClass {
             let mut signals = HashMap::new();
             signals.insert("WMC".to_string(), wmc as f64);
             signals.insert("CBO".to_string(), cbo as f64);
+            let methods = ctx.metrics.get("type_methods").copied().unwrap_or(0.0);
+            let files = ctx.metrics.get("type_files").copied().unwrap_or(1.0);
+            signals.insert("type_methods".to_string(), methods);
+            signals.insert("type_files".to_string(), files);
             ctx.attach_centrality(&mut signals);
+            let files_note = if files > 1.0 {
+                format!(" across {} files", files as usize)
+            } else {
+                String::new()
+            };
 
             Some(Finding {
                 rule_id: self.id().to_string(),
                 entity_id: ctx.entity_id.to_string(),
                 severity,
                 message: format!(
-                    "Class '{}' has WMC={} and CBO={} - likely God Class",
-                    ctx.entity_name, wmc, cbo
+                    "Class '{}' has WMC={} and CBO={}{} - likely God Class",
+                    ctx.entity_name, wmc, cbo, files_note
                 ),
                 signals,
             })

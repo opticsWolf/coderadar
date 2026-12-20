@@ -893,7 +893,8 @@ class TestQueryExecution:
         rows = list(indexed.query('functions select name where name == "gamma"'))
         # Identity fields ride along whatever `select` narrows to (§3.3).
         assert rows and all(
-            set(r) == {"name", "id", "file_path", "kind", "parent_id"} for r in rows
+            set(r) == {"name", "id", "file_path", "kind", "parent_id", "schema_version"}
+            for r in rows
         ), rows
 
     def test_limit_stops_the_scan_without_changing_the_shape(self, indexed):

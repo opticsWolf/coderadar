@@ -78,6 +78,7 @@ Need more? Call it again with more specific names.
 - `coderadar_annotations_on` / `coderadar_comments_on` — annotation/comment versions on a concept (the why); `coderadar_annotation_history` / `coderadar_comment_history` — one row's chain; `coderadar_open_items` — the unchecked task items under a scope, aggregated across annotations
 - `coderadar_resolve` — framework references: routes (`/users/:id`), `*Model` / `*View` names
 - `coderadar_get_smells`, `coderadar_dead_code`, `coderadar_find_clones`, `coderadar_find_scaffolding` — quality findings. Dead code is ranked evidence, not proof: check `coderadar_affected` before deleting.
+- `coderadar_cycles` — call-graph strongly connected components (file/function/type); `coderadar_coupling` — function hubs and per-type fan-in/fan-out/WMC metrics.
 - `coderadar_diagnose` — graph self-health (unresolved targets, ambiguous bases); empty reads as clean.
 
 ## Editing

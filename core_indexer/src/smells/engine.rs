@@ -247,15 +247,21 @@ pub fn metrics_for_class(
 
     let mut wmc = 0usize;
     let mut max_cyclo = 0usize;
+    let mut type_files: HashSet<&str> = HashSet::new();
+    let mut method_count = 0usize;
     for f in methods.get(c.id.as_str()).into_iter().flatten() {
         let cyc = f.metrics.cyclomatic;
         wmc += cyc;
+        method_count += 1;
         if cyc > max_cyclo {
             max_cyclo = cyc;
         }
+        type_files.insert(f.parent_module.as_str());
     }
     m.insert("WMC".to_string(), wmc as f64);
     m.insert("max_method_cyclomatic".to_string(), max_cyclo as f64);
+    m.insert("type_methods".to_string(), method_count as f64);
+    m.insert("type_files".to_string(), type_files.len() as f64);
     m.insert(
         "CBO".to_string(),
         coupling_between_objects(c, graph, methods) as f64,

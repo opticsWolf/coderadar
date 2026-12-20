@@ -307,6 +307,9 @@ impl CodeGraph {
                 }
             }
         }
+        // Imports are now resolved: Rust `impl` blocks can find their type
+        // across files before MRO/class methods/call resolution run.
+        self.resolve_rust_impl_parents(projection);
     }
 
     /// 2.7: Populate `Class.methods` as a **derived** field — computed from

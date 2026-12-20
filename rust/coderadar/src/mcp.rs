@@ -894,6 +894,15 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
             core_indexer::api::lsp_override_edges(&root.to_string_lossy(), edges)
         }
         "coderadar_context" => core_indexer::api::graphrag_mcp(raw),
+        "coderadar_cycles" => {
+            crate::port::cycles(a.str("level"), a.i64("min_size")).map(Value::Array)
+        }
+        "coderadar_coupling" => crate::port::coupling(
+            a.i64("min_fanout"),
+            a.i64("min_complexity"),
+            a.opt_str("types"),
+        )
+        .map(Value::Array),
         other => Err(format!("unknown tool `{other}`")),
     }
 }

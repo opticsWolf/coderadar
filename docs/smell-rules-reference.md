@@ -1,8 +1,14 @@
 # Code Smell Engine — Reference & Implementation Design
 
-Status: **design reference (not yet implemented)**. This document is the
+Status: **design reference (implemented; updated for 0.17.1)**. This document is the
 canonical spec for the native Rust smell engine that is the remaining half of
 the `traverse_smell` branch (see `docs/traverse-smell-status.md` §3, Phase 4).
+
+> **0.17.1 implementation notes.** Since 0.17.1 class-scope metrics aggregate
+> by type across files (Rust `impl` blocks resolve to the defining type, so
+> `WMC`/`max_method_cyclomatic`/`CBO` and the `type_methods`/`type_files`
+> signals describe the whole type), and `nesting_depth` ignores flat `else if`
+> chains. Report rows carry `schema_version: 1`; see `docs/json-schemas.md`.
 
 It replaces the earlier YAML/Python DSL idea with a **fully native Rust**
 implementation: rules are Rust structs validated by the compiler, the

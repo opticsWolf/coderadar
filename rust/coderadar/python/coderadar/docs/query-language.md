@@ -16,7 +16,7 @@ Operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `matches`
 (regex), `starts_with`, `ends_with`, `in`. Predicates combine with
 `and`, `or`, `not`; `not` binds tightest, `or` loosest.
 
-Every row also carries the identity fields `id`, `file_path`, `kind`, `parent_id`, whatever `select` says.
+Every row also carries the identity fields `id`, `file_path`, `kind`, `parent_id`, whatever `select` says, plus `schema_version` (currently 1).
 
 ## Examples
 

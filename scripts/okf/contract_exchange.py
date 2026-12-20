@@ -78,7 +78,7 @@ def template(side: str, phase: str) -> dict:
         "contract": CONTRACT,
         "repo": "OKFgraph" if side == "okfgraph" else "CodeRadar",
         "commit_sha": "",
-        "version": "0.19.0" if side == "okfgraph" else "0.17.0-dev",
+        "version": "0.19.0" if side == "okfgraph" else "0.17.1-dev",
         "schema_version": 11 if side == "okfgraph" else None,
         "overall_status": "pending",
         "op_results": [

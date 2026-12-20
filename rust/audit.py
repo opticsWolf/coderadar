@@ -6,7 +6,7 @@ The gates are the committed harnesses, not a reimplementation of them:
 - `fmt` / `clippy` / `cargo test` — Rust hygiene and unit coverage.
 - `gate` — `rust-anything gate rust/coderadar` (behavior + size).
 - `cli parity` — 42 JSON payloads against the Python reference.
-- `mcp` — protocol conformance (49 tools, 3 resources).
+- `mcp` — protocol conformance (45 tools, 3 resources).
 - `surface` — Python import surface against the recorded baseline.
 - `cutover` — reference CLI parity and command coverage (D5).
 - `embedding` — deterministic Gemma-2 512d INT8 / BLAKE3 contract check

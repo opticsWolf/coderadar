@@ -892,6 +892,7 @@ def unrelated(q):
             refs: Vec::new(),
             resolved_refs: Vec::new(),
             resolved_decorators: vec![],
+            trait_impl: None,
             line: 1,
             exit_line: 5,
             docstring: None,

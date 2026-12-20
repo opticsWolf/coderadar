@@ -1,6 +1,6 @@
 # CodeRadar Quick Reference
 
-> v0.17.0 · Full design: `ARCHITECTURE.md` · Agent skills:
+> v0.17.1 · Full design: `ARCHITECTURE.md` · Agent skills:
 > `coderadar/skills/coderadar-{mcp,cli}/SKILL.md` (bundled; install with
 > `coderadar skills install`) · Query language:
 > `coderadar docs query-language` (generated — read it, don't guess fields).
@@ -40,6 +40,7 @@ SQLite database.
 | Resolve import/route | `coderadar resolve "a.b.c"` | `coderadar_resolve` | `g.resolve("…")` |
 | Structured query | `coderadar query "functions where …"` | `coderadar_query` | `g.query("…")` |
 | Smells / dead code | `coderadar get-smells`, `dead-code` | `coderadar_get_smells`, `…_dead_code` | `g.get_smells()`, `g.dead_code()` |
+| Cycles / coupling | `coderadar cycles [--level file]`, `coupling` | `coderadar_cycles`, `coderadar_coupling` | — (Rust CLI/MCP) |
 | Clones / scaffolding | `coderadar find-clones`, `find-scaffolding` | `coderadar_find_clones`, `…_find_scaffolding` | `g.find_clones()`, `g.find_scaffolding()` |
 | Semantic / hybrid search | `coderadar search-similar`, `search-hybrid` | `coderadar_search_similar`, `…_search_hybrid` | `g.search_similar()`, `g.search_hybrid()` |
 | Build embeddings | `coderadar compute-embeddings` | `coderadar_compute_embeddings` | `g.compute_embeddings()` / `ops.compute_embeddings()` |
@@ -60,7 +61,8 @@ SQLite database.
 | Edit code | `coderadar replace-body … [--apply]` | `coderadar_replace_body` | plan → apply |
 | Refresh one file | `coderadar update-file F` | `coderadar_update_file` | `g.update_file("…")` |
 
-`*` `blob-get` is a Rust-only helper spelling where exposed; the common
+`cycles` and `coupling` are Rust CLI/MCP reports in 0.17.1 (not in the shared
+Python `ops.OPERATIONS` surface). `*` `blob-get` is a Rust-only helper spelling where exposed; the common
 shared surface uses `ops.blob_get` and MCP `coderadar_blob_get`. Mutations are
 **dry-run unless applied**; the written file must parse or the run fails
 loudly. Legacy CLI/Python spellings were removed in 0.13; the old store-era
@@ -76,7 +78,8 @@ classes select name, count(functions) as n group by file_path order by n desc
 
 Entities: `modules classes functions methods constants entities`.
 Ops: `== != < <= > >= contains matches starts_with ends_with in`, `and/or/not`.
-Unknown fields are rejected — the reference lists every field.
+Unknown fields are rejected — the reference lists every field. JSON rows
+carry `"schema_version": 1` alongside the identity fields (see `docs/json-schemas.md`).
 
 ## Config (`.coderadar.toml`)
 
@@ -125,7 +128,7 @@ could not use — a silent setting is a bug, report it.
 ## Version notes
 
 +0.0.1 per feature (`pyproject` + workspace `Cargo.toml`, one bump commit).
-Specs, tests, dep patches: no bump. Current: **0.17.0**. OKFgraph bridge target:
+Specs, tests, dep patches: no bump. Current: **0.17.1**. OKFgraph bridge target:
 **0.19.0** (schema v11). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.

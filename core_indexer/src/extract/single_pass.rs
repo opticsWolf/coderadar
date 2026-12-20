@@ -17,6 +17,7 @@ use crate::extract::walker::{
     detect_generator, emit_call_for_node, extract_base_classes, extract_class_name,
     extract_decorators, extract_function_name, extract_go_receiver_type, extract_parameters,
     make_entity_id, parse_import_from_statement, parse_import_statement, parse_rust_use,
+    rust_path_segments,
 };
 use crate::types::*;
 
@@ -25,18 +26,43 @@ use super::{hash_span, node_quality};
 /// The callee of a Python `call` node as an `UnresolvedRef` (`Foo()`,
 /// `mod.make()`); `None` for any other expression.
 fn call_ref(node: Node, src: &str) -> Option<UnresolvedRef> {
-    if node.kind() != "call" {
-        return None;
-    }
     let text = |n: Node| n.utf8_text(src.as_bytes()).unwrap_or("").to_string();
-    let f = node.child_by_field_name("function")?;
-    let (name, path, name_node) = match f.kind() {
-        "identifier" => (text(f), vec![], f),
-        "attribute" => (
-            text(f.child_by_field_name("attribute")?),
-            crate::extract::walker::receiver_segments(f.child_by_field_name("object"), src),
-            f.child_by_field_name("attribute")?,
-        ),
+    let (name, path, name_node) = match node.kind() {
+        "call" => {
+            let f = node.child_by_field_name("function")?;
+            match f.kind() {
+                "identifier" => (text(f), vec![], f),
+                "attribute" => (
+                    text(f.child_by_field_name("attribute")?),
+                    crate::extract::walker::receiver_segments(f.child_by_field_name("object"), src),
+                    f.child_by_field_name("attribute")?,
+                ),
+                _ => return None,
+            }
+        }
+        "call_expression" => {
+            let f = node.child_by_field_name("function")?;
+            match f.kind() {
+                "identifier" => (text(f), vec![], f),
+                "scoped_identifier" => {
+                    let segs = rust_path_segments(f, src);
+                    let (last, head) = segs.split_last()?;
+                    (last.clone(), head.to_vec(), f)
+                }
+                "field_expression" => {
+                    let field = f.child_by_field_name("field")?;
+                    (
+                        text(field),
+                        crate::extract::walker::receiver_segments(
+                            f.child_by_field_name("value"),
+                            src,
+                        ),
+                        field,
+                    )
+                }
+                _ => return None,
+            }
+        }
         _ => return None,
     };
     Some(UnresolvedRef {
@@ -54,7 +80,7 @@ fn call_ref(node: Node, src: &str) -> Option<UnresolvedRef> {
 fn expr_path(node: Node, src: &str) -> Option<Vec<String>> {
     match node.kind() {
         "identifier" => Some(vec![node.utf8_text(src.as_bytes()).ok()?.to_string()]),
-        "attribute" => {
+        "attribute" | "field_expression" => {
             let segs = crate::extract::walker::receiver_segments(Some(node), src);
             let clean = |s: &String| {
                 (s.starts_with("<call:") && s.ends_with('>'))
@@ -78,6 +104,8 @@ struct Frame {
     end_byte: usize,
     qualified_name: String,
     kind: EmittedKind,
+    /// Rust `impl Trait for Type` frame: the trait path text.
+    trait_name: Option<String>,
 }
 
 /// Single-pass cursor-driven extractor.
@@ -122,6 +150,7 @@ impl<'a> CursorExtractor<'a> {
             end_byte: root_node.end_byte(),
             qualified_name: String::new(),
             kind: EmittedKind::Module,
+            trait_name: None,
         });
 
         // Phase 2: Direct cursor-driven dispatch.
@@ -366,37 +395,61 @@ impl<'a> CursorExtractor<'a> {
             end_byte: node.end_byte(),
             qualified_name,
             kind: EmittedKind::Class,
+            trait_name: None,
         });
     }
 
     /// Record type evidence from an assignment inside a function body:
-    /// `m = Manager()`, `m: Manager = ...`, `self.ser = Serializer()`.
+    /// `m = Manager()`, `m: Manager = ...`, `self.ser = Serializer()`, and
+    /// Rust `let x: Type = ...;`.
     fn emit_binding(&mut self, node: Node) {
         let Some(idx) = self.current_function_idx else {
             return;
         };
-        if node.kind() != "assignment" {
+        let is_let = node.kind() == "let_declaration";
+        if node.kind() != "assignment" && !is_let {
             return;
         }
         let src = self.source;
         let text = |n: Node| n.utf8_text(src.as_bytes()).unwrap_or("").to_string();
-        let Some(left) = node.child_by_field_name("left") else {
+        let Some(left) = (if is_let {
+            node.child_by_field_name("pattern")
+        } else {
+            node.child_by_field_name("left")
+        }) else {
             return;
         };
         let target = match left.kind() {
             "identifier" => vec![text(left)],
-            "attribute" => {
+            "attribute" | "field_expression" => {
                 let segs = crate::extract::walker::receiver_segments(Some(left), src);
-                if segs.len() == 2 && segs[0] == "self" {
+                if segs.len() >= 2 && segs[0] == "self" {
                     segs
                 } else {
                     return;
                 }
             }
+            _ if is_let => {
+                // `let mut x = ...` / simple pattern wrappers: take the first
+                // identifier child; complex patterns are skipped.
+                let mut cursor = left.walk();
+                let found = left
+                    .children(&mut cursor)
+                    .find(|c| c.kind() == "identifier")
+                    .map(text);
+                match found {
+                    Some(name) if !name.is_empty() => vec![name],
+                    _ => return,
+                }
+            }
             _ => return,
         };
         let annotation = node.child_by_field_name("type").map(text);
-        let right = node.child_by_field_name("right");
+        let right = if is_let {
+            node.child_by_field_name("value")
+        } else {
+            node.child_by_field_name("right")
+        };
         let rhs = right.and_then(|r| call_ref(r, src));
         let expr = right.and_then(|r| expr_path(r, src));
         if rhs.is_none() && expr.is_none() && annotation.is_none() {
@@ -646,6 +699,7 @@ impl<'a> CursorExtractor<'a> {
             bindings: Vec::new(),
             refs: Vec::new(),
             decorators,
+            trait_impl: self.current_impl_trait(),
             docstring,
             kind,
             is_async: detect_async(node),
@@ -673,6 +727,7 @@ impl<'a> CursorExtractor<'a> {
             end_byte: node.end_byte(),
             qualified_name,
             kind: EmittedKind::Function,
+            trait_name: None,
         });
     }
 
@@ -745,6 +800,11 @@ impl<'a> CursorExtractor<'a> {
             .and_then(|n| n.utf8_text(self.source.as_bytes()).ok())
             .unwrap_or("")
             .to_string();
+        let trait_name = node
+            .child_by_field_name("trait")
+            .and_then(|n| n.utf8_text(self.source.as_bytes()).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let (parent_qname, _) = self.resolve_context();
         let qualified = build_qualified_name_simple(&parent_qname, &type_name);
@@ -753,7 +813,17 @@ impl<'a> CursorExtractor<'a> {
             end_byte: node.end_byte(),
             qualified_name: qualified,
             kind: EmittedKind::Class,
+            trait_name,
         });
+    }
+
+    /// The trait of the nearest enclosing `impl Trait for Type` frame, if any.
+    fn current_impl_trait(&self) -> Option<String> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| f.kind == EmittedKind::Class && f.trait_name.is_some())
+            .and_then(|f| f.trait_name.clone())
     }
 
     // ── Targeted fn_ref scan ────────────────────────────────────────────

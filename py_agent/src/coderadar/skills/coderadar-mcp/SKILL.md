@@ -7,7 +7,7 @@ description: "Use CodeRadar's MCP tools (coderadar_*) for codebase intelligence 
 
 CodeRadar is a local-first semantic code graph (tree-sitter + in-memory
 BM25 lexical search + ONNX Gemma-2 embeddings via embroider + OKFgraph
-annotations/provenance). Forty-three `coderadar_*` tools answer structural
+annotations/provenance). Forty-five `coderadar_*` tools answer structural
 questions in one round-trip: what calls this, what breaks if this changes,
 what did this look like at a past commit or time T, where are the smells.
 
@@ -56,6 +56,7 @@ what did this look like at a past commit or time T, where are the smells.
 | `coderadar_diagnose` | unresolved refs, ambiguous edges |
 | `coderadar_get_smells` / `coderadar_dead_code` | smells / entry-point-aware dead code |
 | `coderadar_find_clones` / `coderadar_find_scaffolding` | clones / scaffolding |
+| `coderadar_cycles` / `coderadar_coupling` | Rust-only: call-graph SCCs; function hubs + per-type metrics |
 | `coderadar_as_of` | names+entities at timestamp T, on either axis (`valid`); `at=` takes a sha, branch or `{branch}#n` |
 | `coderadar_changes_between` | entity diff between two instants from hashes (works at 0% coverage); `valid` diffs the repository's states |
 | `coderadar_annotations_on` / `coderadar_comments_on` | annotation/comment versions on a concept, newest first (the why) |
@@ -114,6 +115,8 @@ coderadar_get_smells(entity_id=None, rule_id=None, strictness="normal")
 coderadar_dead_code(min_confidence=0.6, include_test_reachable=False, max_findings=100)
 coderadar_find_clones(min_lines=10, min_similarity=0.8, max_groups=100)
 coderadar_find_scaffolding(include_secrets=False, max_findings=100)
+coderadar_cycles(level="file", min_size=2)            # Rust-only; level file|function|type
+coderadar_coupling(min_fanout=12, min_complexity=8, types=None)  # Rust-only; hubs + per-type
 coderadar_search_similar(query, top_k=10)
 coderadar_search_hybrid(query, top_k=10)
 coderadar_compute_embeddings(model_name=None, recompute=False)
@@ -123,7 +126,9 @@ Smell rule ids: `god-class`, `long-method`, `long-parameter-list`,
 `deep-nesting`, `data-class`, `high-cyclomatic-complexity`,
 `brain-method`, `excessive-returns`, `too-many-fields`, `dead-code`,
 `dead-branch`, `intra-dead-statements`. Strictness is `strict` |
-`normal` | `loose`.
+`normal` | `loose`. Report JSON rows carry `"schema_version": 1`; smell
+signals use uppercase `WMC`/`CBO` and class-scope findings aggregate by type
+across files (`type_methods`, `type_files`).
 
 ### Index and project
 

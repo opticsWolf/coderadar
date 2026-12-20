@@ -2515,7 +2515,7 @@ def diagnose(unresolved: bool = True, low_confidence: bool = True) -> dict:
     Unresolved targets are attributed per function (R2-12), most gaps first.
     """
     out: dict[str, Any] = {"unresolved": [], "ambiguous_bases": [],
-                           "ambiguous_base_count": 0}
+                           "ambiguous_base_count": 0, "schema_version": 1}
     try:
         _require_index("functions")
     except NoIndex:

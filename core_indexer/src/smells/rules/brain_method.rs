@@ -50,6 +50,12 @@ impl SmellRule for BrainMethod {
             let mut signals = HashMap::new();
             signals.insert("max_method_cyclomatic".to_string(), max_cyclo as f64);
             signals.insert("WMC".to_string(), wmc as f64);
+            if let Some(methods) = ctx.metrics.get("type_methods") {
+                signals.insert("type_methods".to_string(), *methods);
+            }
+            if let Some(files) = ctx.metrics.get("type_files") {
+                signals.insert("type_files".to_string(), *files);
+            }
             ctx.attach_centrality(&mut signals);
 
             Some(Finding {

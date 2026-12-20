@@ -108,7 +108,7 @@ def test_every_kind_carries_identity_fields(graph, entity):
 
 def test_identity_survives_a_narrow_select(graph):
     rows = list(graph.query("functions select name where name == 'build'"))
-    assert rows and set(rows[0]) == {"name", *IDENTITY}, rows
+    assert rows and set(rows[0]) == {"name", *IDENTITY, "schema_version"}, rows
 
 
 @pytest.mark.parametrize(

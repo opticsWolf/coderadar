@@ -783,6 +783,35 @@ pub fn get_smells(
     core_indexer::api::smells(&snap, entity_id.as_deref(), rule_id.as_deref(), &strictness)
 }
 
+/// Native call-edge SCC cycles (`file`, `function`, or `type` level).
+pub fn cycles(level: String, min_size: i64) -> Result<Vec<Value>, String> {
+    require_index()?;
+    let min_size = usize::try_from(min_size)
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
+    let snap = graph()?;
+    core_indexer::api::cycles(&snap, &level, min_size)
+}
+
+/// Native coupling report: function hubs and per-type fan-in/fan-out.
+pub fn coupling(
+    min_fanout: i64,
+    min_complexity: i64,
+    types: Option<String>,
+) -> Result<Vec<Value>, String> {
+    require_index()?;
+    let min_fanout = usize::try_from(min_fanout)
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
+    let min_complexity = usize::try_from(min_complexity)
+        .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
+    let snap = graph()?;
+    Ok(core_indexer::api::coupling(
+        &snap,
+        min_fanout,
+        min_complexity,
+        types.as_deref().unwrap_or(""),
+    ))
+}
+
 /// Port of `find_clones` (`py_agent/src/coderadar/ops.py:3300`).
 pub fn find_clones(
     min_lines: i64,
@@ -808,7 +837,8 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
             return Ok(json!({
                 "unresolved": [],
                 "ambiguous_bases": [],
-                "ambiguous_base_count": 0
+                "ambiguous_base_count": 0,
+                "schema_version": core_indexer::api::JSON_SCHEMA_VERSION
             }));
         }
     };
@@ -843,6 +873,7 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
         "unresolved": rows,
         "ambiguous_bases": bases,
         "ambiguous_base_count": base_count,
+        "schema_version": core_indexer::api::JSON_SCHEMA_VERSION
     }))
 }
 

@@ -66,7 +66,12 @@ class TestSmellGolden:
                 "rule_id": "brain-method",
                 "severity": "High",
                 "entity_name": "BrainMethod",
-                "signals": {"max_method_cyclomatic": 15.0, "WMC": 20.0},
+                "signals": {
+                    "max_method_cyclomatic": 15.0,
+                    "WMC": 20.0,
+                    "type_methods": 2.0,
+                    "type_files": 1.0,
+                },
             },
             self._findings(),
         )
@@ -77,7 +82,12 @@ class TestSmellGolden:
                 "rule_id": "god-class",
                 "severity": "Medium",
                 "entity_name": "God",
-                "signals": {"WMC": 52.0, "CBO": 5.0},
+                "signals": {
+                    "WMC": 52.0,
+                    "CBO": 5.0,
+                    "type_methods": 4.0,
+                    "type_files": 1.0,
+                },
             },
             self._findings(),
         )

@@ -37,9 +37,20 @@
     value: (self) @call.receiver
     field: (field_identifier) @call.method)) @call
 
+; Any method call on a field/chain receiver: `self.state.snapshot()`,
+; `w.style.apply_command()`, `make().run()`.
+(call_expression
+  function: (field_expression) @call.method) @call
+
 (call_expression
   function: (scoped_identifier
     name: (identifier) @call.method)) @call
+
+;; ── Struct fields and local bindings (receiver-type evidence) ──────
+
+(field_declaration) @field
+
+(let_declaration) @field
 
 ;; ── Macro invocations as calls ─────────────────────────────────────
 

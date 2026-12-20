@@ -14,7 +14,7 @@ differential harnesses and legacy tests; it is not part of a wheel.
 
 ```bash
 cargo install --path rust/coderadar          # debug-free release build
-coderadar --version                          # coderadar 0.17.0 (spec v3.6)
+coderadar --version                          # coderadar 0.17.1 (spec v3.6)
 cd /path/to/project
 coderadar init
 coderadar status --format json
@@ -43,7 +43,7 @@ Tagged releases attach standalone binaries (`coderadar-linux-x86_64`,
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-coderadar --version        # coderadar 0.17.0 (spec v3.6)
+coderadar --version        # coderadar 0.17.1 (spec v3.6)
 ```
 
 macOS artifacts are **experimental** and binary-only: the same crate's PyO3
@@ -254,7 +254,7 @@ annotations back from OKFgraph.
 python rust/cutover.py --verify      # reference CLI parity + command coverage (4/4)
 python rust/smoke.py                 # release binary, clean dir, MCP handshake
 python rust/cli_parity.py            # CLI contract vs. the Python reference
-python rust/mcp_conformance.py       # 43 tools, 3 resources
+python rust/mcp_conformance.py       # 45 tools, 3 resources
 python rust/import_surface.py --check
 ```
 
@@ -293,7 +293,7 @@ replace it, then verify the shell resolves the new command:
 ```bash
 uv tool uninstall coderadar-rs   # if the old PyPI CLI owned `coderadar`
 python rust/cutover.py --release --install-binary ~/.local/bin
-coderadar --version              # coderadar 0.17.0 (spec v3.6)
+coderadar --version              # coderadar 0.17.1 (spec v3.6)
 which coderadar                  # must be the new binary
 ```
 
