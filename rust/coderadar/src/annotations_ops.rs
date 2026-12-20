@@ -61,9 +61,41 @@ pub fn retire_annotation(id: &str) -> Result<Value, String> {
 
 fn versions(kind: &str, target: &str) -> Result<Value, String> {
     let rows = notes::versions_for_chain(kind, target).map_err(err)?;
+    versions_json(target, rows)
+}
+
+fn versions_json(target: &str, rows: Vec<ann::AnnVersion>) -> Result<Value, String> {
     let versions = json_of(rows, "versions")?;
     let count = versions.as_array().map_or(0, Vec::len);
     Ok(json!({"target": target, "versions": versions, "count": count}))
+}
+
+fn versions_with(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    kind: &str,
+    target: &str,
+) -> Result<Value, String> {
+    let rows = notes::versions_for_chain_with_config(config, root, kind, target).map_err(err)?;
+    versions_json(target, rows)
+}
+
+/// Explicit-config variant of [`annotations_on`].
+pub(crate) fn annotations_on_in(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    target: &str,
+) -> Result<Value, String> {
+    versions_with(config, root, ann::ANNOTATION_KIND, target)
+}
+
+/// Explicit-config variant of [`comments_on`].
+pub(crate) fn comments_on_in(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    target: &str,
+) -> Result<Value, String> {
+    versions_with(config, root, ann::COMMENT_KIND, target)
 }
 
 /// Every annotation version on a concept, newest first.
@@ -78,9 +110,40 @@ pub fn comments_on(target: &str) -> Result<Value, String> {
 
 fn history(id: &str) -> Result<Value, String> {
     let rows = notes::history(id).map_err(err)?;
+    history_json(id, rows)
+}
+
+fn history_json(id: &str, rows: Vec<ann::AnnVersion>) -> Result<Value, String> {
     let versions = json_of(rows, "history")?;
     let count = versions.as_array().map_or(0, Vec::len);
     Ok(json!({"id": id, "versions": versions, "count": count}))
+}
+
+fn history_with(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    id: &str,
+) -> Result<Value, String> {
+    let rows = notes::history_with_config(config, root, id).map_err(err)?;
+    history_json(id, rows)
+}
+
+/// Explicit-config variant of [`annotation_history`].
+pub(crate) fn annotation_history_in(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    id: &str,
+) -> Result<Value, String> {
+    history_with(config, root, id)
+}
+
+/// Explicit-config variant of [`comment_history`].
+pub(crate) fn comment_history_in(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    id: &str,
+) -> Result<Value, String> {
+    history_with(config, root, id)
 }
 
 /// Every version of one annotation row.
@@ -96,9 +159,23 @@ pub fn comment_history(id: &str) -> Result<Value, String> {
 /// Every unchecked task item, optionally scoped to one id/prefix.
 pub fn open_items(scope: Option<&str>) -> Result<Value, String> {
     let rows = notes::open_items(scope).map_err(err)?;
+    open_items_json(scope, rows)
+}
+
+fn open_items_json(scope: Option<&str>, rows: Vec<ann::OpenItem>) -> Result<Value, String> {
     let count = rows.len();
     let items = json_of(rows, "open_items")?;
     Ok(json!({"scope": scope, "count": count, "items": items}))
+}
+
+/// Explicit-config variant of [`open_items`].
+pub(crate) fn open_items_in(
+    config: &core_indexer::graph::OkfgraphConfig,
+    root: &std::path::Path,
+    scope: Option<&str>,
+) -> Result<Value, String> {
+    let rows = notes::open_items_with_config(config, root, scope).map_err(err)?;
+    open_items_json(scope, rows)
 }
 
 /// The store's own rows as one JSON document.

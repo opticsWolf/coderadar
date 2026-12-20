@@ -1,21 +1,22 @@
 //! Typed Rust library API for CodeRadar.
 //!
-//! `Project::open(root, config)` opens a project; every shared operation is a
-//! method on `Project`. Every parameter and row type derives `Serialize` and
-//! `Deserialize`, so an RPC layer can put these types straight on the wire.
-//! Rows wrap the exact JSON values the CLI, MCP and Python front ends produce
-//! (preserving key order and `schema_version`).
+//! `Project::open(root, config)` opens a project and owns a per-project
+//! engine; every shared operation is a method on `Project`. Every parameter
+//! and row type derives `Serialize` and `Deserialize`, so an RPC layer can
+//! put these types straight on the wire. Rows wrap the exact JSON values the
+//! CLI, MCP and Python front ends produce (preserving key order and
+//! `schema_version`).
 //!
-//! Reads run concurrently. Mutations and reindexes take a per-project lock
-//! keyed by the project's canonical root, serializing writes to one project
-//! without blocking concurrent reads.
+//! Reads capture one published generation and run concurrently across roots
+//! and during a same-root reindex. Writers build privately and publish once
+//! under a per-root write permit.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
+use core_indexer::engine::{Engine, Generation};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// One API result row (or report object), carrying the JSON shape emitted by
 /// the existing front ends. Serializes transparently as that JSON value.
@@ -88,35 +89,20 @@ impl Default for ProjectConfig {
     }
 }
 
-fn engine_gate() -> &'static RwLock<()> {
-    static ENGINE_GATE: OnceLock<RwLock<()>> = OnceLock::new();
-    ENGINE_GATE.get_or_init(|| RwLock::new(()))
-}
-
-fn project_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn canonical_root(path: &Path) -> PathBuf {
-    let stripped = core_indexer::fs::strip_verbatim_prefix(path.to_path_buf());
-    std::fs::canonicalize(&stripped).unwrap_or(stripped)
+    core_indexer::engine::canonical_root(path)
 }
 
 fn same_root(left: &Path, right: &Path) -> bool {
-    canonical_root(left) == canonical_root(right)
-}
-
-fn project_lock(root: &Path) -> Arc<Mutex<()>> {
-    let key = canonical_root(root);
-    let mut map = project_locks()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    core_indexer::engine::root_key(left) == core_indexer::engine::root_key(right)
 }
 
 fn lock_error(what: &str) -> String {
     format!("EngineError: {what} lock poisoned")
+}
+
+fn no_graph_error() -> String {
+    "RuntimeError: No graph loaded — run coderadar init first".to_string()
 }
 
 fn load_project_root(root: &Path, config: &ProjectConfig) -> Result<(), String> {
@@ -146,79 +132,31 @@ fn load_project_root(root: &Path, config: &ProjectConfig) -> Result<(), String> 
     Ok(())
 }
 
-/// Ensure the process engine holds `root` (switching if needed), then run `f`
-/// while holding the shared engine gate so another project cannot swap the
-/// active graph underneath `f`. Calls on the same project keep the read gate
-/// and run concurrently.
-fn with_engine<T>(root: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    loop {
-        let gate = engine_gate();
-        {
-            let _read = gate.read().map_err(|_| lock_error("engine"))?;
-            let active = crate::state::root()
-                .as_deref()
-                .is_some_and(|active| same_root(active, root))
-                && crate::state::projection().is_some();
-            if active {
-                return f();
-            }
-        }
-        {
-            let _write = gate.write().map_err(|_| lock_error("engine"))?;
-            let active = crate::state::root()
-                .as_deref()
-                .is_some_and(|active| same_root(active, root))
-                && crate::state::projection().is_some();
-            if !active {
-                crate::state::load(root)?;
-            }
-        }
-    }
+#[derive(Clone)]
+enum Target {
+    Owned(Arc<Engine>),
+    Attached(PathBuf),
 }
 
-/// Run `f` under the shared engine gate without loading or switching the
-/// active project (front-end attached handles).
-fn with_engine_attached<T>(
-    _root: &Path,
-    f: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let gate = engine_gate();
-    let _read = gate.read().map_err(|_| lock_error("engine"))?;
-    f()
-}
-
-/// Like [`with_engine`], but takes the exclusive engine gate for the whole
-/// operation (reindex / project switch).
-fn with_engine_exclusive<T>(
-    root: &Path,
-    f: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let gate = engine_gate();
-    let _write = gate.write().map_err(|_| lock_error("engine"))?;
-    let active = crate::state::root()
-        .as_deref()
-        .is_some_and(|active| same_root(active, root))
-        && crate::state::projection().is_some();
-    if !active {
-        crate::state::load(root)?;
-    }
-    f()
+enum Captured {
+    Owned {
+        engine: Arc<Engine>,
+        generation: Arc<Generation>,
+    },
+    Attached,
 }
 
 /// An opened CodeRadar project. `Project` is `Send + Sync`: share it across
 /// threads (usually behind an `Arc`).
 pub struct Project {
-    root: RwLock<PathBuf>,
+    target: RwLock<Target>,
     config: ProjectConfig,
-    write_lock: RwLock<Arc<Mutex<()>>>,
-    /// `false` for front-end handles cached against the already-loaded
-    /// process state: never load or swap the engine behind their back.
-    auto_load: bool,
 }
 
 impl Project {
     /// Open `root` with `config`, activating its configuration and (by
-    /// default) building or refreshing the disposable index.
+    /// default) building or refreshing the disposable index. Matching
+    /// effective configurations reuse the resident engine for the root.
     pub fn open(root: impl AsRef<Path>, config: ProjectConfig) -> Result<Project, String> {
         let raw = root.as_ref();
         if !raw.is_dir() {
@@ -234,83 +172,97 @@ impl Project {
         {
             config.config_file = Some(root.join(file));
         }
-        let gate = engine_gate();
-        let _write = gate.write().map_err(|_| lock_error("engine"))?;
-        load_project_root(&root, &config)?;
-        let lock = project_lock(&root);
+        let engine = Engine::open(&root, config.config_file.as_deref(), config.ensure_index)?;
         Ok(Project {
-            root: RwLock::new(root),
+            target: RwLock::new(Target::Owned(engine)),
             config,
-            write_lock: RwLock::new(lock),
-            auto_load: true,
         })
     }
 
     /// Attach to the process's already-loaded state for `root` (used by the
     /// CLI, MCP and Python front ends that keep their own load lifecycle).
     /// Calls never load a graph; port errors such as `NoIndex` still surface
-    /// exactly as before.
+    /// exactly as before. Attached handles read through the default adapter.
     #[cfg_attr(
         not(any(feature = "python", feature = "mcp", feature = "cli")),
         allow(dead_code)
     )]
     pub(crate) fn attached(root: &Path) -> Project {
-        let root = root.to_path_buf();
-        let lock = project_lock(&root);
         Project {
-            root: RwLock::new(root),
+            target: RwLock::new(Target::Attached(root.to_path_buf())),
             config: ProjectConfig {
                 config_file: None,
                 ensure_index: false,
             },
-            write_lock: RwLock::new(lock),
-            auto_load: false,
         }
     }
 
     /// The canonical project root this handle currently points at.
     pub fn root(&self) -> PathBuf {
-        self.root
+        match &*self
+            .target
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn lock_handle(&self) -> Arc<Mutex<()>> {
-        Arc::clone(
-            &self
-                .write_lock
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn read<T>(&self, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-        let root = self.root();
-        if self.auto_load {
-            with_engine(&root, || f(&root))
-        } else {
-            with_engine_attached(&root, || f(&root))
+        {
+            Target::Owned(engine) => engine.root().to_path_buf(),
+            Target::Attached(root) => root.clone(),
         }
     }
 
-    fn mutate<T>(&self, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-        let root = self.root();
-        let lock = self.lock_handle();
-        let _guard = lock.lock().map_err(|_| lock_error("project mutation"))?;
-        if self.auto_load {
-            with_engine(&root, || f(&root))
-        } else {
-            with_engine_attached(&root, || f(&root))
+    pub(crate) fn engine_arc(&self) -> Option<Arc<Engine>> {
+        match &*self
+            .target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Target::Owned(engine) => Some(Arc::clone(engine)),
+            Target::Attached(_) => None,
         }
+    }
+
+    fn capture(&self) -> Result<Captured, String> {
+        let target = self
+            .target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match target {
+            Target::Owned(engine) => {
+                let generation = engine.capture().ok_or_else(no_graph_error)?;
+                Ok(Captured::Owned { engine, generation })
+            }
+            Target::Attached(_) => Ok(Captured::Attached),
+        }
+    }
+
+    fn read<T>(
+        &self,
+        f: impl FnOnce(&crate::port::PortCtx) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let ctx = match self.capture()? {
+            Captured::Owned { generation, .. } => {
+                crate::port::PortCtx::from_generation(&generation)
+            }
+            Captured::Attached => crate::port::PortCtx::default_adapter(),
+        };
+        crate::test_hooks::read_hook(&ctx.root);
+        f(&ctx)
+    }
+
+    fn attached_write<T>(&self, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+        let root = self.root();
+        let permit = core_indexer::engine::write_permit_for(&root);
+        let _guard = permit.lock();
+        f(&root)
     }
 
     // ── Shared read operations ───────────────────────────────────────────
 
     /// Explore the code graph for symbols or a question.
     pub fn explore(&self, params: ExploreParams) -> Result<Row, String> {
-        self.read(|_| {
-            crate::port::explore(
+        self.read(|ctx| {
+            crate::port::explore_ctx(
+                ctx,
                 params.query,
                 params.symbols,
                 params.direction,
@@ -322,89 +274,126 @@ impl Project {
 
     /// Full details for one entity.
     pub fn node(&self, params: NodeParams) -> Result<Row, String> {
-        self.read(|_| crate::port::node(params.entity_id, params.include_neighbors))
+        self.read(|ctx| crate::port::node_ctx(ctx, params.entity_id, params.include_neighbors))
             .map(row)
     }
 
     /// Keyword search over symbols.
     pub fn search(&self, params: SearchParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::search(params.query, params.kind, params.top_k))
+        self.read(|ctx| crate::port::search_ctx(ctx, params.query, params.kind, params.top_k))
             .map(rows)
     }
 
     /// Blast radius of an entity (transitive callers).
     pub fn affected(&self, params: AffectedParams) -> Result<Row, String> {
-        self.read(|_| crate::port::affected(params.entity_id, params.max_depth))
+        self.read(|ctx| crate::port::affected_ctx(ctx, params.entity_id, params.max_depth))
             .map(row)
     }
 
     /// Resolve a name against indexed entities.
     pub fn resolve(&self, params: ResolveParams) -> Result<Row, String> {
-        self.read(|_| crate::port::resolve(params.name, params.limit))
+        self.read(|ctx| crate::port::resolve_ctx(ctx, params.name, params.limit))
             .map(row)
     }
 
     /// Run a structured query.
     pub fn query(&self, params: QueryParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::query(params.query)).map(rows)
+        self.read(|ctx| crate::port::query_ctx(ctx, params.query))
+            .map(rows)
     }
 
     /// Semantic (embedding) search.
     pub fn search_similar(&self, params: SearchSimilarParams) -> Result<Vec<Row>, String> {
         let query = serde_json::to_value(params.query)
             .map_err(|error| format!("InvalidRequest: {error}"))?;
-        self.read(|_| crate::port::search_similar_op(query, params.top_k))
-            .map(|value| rows(value.as_array().cloned().unwrap_or_default()))
+        match self.capture()? {
+            Captured::Owned { engine, generation } => {
+                let ctx = crate::port::PortCtx::from_generation(&generation);
+                crate::port::search_similar_engine(&engine, &ctx, query, params.top_k)
+                    .map(|value| rows(value.as_array().cloned().unwrap_or_default()))
+            }
+            Captured::Attached => crate::port::search_similar_op(query, params.top_k)
+                .map(|value| rows(value.as_array().cloned().unwrap_or_default())),
+        }
     }
 
     /// Hybrid keyword + vector search.
     pub fn search_hybrid(&self, params: SearchHybridParams) -> Result<Vec<Row>, String> {
         let query = serde_json::to_value(params.query)
             .map_err(|error| format!("InvalidRequest: {error}"))?;
-        self.read(|_| crate::port::search_hybrid_op(query, params.top_k, params.query_text))
-            .map(|value| rows(value.as_array().cloned().unwrap_or_default()))
+        match self.capture()? {
+            Captured::Owned { engine, generation } => crate::port::search_hybrid_engine(
+                &engine,
+                &generation,
+                query,
+                params.top_k,
+                params.query_text,
+            )
+            .map(|value| rows(value.as_array().cloned().unwrap_or_default())),
+            Captured::Attached => {
+                crate::port::search_hybrid_op(query, params.top_k, params.query_text)
+                    .map(|value| rows(value.as_array().cloned().unwrap_or_default()))
+            }
+        }
     }
 
     /// Compute and store embeddings for the indexed entities.
     pub fn compute_embeddings(&self, params: ComputeEmbeddingsParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::compute_embeddings_op(
-                params.model_name,
-                params.batch_size,
-                params.recompute,
-            )
-        })
-        .map(row)
+        match self.capture()? {
+            Captured::Owned { engine, .. } => engine
+                .compute_embeddings(params.model_name, params.batch_size, params.recompute)
+                .map(row),
+            Captured::Attached => self
+                .attached_write(|_| {
+                    crate::port::compute_embeddings_op(
+                        params.model_name,
+                        params.batch_size,
+                        params.recompute,
+                    )
+                })
+                .map(row),
+        }
     }
 
     /// Children of a module.
     pub fn module_children(&self, params: ModuleChildrenParams) -> Result<Row, String> {
-        self.read(|_| crate::port::module_children(params.module_id))
+        self.read(|ctx| crate::port::module_children_ctx(ctx, params.module_id))
             .map(row)
     }
 
     /// Direct callers of an entity.
     pub fn callers(&self, params: CallersParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::callers(params.entity_id))
-            .map(rows)
+        self.read(|ctx| {
+            let snap = ctx.snap.clone().ok_or_else(|| {
+                "RuntimeError: No graph loaded — run coderadar init first".to_string()
+            })?;
+            Ok(core_indexer::api::callers(&snap, &params.entity_id))
+        })
+        .map(rows)
     }
 
     /// Direct callees of an entity.
     pub fn callees(&self, params: CalleesParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::callees(params.entity_id))
-            .map(rows)
+        self.read(|ctx| {
+            let snap = ctx.snap.clone().ok_or_else(|| {
+                "RuntimeError: No graph loaded — run coderadar init first".to_string()
+            })?;
+            Ok(core_indexer::api::callees(&snap, &params.entity_id))
+        })
+        .map(rows)
     }
 
     /// Unresolved calls and ambiguous bases.
     pub fn diagnose(&self, params: DiagnoseParams) -> Result<Row, String> {
-        self.read(|_| crate::port::diagnose(params.unresolved, params.low_confidence))
+        self.read(|ctx| crate::port::diagnose_ctx(ctx, params.unresolved, params.low_confidence))
             .map(row)
     }
 
     /// Entity lookup as of a point in history.
     pub fn as_of(&self, params: AsOfParams) -> Result<Row, String> {
-        self.read(|_| {
-            crate::port::as_of(
+        self.read(|ctx| {
+            crate::port::as_of_ctx(
+                ctx,
                 params.timestamp,
                 params.query,
                 params.symbols,
@@ -420,8 +409,9 @@ impl Project {
 
     /// Changes between two timestamps.
     pub fn changes_between(&self, params: ChangesBetweenParams) -> Result<Row, String> {
-        self.read(|_| {
-            crate::port::changes_between(
+        self.read(|ctx| {
+            crate::port::changes_between_ctx(
+                ctx,
                 params.t1,
                 params.t2,
                 params.scope,
@@ -435,38 +425,61 @@ impl Project {
 
     /// Annotations on a target concept.
     pub fn annotations_on(&self, params: AnnotationsOnParams) -> Result<Row, String> {
-        self.read(|_| crate::annotations_ops::annotations_on(&params.target))
-            .map(row)
+        self.read(|ctx| {
+            crate::annotations_ops::annotations_on_in(
+                &ctx.config.okfgraph,
+                &ctx.root,
+                &params.target,
+            )
+        })
+        .map(row)
     }
 
     /// Comments on a target concept.
     pub fn comments_on(&self, params: CommentsOnParams) -> Result<Row, String> {
-        self.read(|_| crate::annotations_ops::comments_on(&params.target))
-            .map(row)
+        self.read(|ctx| {
+            crate::annotations_ops::comments_on_in(&ctx.config.okfgraph, &ctx.root, &params.target)
+        })
+        .map(row)
     }
 
     /// Version history of one annotation.
     pub fn annotation_history(&self, params: AnnotationHistoryParams) -> Result<Row, String> {
-        self.read(|_| crate::annotations_ops::annotation_history(&params.id))
-            .map(row)
+        self.read(|ctx| {
+            crate::annotations_ops::annotation_history_in(
+                &ctx.config.okfgraph,
+                &ctx.root,
+                &params.id,
+            )
+        })
+        .map(row)
     }
 
     /// Version history of one comment.
     pub fn comment_history(&self, params: CommentHistoryParams) -> Result<Row, String> {
-        self.read(|_| crate::annotations_ops::comment_history(&params.id))
-            .map(row)
+        self.read(|ctx| {
+            crate::annotations_ops::comment_history_in(&ctx.config.okfgraph, &ctx.root, &params.id)
+        })
+        .map(row)
     }
 
     /// Unchecked annotation/comment task items.
     pub fn open_items(&self, params: OpenItemsParams) -> Result<Row, String> {
-        self.read(|_| crate::annotations_ops::open_items(params.scope.as_deref()))
-            .map(row)
+        self.read(|ctx| {
+            crate::annotations_ops::open_items_in(
+                &ctx.config.okfgraph,
+                &ctx.root,
+                params.scope.as_deref(),
+            )
+        })
+        .map(row)
     }
 
     /// Breadth-first traversal over call/import edges.
     pub fn traverse(&self, params: TraverseParams) -> Result<Row, String> {
-        self.read(|_| {
-            crate::port::traverse(
+        self.read(|ctx| {
+            crate::port::traverse_ctx(
+                ctx,
                 params.entity_id,
                 params.direction,
                 params.edge_kinds,
@@ -478,14 +491,17 @@ impl Project {
 
     /// Code smell findings.
     pub fn get_smells(&self, params: GetSmellsParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::get_smells(params.entity_id, params.rule_id, params.strictness))
-            .map(rows)
+        self.read(|ctx| {
+            crate::port::get_smells_ctx(ctx, params.entity_id, params.rule_id, params.strictness)
+        })
+        .map(rows)
     }
 
     /// Dead-code findings.
     pub fn dead_code(&self, params: DeadCodeParams) -> Result<Vec<Row>, String> {
-        self.read(|_| {
-            crate::port::dead_code(
+        self.read(|ctx| {
+            crate::port::dead_code_ctx(
+                ctx,
                 params.min_confidence,
                 params.include_test_reachable,
                 params.max_findings,
@@ -496,68 +512,105 @@ impl Project {
 
     /// Clone groups.
     pub fn find_clones(&self, params: FindClonesParams) -> Result<Vec<Row>, String> {
-        self.read(|_| {
-            crate::port::find_clones(params.min_lines, params.min_similarity, params.max_groups)
+        self.read(|ctx| {
+            crate::port::find_clones_ctx(
+                ctx,
+                params.min_lines,
+                params.min_similarity,
+                params.max_groups,
+            )
         })
         .map(rows)
     }
 
     /// Scaffolding debt (and optional secrets).
     pub fn find_scaffolding(&self, params: FindScaffoldingParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::find_scaffolding(params.include_secrets, params.max_findings))
-            .map(rows)
+        self.read(|ctx| {
+            crate::port::find_scaffolding_ctx(ctx, params.include_secrets, params.max_findings)
+        })
+        .map(rows)
     }
 
     // ── Shared mutations ─────────────────────────────────────────────────
 
     /// Replace one function/method body (plan or apply).
     pub fn replace_body(&self, params: ReplaceBodyParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::replace_body_session(
+        match self.capture()? {
+            Captured::Owned { engine, .. } => crate::port::replace_body_engine(
+                &engine,
                 params.entity_id,
                 params.new_body,
                 params.expected_hash,
                 params.dry_run,
-                None,
                 params.session_id.as_deref(),
-            )
-        })
+            ),
+            Captured::Attached => self.attached_write(|_| {
+                crate::port::replace_body_session(
+                    params.entity_id,
+                    params.new_body,
+                    params.expected_hash,
+                    params.dry_run,
+                    None,
+                    params.session_id.as_deref(),
+                )
+            }),
+        }
         .map(row)
     }
 
     /// Update one function/method signature (plan or apply).
     pub fn update_signature(&self, params: UpdateSignatureParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::update_signature_session(
+        match self.capture()? {
+            Captured::Owned { engine, .. } => crate::port::update_signature_engine(
+                &engine,
                 params.entity_id,
                 params.new_signature,
                 params.inject_defaults,
                 params.dry_run,
-                None,
                 params.session_id.as_deref(),
-            )
-        })
+            ),
+            Captured::Attached => self.attached_write(|_| {
+                crate::port::update_signature_session(
+                    params.entity_id,
+                    params.new_signature,
+                    params.inject_defaults,
+                    params.dry_run,
+                    None,
+                    params.session_id.as_deref(),
+                )
+            }),
+        }
         .map(row)
     }
 
     /// Rename one entity (plan or apply).
     pub fn rename(&self, params: RenameParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::rename_session(
+        match self.capture()? {
+            Captured::Owned { engine, .. } => crate::port::rename_engine(
+                &engine,
                 params.entity_id,
                 params.new_name,
                 params.dry_run,
-                None,
                 params.session_id.as_deref(),
-            )
-        })
+            ),
+            Captured::Attached => self.attached_write(|_| {
+                crate::port::rename_session(
+                    params.entity_id,
+                    params.new_name,
+                    params.dry_run,
+                    None,
+                    params.session_id.as_deref(),
+                )
+            }),
+        }
         .map(row)
     }
 
     /// Create a new entity in a file (plan or apply).
     pub fn create_entity(&self, params: CreateEntityParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::create_entity_session(
+        match self.capture()? {
+            Captured::Owned { engine, .. } => crate::port::create_entity_engine(
+                &engine,
                 params.file_path,
                 params.language,
                 params.kind,
@@ -567,92 +620,193 @@ impl Project {
                 params.anchor,
                 params.signature,
                 params.dry_run,
-                None,
                 params.session_id.as_deref(),
-            )
-        })
+            ),
+            Captured::Attached => self.attached_write(|_| {
+                crate::port::create_entity_session(
+                    params.file_path,
+                    params.language,
+                    params.kind,
+                    params.name,
+                    params.body,
+                    params.decorators,
+                    params.anchor,
+                    params.signature,
+                    params.dry_run,
+                    None,
+                    params.session_id.as_deref(),
+                )
+            }),
+        }
         .map(row)
     }
 
     /// Rebuild or refresh this project's index.
     pub fn reindex(&self, params: ReindexParams) -> Result<Row, String> {
-        let root = self.root();
-        let lock = self.lock_handle();
-        let _guard = lock.lock().map_err(|_| lock_error("project mutation"))?;
-        if self.auto_load {
-            with_engine_exclusive(&root, || {
-                crate::port::reindex_with_op(&root, params.with_embeddings, params.full)
-            })
-            .map(row)
-        } else {
-            let gate = engine_gate();
-            let _write = gate.write().map_err(|_| lock_error("engine"))?;
-            crate::port::reindex_with_op(&root, params.with_embeddings, params.full).map(row)
+        match self.capture()? {
+            Captured::Owned { engine, .. } => {
+                let root = engine.root().to_path_buf();
+                engine.reindex_with_hook(params.with_embeddings, params.full, || {
+                    crate::test_hooks::reindex_hook(&root);
+                })
+            }
+            Captured::Attached => self.attached_write(|root| {
+                crate::port::reindex_with_op(root, params.with_embeddings, params.full)
+            }),
         }
+        .map(row)
     }
 
     /// Sync one file into the graph (or drop it when absent/deleted).
     pub fn update_file(&self, params: UpdateFileParams) -> Result<Row, String> {
-        self.mutate(|_| {
-            crate::port::update_file_session(
+        match self.capture()? {
+            Captured::Owned { engine, .. } => crate::port::update_file_engine(
+                &engine,
                 params.file_path,
                 params.content,
-                None,
                 params.session_id.as_deref(),
-            )
-        })
+            ),
+            Captured::Attached => self.attached_write(|_| {
+                crate::port::update_file_session(
+                    params.file_path,
+                    params.content,
+                    None,
+                    params.session_id.as_deref(),
+                )
+            }),
+        }
         .map(row)
     }
 
-    /// Switch this handle (and the process engine) to another project root.
+    /// Switch this handle to another project root and its engine.
     pub fn set_project(&self, params: SetProjectParams) -> Result<Row, String> {
-        let lock = self.lock_handle();
-        let _guard = lock.lock().map_err(|_| lock_error("project mutation"))?;
-        let gate = engine_gate();
-        let _write = gate.write().map_err(|_| lock_error("engine"))?;
-        let opened = core_indexer::api::open_project(&params.project_path, params.confirm, false)?;
-        if opened.get("source").and_then(Value::as_str) == Some("already") {
-            return Ok(Row(opened));
+        let selected = core_indexer::mcp_runtime::resolve_selector(&params.project_path)
+            .ok_or_else(|| {
+                format!(
+                    "InvalidRequest: `{}` names no readable directory, so no project can be              selected from it. Pass a directory (or any file inside one) and retry.",
+                    params.project_path
+                )
+            })?;
+        if !selected.confirmed() && !params.confirm {
+            return Err(format!(
+                "InvalidRequest: No `.coderadar/` or `.coderadar.toml` was found at or above              `{}`, so nothing confirms that directory as a project root. Run `coderadar init`              there if it should be one, or re-call with confirm=true to serve it anyway.",
+                selected.path.display()
+            ));
         }
-        let root_text = opened
-            .get("root")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| "EngineError: open_project returned no root".to_string())?;
-        let new_root = canonical_root(Path::new(&root_text));
-        let mut config = self.config.clone();
-        if let Some(file) = &config.config_file
-            && file.is_relative()
-        {
-            config.config_file = Some(new_root.join(file));
+        let marker = [".coderadar", ".coderadar.toml"]
+            .iter()
+            .find(|name| selected.path.join(name).exists())
+            .map(|name| name.to_string());
+        let new_root = canonical_root(&selected.path);
+        let target = self
+            .target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match &target {
+            Target::Attached(current) => {
+                let opened =
+                    core_indexer::api::open_project(&params.project_path, params.confirm, false)?;
+                if opened.get("source").and_then(Value::as_str) == Some("already") {
+                    return Ok(Row(opened));
+                }
+                let root_text = opened
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| "EngineError: open_project returned no root".to_string())?;
+                let new_root = canonical_root(Path::new(&root_text));
+                let mut config = self.config.clone();
+                if let Some(file) = &config.config_file
+                    && file.is_relative()
+                {
+                    config.config_file = Some(new_root.join(file));
+                }
+                load_project_root(&new_root, &config)?;
+                *self
+                    .target
+                    .write()
+                    .map_err(|_| lock_error("project target"))? = Target::Attached(new_root);
+                let _ = current;
+                Ok(Row(opened))
+            }
+            Target::Owned(engine) => {
+                if same_root(engine.root(), &new_root) {
+                    let stats = engine
+                        .capture()
+                        .map(|generation| core_indexer::api::stats(&generation.projection))
+                        .unwrap_or_else(|| json!({}));
+                    return Ok(Row(json!({
+                        "root": selected.path.to_string_lossy(),
+                        "marker": marker,
+                        "confirmed": selected.confirmed(),
+                        "source": "already",
+                        "config_ignored": [],
+                        "config_error": Value::Null,
+                        "stats": stats,
+                    })));
+                }
+                let mut config = self.config.clone();
+                if let Some(file) = &config.config_file
+                    && file.is_relative()
+                {
+                    config.config_file = Some(new_root.join(file));
+                }
+                let loaded = match &config.config_file {
+                    Some(file) => core_indexer::config_activation::load_file_config(file)?,
+                    None => core_indexer::config_activation::load_root_config(&new_root)?,
+                };
+                let new_engine = Engine::open(
+                    &new_root,
+                    config.config_file.as_deref(),
+                    config.ensure_index,
+                )?;
+                let stats = new_engine
+                    .capture()
+                    .map(|generation| core_indexer::api::stats(&generation.projection))
+                    .unwrap_or_else(|| json!({}));
+                *self
+                    .target
+                    .write()
+                    .map_err(|_| lock_error("project target"))? = Target::Owned(new_engine);
+                Ok(Row(json!({
+                    "root": selected.path.to_string_lossy(),
+                    "marker": marker,
+                    "confirmed": selected.confirmed(),
+                    "source": selected.source,
+                    "config_ignored": loaded.report_json.get("ignored").cloned().unwrap_or_else(|| json!([])),
+                    "config_error": loaded.error.clone().map(Value::String).unwrap_or(Value::Null),
+                    "stats": stats,
+                })))
+            }
         }
-        load_project_root(&new_root, &config)?;
-        *self.root.write().map_err(|_| lock_error("project root"))? = new_root.clone();
-        *self
-            .write_lock
-            .write()
-            .map_err(|_| lock_error("project mutation"))? = project_lock(&new_root);
-        Ok(Row(opened))
     }
 
     /// Index and store status for this project.
     pub fn status(&self, _params: StatusParams) -> Result<Row, String> {
-        self.read(|root| Ok(crate::state::status_value(root)))
-            .map(row)
+        match self.capture()? {
+            Captured::Owned { engine, .. } => Ok(Row(engine.status_value())),
+            Captured::Attached => {
+                let root = self.root();
+                Ok(Row(crate::state::status_value(&root)))
+            }
+        }
     }
 
     // ── Additional structural reports ────────────────────────────────────
 
     /// Call-edge strongly connected components (`file`, `function`, `type`).
     pub fn cycles(&self, params: CyclesParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::cycles(params.level, params.min_size))
+        self.read(|ctx| crate::port::cycles_ctx(ctx, params.level, params.min_size))
             .map(rows)
     }
 
     /// Function hubs and per-type coupling.
     pub fn coupling(&self, params: CouplingParams) -> Result<Vec<Row>, String> {
-        self.read(|_| crate::port::coupling(params.min_fanout, params.min_complexity, params.types))
-            .map(rows)
+        self.read(|ctx| {
+            crate::port::coupling_ctx(ctx, params.min_fanout, params.min_complexity, params.types)
+        })
+        .map(rows)
     }
 }
 

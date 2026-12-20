@@ -29,6 +29,9 @@ default = ["python", "embed", "cli", "mcp"]
 python = ["dep:pyo3", "core_indexer/python"]
 # In-process embeddings via embroider/ort.
 embed = ["core_indexer/embed"]
+# Notify watcher primitives from core_indexer (managed per-engine watchers
+# arrive in M4; this route keeps the service build pyo3-free).
+watcher = ["core_indexer/watcher"]
 # `coderadar` CLI binary (clap).
 cli = ["dep:clap"]
 # MCP stdio server layer.

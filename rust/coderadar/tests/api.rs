@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use coderadar::api::{
-    Project, ProjectConfig, QueryParams, SearchParams, StatusParams, UpdateFileParams,
+    CallersParams, ExploreParams, Project, ProjectConfig, QueryParams, ReindexParams, SearchParams,
+    SetProjectParams, StatusParams, UpdateFileParams,
 };
+use serde_json::json;
 
 fn write(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).expect("write fixture");
@@ -131,4 +133,511 @@ fn project_api_reads_concurrently_and_mutations_serialize() {
     );
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+// ── Multi-project engine acceptance (0.19) ─────────────────────────────────
+
+fn fresh_root(label: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "coderadar-engine-{label}-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos(),
+        n
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    root
+}
+
+fn canonical_plain(path: &std::path::Path) -> std::path::PathBuf {
+    let text = std::fs::canonicalize(path)
+        .expect("canonical")
+        .to_string_lossy()
+        .into_owned();
+    std::path::PathBuf::from(text.trim_start_matches(r"\\?\").to_string())
+}
+
+fn query_names(project: &Project) -> Vec<String> {
+    project
+        .query(QueryParams {
+            query: "functions select name".to_string(),
+        })
+        .expect("query functions")
+        .into_iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn wait_for<T: Send + 'static>(rx: std::sync::mpsc::Receiver<T>, label: &str) -> T {
+    rx.recv_timeout(std::time::Duration::from_secs(8))
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+#[test]
+fn two_warm_roots_alternate_without_reload() {
+    let a = fresh_root("alt-a");
+    let b = fresh_root("alt-b");
+    write(&a.join("mod.py"), "def alpha():\n    return 1\n");
+    write(&b.join("mod.py"), "def beta():\n    return 2\n");
+    let pa = Project::open(&a, ProjectConfig::default()).expect("open a");
+    let pb = Project::open(&b, ProjectConfig::default()).expect("open b");
+    let ida = coderadar::test_hooks::engine_identity(&pa).expect("engine a");
+    let idb = coderadar::test_hooks::engine_identity(&pb).expect("engine b");
+    assert_ne!(ida, idb);
+    let ga = coderadar::test_hooks::generation_identity(&pa).expect("generation a");
+    let gb = coderadar::test_hooks::generation_identity(&pb).expect("generation b");
+
+    for round in 0..4 {
+        let a_names = query_names(&pa);
+        assert!(
+            a_names.contains(&"alpha".to_string()),
+            "round {round}: {a_names:?}"
+        );
+        assert!(
+            !a_names.contains(&"beta".to_string()),
+            "round {round}: {a_names:?}"
+        );
+        let b_names = query_names(&pb);
+        assert!(
+            b_names.contains(&"beta".to_string()),
+            "round {round}: {b_names:?}"
+        );
+        assert!(
+            !b_names.contains(&"alpha".to_string()),
+            "round {round}: {b_names:?}"
+        );
+        let search = pb
+            .search(SearchParams {
+                query: "beta".to_string(),
+                ..Default::default()
+            })
+            .expect("search b");
+        assert!(!search.is_empty());
+    }
+    assert_eq!(
+        coderadar::test_hooks::generation_identity(&pa),
+        Some(ga),
+        "alternating reads must not reload A"
+    );
+    assert_eq!(
+        coderadar::test_hooks::generation_identity(&pb),
+        Some(gb),
+        "alternating reads must not reload B"
+    );
+    assert_eq!(coderadar::test_hooks::engine_identity(&pa), Some(ida));
+    assert_eq!(coderadar::test_hooks::engine_identity(&pb), Some(idb));
+    let _ = std::fs::remove_dir_all(a);
+    let _ = std::fs::remove_dir_all(b);
+}
+
+#[test]
+fn other_root_and_second_same_root_read_finish_while_read_is_parked() {
+    let a = fresh_root("park-a");
+    let b = fresh_root("park-b");
+    write(&a.join("mod.py"), "def alpha():\n    return 1\n");
+    write(&b.join("mod.py"), "def beta():\n    return 2\n");
+    let pa = Arc::new(Project::open(&a, ProjectConfig::default()).expect("open a"));
+    let pb = Arc::new(Project::open(&b, ProjectConfig::default()).expect("open b"));
+
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let first = Arc::new(AtomicBool::new(true));
+    let (first_c, parked_c, release_c) = (
+        Arc::clone(&first),
+        parked_tx.clone(),
+        Arc::clone(&release_rx),
+    );
+    coderadar::test_hooks::on_read(&a, move || {
+        if first_c.swap(false, Ordering::SeqCst) {
+            let _ = parked_c.send(());
+            let _ = release_c.lock().unwrap().recv();
+        }
+    });
+
+    let pa_parked = Arc::clone(&pa);
+    let parked = std::thread::spawn(move || query_names(&pa_parked));
+    wait_for(parked_rx, "A read parked");
+
+    // B finishes while A's read is parked.
+    let pb_read = Arc::clone(&pb);
+    let (b_tx, b_rx) = std::sync::mpsc::channel();
+    let b_thread = std::thread::spawn(move || {
+        let _ = b_tx.send(query_names(&pb_read));
+    });
+    let b_names = wait_for(b_rx, "B read while A parked");
+    assert!(b_names.contains(&"beta".to_string()), "{b_names:?}");
+    b_thread.join().expect("B thread");
+
+    // A second read on the same root finishes while the first is parked.
+    let pa_read = Arc::clone(&pa);
+    let (a2_tx, a2_rx) = std::sync::mpsc::channel();
+    let a2_thread = std::thread::spawn(move || {
+        let _ = a2_tx.send(query_names(&pa_read));
+    });
+    let a_names = wait_for(a2_rx, "second A read while first parked");
+    assert!(a_names.contains(&"alpha".to_string()), "{a_names:?}");
+    a2_thread.join().expect("A2 thread");
+
+    release_tx.send(()).expect("release parked A read");
+    let first_names = parked.join().expect("parked A thread");
+    assert!(
+        first_names.contains(&"alpha".to_string()),
+        "{first_names:?}"
+    );
+    coderadar::test_hooks::clear_root(&a);
+    let _ = std::fs::remove_dir_all(a);
+    let _ = std::fs::remove_dir_all(b);
+}
+
+#[test]
+fn same_root_read_finishes_during_parked_reindex_and_sees_old_generation() {
+    let root = fresh_root("reindex");
+    write(&root.join("mod.py"), "def alpha():\n    return 1\n");
+    let project = Arc::new(Project::open(&root, ProjectConfig::default()).expect("open"));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let release_c = Arc::clone(&release_rx);
+    coderadar::test_hooks::on_reindex_before_publish(&root, move || {
+        let _ = entered_tx.send(());
+        let _ = release_c.lock().unwrap().recv();
+    });
+
+    // Change disk before the reindex builds private state. The published
+    // generation stays old until the reindex publishes once.
+    write(
+        &root.join("mod.py"),
+        "def alpha():\n    return 1\n\n\ndef gamma():\n    return 3\n",
+    );
+    let reindex_project = Arc::clone(&project);
+    let reindex = std::thread::spawn(move || {
+        reindex_project
+            .reindex(ReindexParams {
+                with_embeddings: false,
+                full: true,
+            })
+            .expect("reindex")
+    });
+    wait_for(entered_rx, "reindex parked before publish");
+
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let read_project = Arc::clone(&project);
+    let reader = std::thread::spawn(move || {
+        let _ = read_tx.send(query_names(&read_project));
+    });
+    let during = wait_for(read_rx, "read during parked reindex");
+    assert!(during.contains(&"alpha".to_string()), "{during:?}");
+    assert!(
+        !during.contains(&"gamma".to_string()),
+        "read during reindex must see the old generation: {during:?}"
+    );
+    reader.join().expect("reader thread");
+
+    release_tx.send(()).expect("release reindex");
+    reindex.join().expect("reindex thread");
+    let after = query_names(&project);
+    assert!(after.contains(&"gamma".to_string()), "{after:?}");
+    coderadar::test_hooks::clear_root(&root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn set_project_switch_is_atomic_and_preserves_old_in_flight_reads() {
+    let a = fresh_root("switch-a");
+    let b = fresh_root("switch-b");
+    write(&a.join("mod.py"), "def alpha():\n    return 1\n");
+    write(&b.join("mod.py"), "def beta():\n    return 2\n");
+    let project = Arc::new(Project::open(&a, ProjectConfig::default()).expect("open a"));
+
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let first = Arc::new(AtomicBool::new(true));
+    let (first_c, parked_c, release_c) = (Arc::clone(&first), parked_tx, Arc::clone(&release_rx));
+    coderadar::test_hooks::on_read(&a, move || {
+        if first_c.swap(false, Ordering::SeqCst) {
+            let _ = parked_c.send(());
+            let _ = release_c.lock().unwrap().recv();
+        }
+    });
+    let old_read_project = Arc::clone(&project);
+    let old_read = std::thread::spawn(move || query_names(&old_read_project));
+    wait_for(parked_rx, "old A read parked");
+
+    let report = project
+        .set_project(SetProjectParams {
+            project_path: b.to_string_lossy().into_owned(),
+            confirm: true,
+        })
+        .expect("switch to B");
+    let expected_b = b.canonicalize().unwrap().to_string_lossy().into_owned();
+    let expected_b = expected_b.trim_start_matches(r"\\?\").to_string();
+    assert_eq!(report["root"], json!(expected_b));
+    assert_eq!(project.root(), canonical_plain(&b));
+    let after = query_names(&project);
+    assert!(after.contains(&"beta".to_string()), "{after:?}");
+    assert!(!after.contains(&"alpha".to_string()), "{after:?}");
+
+    // Failed switch keeps the new target untouched.
+    let failed = project.set_project(SetProjectParams {
+        project_path: "\0".to_string(),
+        confirm: true,
+    });
+    assert!(failed.is_err());
+    assert_eq!(project.root(), canonical_plain(&b));
+    assert!(query_names(&project).contains(&"beta".to_string()));
+
+    // The in-flight read retained its original target/generation.
+    release_tx.send(()).expect("release old read");
+    let old_names = old_read.join().expect("old read thread");
+    assert!(old_names.contains(&"alpha".to_string()), "{old_names:?}");
+    assert!(!old_names.contains(&"beta".to_string()), "{old_names:?}");
+    coderadar::test_hooks::clear_root(&a);
+    let _ = std::fs::remove_dir_all(a);
+    let _ = std::fs::remove_dir_all(b);
+}
+
+#[cfg(windows)]
+fn windows_alias(root: &std::path::Path) -> std::path::PathBuf {
+    let canon = std::fs::canonicalize(root).expect("canonical alias root");
+    let text = canon.to_string_lossy().to_string();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    std::path::PathBuf::from(format!(r"\\?\{}", stripped.to_uppercase()))
+}
+
+#[test]
+fn same_root_reuse_conflicting_config_shares_write_permit_and_windows_alias() {
+    let root = fresh_root("reuse");
+    std::fs::create_dir_all(root.join(".coderadar")).expect("marker dir");
+    write(&root.join("mod.py"), "def alpha():\n    return 1\n");
+    write(&root.join("skip.py"), "def skipped():\n    return 2\n");
+    let alt = root.join("alt.toml");
+    write(&alt, "[project]\nexclude = [\"skip.py\"]\n");
+
+    let p1 = Project::open(&root, ProjectConfig::default()).expect("open p1");
+    let p2 = Project::open(&root, ProjectConfig::default()).expect("open p2");
+    assert_eq!(
+        coderadar::test_hooks::engine_identity(&p1),
+        coderadar::test_hooks::engine_identity(&p2),
+        "matching config reuses the resident engine"
+    );
+    let p3 = Project::open(
+        &root,
+        ProjectConfig {
+            config_file: Some(alt.clone()),
+            ensure_index: true,
+        },
+    )
+    .expect("open p3 alt config");
+    assert_ne!(
+        coderadar::test_hooks::engine_identity(&p1),
+        coderadar::test_hooks::engine_identity(&p3),
+        "a different effective config gets its own engine"
+    );
+    assert!(query_names(&p1).contains(&"skipped".to_string()));
+    assert!(!query_names(&p3).contains(&"skipped".to_string()));
+
+    // Windows alias (verbatim + case) resolves to the same resident engine.
+    #[cfg(windows)]
+    {
+        let alias = windows_alias(&root);
+        let p_alias = Project::open(&alias, ProjectConfig::default()).expect("open alias");
+        assert_eq!(
+            coderadar::test_hooks::engine_identity(&p1),
+            coderadar::test_hooks::engine_identity(&p_alias),
+            "Windows alias must reuse the canonical-root engine"
+        );
+    }
+
+    // Different engines for one root share the root write permit: a parked
+    // reindex on p1 blocks a write on p3 until it finishes.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let release_c = Arc::clone(&release_rx);
+    coderadar::test_hooks::on_reindex_before_publish(&root, move || {
+        let _ = entered_tx.send(());
+        let _ = release_c.lock().unwrap().recv();
+    });
+    let p1_reindex = Arc::new(p1);
+    let p3_write = Arc::new(p3);
+    let r_project = Arc::clone(&p1_reindex);
+    let reindex = std::thread::spawn(move || {
+        r_project
+            .reindex(ReindexParams {
+                with_embeddings: false,
+                full: true,
+            })
+            .expect("p1 reindex")
+    });
+    wait_for(entered_rx, "p1 reindex parked");
+    let (write_tx, write_rx) = std::sync::mpsc::channel();
+    let w_project = Arc::clone(&p3_write);
+    let writer = std::thread::spawn(move || {
+        let result = w_project.update_file(UpdateFileParams {
+            file_path: "mod.py".to_string(),
+            content: Some("def alpha():\n    return 9\n".to_string()),
+            session_id: None,
+        });
+        let _ = write_tx.send(result.is_ok());
+    });
+    assert!(
+        write_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .is_err(),
+        "same-root write must wait for the root permit held by reindex"
+    );
+    release_tx.send(()).expect("release reindex");
+    reindex.join().expect("reindex thread");
+    assert!(wait_for(write_rx, "p3 write after permit release"));
+    writer.join().expect("writer thread");
+    coderadar::test_hooks::clear_root(&root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn alternate_config_file_exclusions_and_cache_invalidation_with_two_roots() {
+    let a = fresh_root("cfg-a");
+    let b = fresh_root("cfg-b");
+    std::fs::create_dir_all(a.join(".coderadar")).expect("marker a");
+    std::fs::create_dir_all(b.join(".coderadar")).expect("marker b");
+    write(&a.join("alpha.py"), "def alpha_fn():\n    return 1\n");
+    write(&a.join("beta.py"), "def beta_fn():\n    return 2\n");
+    write(&a.join("gamma.py"), "def gamma_fn():\n    return 3\n");
+    write(&b.join("alpha.py"), "def alpha_b():\n    return 4\n");
+    write(&b.join("beta.py"), "def beta_b():\n    return 5\n");
+    write(
+        &a.join("config.toml"),
+        "[project]\nexclude = [\"beta.py\"]\n",
+    );
+    write(
+        &b.join("config.toml"),
+        "[project]\nexclude = [\"alpha.py\"]\n",
+    );
+
+    let pa = Project::open(
+        &a,
+        ProjectConfig {
+            config_file: Some(std::path::PathBuf::from("config.toml")),
+            ensure_index: true,
+        },
+    )
+    .expect("open a alt relative config");
+    let pb = Project::open(
+        &b,
+        ProjectConfig {
+            config_file: Some(b.join("config.toml")),
+            ensure_index: true,
+        },
+    )
+    .expect("open b alt config");
+    let a_names = query_names(&pa);
+    assert!(a_names.contains(&"alpha_fn".to_string()), "{a_names:?}");
+    assert!(a_names.contains(&"gamma_fn".to_string()), "{a_names:?}");
+    assert!(!a_names.contains(&"beta_fn".to_string()), "{a_names:?}");
+    let b_names = query_names(&pb);
+    assert!(b_names.contains(&"beta_b".to_string()), "{b_names:?}");
+    assert!(!b_names.contains(&"alpha_b".to_string()), "{b_names:?}");
+    assert!(a.join(".coderadar/cache/graph.bin").is_file());
+    assert!(b.join(".coderadar/cache/graph.bin").is_file());
+
+    // Changing A's alternate config invalidates A's cache (new fingerprint,
+    // new engine) without touching B's generation.
+    let b_before = coderadar::test_hooks::generation_identity(&pb);
+    write(
+        &a.join("config.toml"),
+        "[project]\nexclude = [\"beta.py\", \"alpha.py\"]\n",
+    );
+    let pa2 = Project::open(
+        &a,
+        ProjectConfig {
+            config_file: Some(std::path::PathBuf::from("config.toml")),
+            ensure_index: true,
+        },
+    )
+    .expect("reopen a changed config");
+    assert_ne!(
+        coderadar::test_hooks::engine_identity(&pa),
+        coderadar::test_hooks::engine_identity(&pa2)
+    );
+    let a2_names = query_names(&pa2);
+    assert!(a2_names.contains(&"gamma_fn".to_string()), "{a2_names:?}");
+    assert!(!a2_names.contains(&"alpha_fn".to_string()), "{a2_names:?}");
+    assert!(!a2_names.contains(&"beta_fn".to_string()), "{a2_names:?}");
+    assert_eq!(coderadar::test_hooks::generation_identity(&pb), b_before);
+    assert!(query_names(&pb).contains(&"beta_b".to_string()));
+    let _ = std::fs::remove_dir_all(a);
+    let _ = std::fs::remove_dir_all(b);
+}
+
+#[test]
+fn temporary_roots_keep_same_ids_sources_and_edges_local() {
+    let a = fresh_root("local-a");
+    let b = fresh_root("local-b");
+    write(
+        &a.join("a.py"),
+        "def shared():\n    return 1\n\n\ndef only_a():\n    return shared()\n",
+    );
+    write(
+        &b.join("a.py"),
+        "def shared():\n    return 2\n\n\ndef only_b():\n    return shared()\n",
+    );
+    let pa = Project::open(&a, ProjectConfig::default()).expect("open a");
+    let pb = Project::open(&b, ProjectConfig::default()).expect("open b");
+
+    let explore_a = pa
+        .explore(ExploreParams {
+            query: String::new(),
+            symbols: Some(vec!["shared".to_string()]),
+            direction: "upstream".to_string(),
+            max_files: 8,
+        })
+        .expect("explore a");
+    let source_a = explore_a["files"][0]["entities"][0]["source"]
+        .as_str()
+        .expect("source a");
+    assert!(source_a.contains("return 1"), "{source_a}");
+    let explore_b = pb
+        .explore(ExploreParams {
+            query: String::new(),
+            symbols: Some(vec!["shared".to_string()]),
+            direction: "upstream".to_string(),
+            max_files: 8,
+        })
+        .expect("explore b");
+    let source_b = explore_b["files"][0]["entities"][0]["source"]
+        .as_str()
+        .expect("source b");
+    assert!(source_b.contains("return 2"), "{source_b}");
+
+    let callers_a = pa
+        .callers(CallersParams {
+            entity_id: "a.py::shared".to_string(),
+        })
+        .expect("callers a");
+    let names_a: Vec<&str> = callers_a
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(names_a.contains(&"only_a"), "{names_a:?}");
+    assert!(!names_a.contains(&"only_b"), "{names_a:?}");
+    let callers_b = pb
+        .callers(CallersParams {
+            entity_id: "a.py::shared".to_string(),
+        })
+        .expect("callers b");
+    let names_b: Vec<&str> = callers_b
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(names_b.contains(&"only_b"), "{names_b:?}");
+    assert!(!names_b.contains(&"only_a"), "{names_b:?}");
+    let _ = std::fs::remove_dir_all(a);
+    let _ = std::fs::remove_dir_all(b);
 }

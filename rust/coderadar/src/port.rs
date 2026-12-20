@@ -14,8 +14,12 @@
 
 use fancy_regex::Regex;
 use serde_json::{Map, Value, json};
-use std::path::{Component, MAIN_SEPARATOR, Path};
-use std::sync::OnceLock;
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use core_indexer::engine::Generation;
+use core_indexer::graph::GraphConfig;
+use core_indexer::types::ProjectedGraph;
 
 const NO_GRAPH: &str = "RuntimeError: No graph loaded — run coderadar init first";
 const NO_INDEX: &str = "NoIndex: No graph loaded — run coderadar init first";
@@ -34,8 +38,56 @@ const SEARCH_KINDS: [&str; 7] = [
 // The first port step characterises the no-store behaviour; the CLI/MCP units
 // replace these with calls into `core_indexer`'s pure Rust API.
 
-fn backend_loaded() -> bool {
-    crate::state::projection().is_some()
+/// Explicit inputs for one read operation: a captured generation or the
+/// legacy default adapter snapshot. Never consults process state directly.
+#[derive(Clone)]
+pub(crate) struct PortCtx {
+    pub root: PathBuf,
+    pub snap: Option<Arc<ProjectedGraph>>,
+    pub config: Arc<GraphConfig>,
+    pub indexed_at: f64,
+}
+
+impl PortCtx {
+    pub(crate) fn from_generation(generation: &Generation) -> Self {
+        Self {
+            root: generation.root.clone(),
+            snap: Some(Arc::clone(&generation.projection)),
+            config: Arc::clone(&generation.config),
+            indexed_at: generation.indexed_at,
+        }
+    }
+
+    pub(crate) fn default_adapter() -> Self {
+        let root = crate::state::root()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let snap = crate::state::projection();
+        let config = core_indexer::api::active_config_arc();
+        let (_revision, indexed_at) = core_indexer::api::global_generation_meta();
+        Self {
+            root,
+            snap,
+            config,
+            indexed_at,
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.snap.is_some()
+    }
+
+    fn graph(&self) -> Result<Arc<ProjectedGraph>, String> {
+        self.snap.clone().ok_or_else(|| NO_GRAPH.to_string())
+    }
+
+    fn require_index(&self) -> Result<(), String> {
+        if self.loaded() {
+            Ok(())
+        } else {
+            Err(NO_INDEX.to_string())
+        }
+    }
 }
 
 /// The active project root, used to decide whether history reads go straight
@@ -55,36 +107,44 @@ pub fn git_history_project() -> Option<std::path::PathBuf> {
     Some(root)
 }
 
-fn graph() -> Result<std::sync::Arc<core_indexer::types::ProjectedGraph>, String> {
-    crate::state::projection().ok_or_else(|| NO_GRAPH.to_string())
+fn git_history_project_in(ctx: &PortCtx) -> Option<PathBuf> {
+    if !core_indexer::git_graph::is_git_root(&ctx.root) {
+        return None;
+    }
+    Some(ctx.root.clone())
 }
 
-fn backend_lookup(entity_id: &str) -> Result<Option<Value>, String> {
-    let snap = graph()?;
+fn graph(ctx: &PortCtx) -> Result<Arc<ProjectedGraph>, String> {
+    ctx.graph()
+}
+
+fn backend_lookup(ctx: &PortCtx, entity_id: &str) -> Result<Option<Value>, String> {
+    let snap = graph(ctx)?;
     Ok(core_indexer::api::lookup(&snap, entity_id))
 }
 
-fn backend_text_search(query: &str, top_k: i64, kind: Option<&str>) -> Result<Vec<Value>, String> {
-    let snap = graph()?;
+fn backend_text_search(
+    ctx: &PortCtx,
+    query: &str,
+    top_k: i64,
+    kind: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let snap = graph(ctx)?;
     core_indexer::api::search(&snap, query, top_k.clamp(0, 100) as usize, kind)
 }
 
-fn backend_callers(entity_id: &str) -> Result<Vec<Value>, String> {
-    let snap = graph()?;
+fn backend_callers(ctx: &PortCtx, entity_id: &str) -> Result<Vec<Value>, String> {
+    let snap = graph(ctx)?;
     Ok(core_indexer::api::callers(&snap, entity_id))
 }
 
-fn backend_callees(entity_id: &str) -> Result<Vec<Value>, String> {
-    let snap = graph()?;
+fn backend_callees(ctx: &PortCtx, entity_id: &str) -> Result<Vec<Value>, String> {
+    let snap = graph(ctx)?;
     Ok(core_indexer::api::callees(&snap, entity_id))
 }
 
-fn require_index() -> Result<(), String> {
-    if backend_loaded() {
-        Ok(())
-    } else {
-        Err(NO_INDEX.to_string())
-    }
+fn require_index(ctx: &PortCtx) -> Result<(), String> {
+    ctx.require_index()
 }
 
 fn not_found(entity_id: &str) -> String {
@@ -137,21 +197,24 @@ pub fn friendly_entity_id(entity_id: String) -> Result<String, String> {
 
 /// Port of `canonical_entity_id` (`py_agent/src/coderadar/ops.py:215`).
 pub fn canonical_entity_id(entity_id: String) -> Result<String, String> {
-    if backend_lookup(&entity_id)?.is_some() {
+    let ctx = PortCtx::default_adapter();
+    canonical_entity_id_ctx(&ctx, entity_id)
+}
+
+pub(crate) fn canonical_entity_id_ctx(ctx: &PortCtx, entity_id: String) -> Result<String, String> {
+    if backend_lookup(ctx, &entity_id)?.is_some() {
         return Ok(entity_id);
     }
 
     let mut candidates: Vec<String> = Vec::new();
     let path = Path::new(&entity_id);
     if path.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd = core_indexer::fs::strip_verbatim_prefix(cwd);
-            if let Some(rel) = pathdiff::diff_paths(path, &cwd) {
-                if !rel.is_absolute() && volume(&rel) == volume(path) {
-                    let rel = rel.to_string_lossy().to_string();
-                    candidates.push(format!(".{MAIN_SEPARATOR}{rel}"));
-                    candidates.push(rel);
-                }
+        let cwd = core_indexer::fs::strip_verbatim_prefix(ctx.root.clone());
+        if let Some(rel) = pathdiff::diff_paths(path, &cwd) {
+            if !rel.is_absolute() && volume(&rel) == volume(path) {
+                let rel = rel.to_string_lossy().to_string();
+                candidates.push(format!(".{MAIN_SEPARATOR}{rel}"));
+                candidates.push(rel);
             }
         }
     }
@@ -165,7 +228,7 @@ pub fn canonical_entity_id(entity_id: String) -> Result<String, String> {
     }
 
     for candidate in candidates {
-        if !candidate.is_empty() && backend_lookup(&candidate)?.is_some() {
+        if !candidate.is_empty() && backend_lookup(ctx, &candidate)?.is_some() {
             return Ok(candidate);
         }
     }
@@ -177,15 +240,20 @@ pub fn display_file(d: Value) -> Result<String, String> {
     core_indexer::render_support::display_file(&d)
 }
 
-fn find_entity_inner(entity_id: &str) -> Result<Option<Value>, String> {
-    let canonical = canonical_entity_id(entity_id.to_string())?;
-    if let Some(found) = backend_lookup(&canonical)? {
+fn find_entity_inner_ctx(ctx: &PortCtx, entity_id: &str) -> Result<Option<Value>, String> {
+    let canonical = canonical_entity_id_ctx(ctx, entity_id.to_string())?;
+    if let Some(found) = backend_lookup(ctx, &canonical)? {
         return Ok(Some(found));
     }
     // Rename-chain forwarding is a store-backed read; with no store the
     // Python original returns None here (it swallows ImportError/RuntimeError
     // around `rename_chain`).
     Ok(None)
+}
+
+fn find_entity_inner(entity_id: &str) -> Result<Option<Value>, String> {
+    let ctx = PortCtx::default_adapter();
+    find_entity_inner_ctx(&ctx, entity_id)
 }
 
 /// Port of `find_entity` (`py_agent/src/coderadar/ops.py:275`).
@@ -195,16 +263,27 @@ pub fn find_entity(entity_id: String) -> Result<Option<Value>, String> {
 
 /// Port of `callers` (`py_agent/src/coderadar/ops.py:339`).
 pub fn callers(entity_id: String) -> Result<Vec<Value>, String> {
-    backend_callers(&entity_id)
+    let ctx = PortCtx::default_adapter();
+    backend_callers(&ctx, &entity_id)
 }
 
 /// Port of `callees` (`py_agent/src/coderadar/ops.py:350`).
 pub fn callees(entity_id: String) -> Result<Vec<Value>, String> {
-    backend_callees(&entity_id)
+    let ctx = PortCtx::default_adapter();
+    backend_callees(&ctx, &entity_id)
 }
 
 /// Port of `suggest_entities` (`py_agent/src/coderadar/ops.py:359`).
 pub fn suggest_entities(entity_id: String, limit: i64) -> Result<Vec<Value>, String> {
+    let ctx = PortCtx::default_adapter();
+    suggest_entities_ctx(&ctx, entity_id, limit)
+}
+
+fn suggest_entities_ctx(
+    ctx: &PortCtx,
+    entity_id: String,
+    limit: i64,
+) -> Result<Vec<Value>, String> {
     let hint = entity_id
         .rsplit_once("::")
         .map_or(entity_id.as_str(), |(_, tail)| tail)
@@ -224,7 +303,7 @@ pub fn suggest_entities(entity_id: String, limit: i64) -> Result<Vec<Value>, Str
     }
     for length in (3..=hint.chars().count()).rev() {
         let probe: String = hint.chars().take(length).collect();
-        let hits: Vec<Value> = backend_text_search(&probe, 5, None)?
+        let hits: Vec<Value> = backend_text_search(ctx, &probe, 5, None)?
             .into_iter()
             .filter(|hit| {
                 hit.get("name").is_some_and(truthy)
@@ -241,7 +320,17 @@ pub fn suggest_entities(entity_id: String, limit: i64) -> Result<Vec<Value>, Str
 
 /// Port of `search` (`py_agent/src/coderadar/ops.py:392`).
 pub fn search(query: String, kind: Option<String>, top_k: i64) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    search_ctx(&ctx, query, kind, top_k)
+}
+
+pub(crate) fn search_ctx(
+    ctx: &PortCtx,
+    query: String,
+    kind: Option<String>,
+    top_k: i64,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     if query.trim().is_empty() {
         return Err("InvalidRequest: Please provide a query to search for.".to_string());
     }
@@ -256,20 +345,30 @@ pub fn search(query: String, kind: Option<String>, top_k: i64) -> Result<Vec<Val
     if top_k < 0 {
         return Err("EngineError: can't convert negative int to unsigned".to_string());
     }
-    let hits = backend_text_search(&query, top_k.min(20), kind.as_deref())?;
+    let hits = backend_text_search(ctx, &query, top_k.min(20), kind.as_deref())?;
     let take = top_k.clamp(0, i64::MAX) as usize;
     let mut rows: Vec<Value> = hits.into_iter().take(take).collect();
-    core_indexer::okf::enrich::enrich_rows(&mut rows);
+    core_indexer::okf::enrich::enrich_rows_with_config(&mut rows, &ctx.config.okfgraph, &ctx.root);
     Ok(rows)
 }
 
 /// Port of `search_symbols` (`py_agent/src/coderadar/ops.py:414`).
 pub fn search_symbols(query: String, top_k: i64, raw: bool) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    search_symbols_ctx(&ctx, query, top_k, raw)
+}
+
+fn search_symbols_ctx(
+    ctx: &PortCtx,
+    query: String,
+    top_k: i64,
+    raw: bool,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     let top_k = top_k.clamp(1, 50) as usize;
     let hits = core_indexer::lexical::LexicalIndex::build(&snap).search(&query, top_k, raw);
     Ok(hits
@@ -278,23 +377,32 @@ pub fn search_symbols(query: String, top_k: i64, raw: bool) -> Result<Vec<Value>
         .collect())
 }
 
-fn entity_or_raise(entity_id: &str) -> Result<Value, String> {
-    find_entity_inner(entity_id)?.ok_or_else(|| not_found(entity_id))
+fn entity_or_raise_ctx(ctx: &PortCtx, entity_id: &str) -> Result<Value, String> {
+    find_entity_inner_ctx(ctx, entity_id)?.ok_or_else(|| not_found(entity_id))
 }
 
 /// Port of `node` (`py_agent/src/coderadar/ops.py:448`).
 pub fn node(entity_id: String, include_neighbors: bool) -> Result<Value, String> {
-    require_index()?;
-    let mut entity = entity_or_raise(&entity_id)?;
+    let ctx = PortCtx::default_adapter();
+    node_ctx(&ctx, entity_id, include_neighbors)
+}
+
+pub(crate) fn node_ctx(
+    ctx: &PortCtx,
+    entity_id: String,
+    include_neighbors: bool,
+) -> Result<Value, String> {
+    require_index(ctx)?;
+    let mut entity = entity_or_raise_ctx(ctx, &entity_id)?;
     if include_neighbors {
         if let Value::Object(ref mut map) = entity {
             map.insert(
                 "callers".to_string(),
-                Value::Array(backend_callers(&entity_id)?),
+                Value::Array(backend_callers(ctx, &entity_id)?),
             );
             map.insert(
                 "callees".to_string(),
-                Value::Array(backend_callees(&entity_id)?),
+                Value::Array(backend_callees(ctx, &entity_id)?),
             );
         }
     }
@@ -303,8 +411,17 @@ pub fn node(entity_id: String, include_neighbors: bool) -> Result<Value, String>
 
 /// Port of `affected` (`py_agent/src/coderadar/ops.py:458`).
 pub fn affected(entity_id: String, max_depth: i64) -> Result<Value, String> {
-    require_index()?;
-    let entity = entity_or_raise(&entity_id)?;
+    let ctx = PortCtx::default_adapter();
+    affected_ctx(&ctx, entity_id, max_depth)
+}
+
+pub(crate) fn affected_ctx(
+    ctx: &PortCtx,
+    entity_id: String,
+    max_depth: i64,
+) -> Result<Value, String> {
+    require_index(ctx)?;
+    let entity = entity_or_raise_ctx(ctx, &entity_id)?;
     let mut depths: Vec<(i64, Vec<Value>)> = Vec::new();
     let mut visited = std::collections::HashSet::from([entity_id.clone()]);
     let mut queue = std::collections::VecDeque::from([(entity_id.clone(), 0_i64)]);
@@ -313,7 +430,7 @@ pub fn affected(entity_id: String, max_depth: i64) -> Result<Value, String> {
         if depth >= limit {
             continue;
         }
-        for caller in backend_callers(&current)? {
+        for caller in backend_callers(ctx, &current)? {
             let cid = caller
                 .get("id")
                 .and_then(Value::as_str)
@@ -344,14 +461,19 @@ pub fn affected(entity_id: String, max_depth: i64) -> Result<Value, String> {
 
 /// Port of `module_children` (`py_agent/src/coderadar/ops.py:512`).
 pub fn module_children(module_id: String) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    module_children_ctx(&ctx, module_id)
+}
+
+pub(crate) fn module_children_ctx(ctx: &PortCtx, module_id: String) -> Result<Value, String> {
+    require_index(ctx)?;
     if module_id.trim().is_empty() {
         return Err(
             "InvalidRequest: Please provide a module ID (e.g. 'src/main.py::module').".to_string(),
         );
     }
-    let module_id = canonical_entity_id(module_id)?;
-    let snap = graph()?;
+    let module_id = canonical_entity_id_ctx(ctx, module_id)?;
+    let snap = graph(ctx)?;
     core_indexer::api::module_children(&snap, &module_id).ok_or_else(|| {
         format!(
             "NotFound: Module `{module_id}` not found or error: 'Module not found: {module_id}'"
@@ -361,7 +483,12 @@ pub fn module_children(module_id: String) -> Result<Value, String> {
 
 /// Port of `resolve` (`py_agent/src/coderadar/ops.py:531`).
 pub fn resolve(name: String, limit: i64) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    resolve_ctx(&ctx, name, limit)
+}
+
+pub(crate) fn resolve_ctx(ctx: &PortCtx, name: String, limit: i64) -> Result<Value, String> {
+    require_index(ctx)?;
     if name.trim().is_empty() {
         return Err("InvalidRequest: Please provide a name or path to resolve.".to_string());
     }
@@ -370,7 +497,7 @@ pub fn resolve(name: String, limit: i64) -> Result<Value, String> {
     } else {
         "reference"
     };
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     let probe = name.trim_start_matches('/');
     let mut results: Vec<Value> = Vec::new();
     if mode == "route" {
@@ -496,17 +623,22 @@ pub fn parse_names(query: String, symbols: Option<Vec<String>>) -> Result<Vec<St
 
 /// Port of `resolve_names` (`py_agent/src/coderadar/ops.py:600`).
 pub fn resolve_names(names: Vec<String>) -> Result<Vec<Value>, String> {
+    let ctx = PortCtx::default_adapter();
+    resolve_names_ctx(&ctx, names)
+}
+
+fn resolve_names_ctx(ctx: &PortCtx, names: Vec<String>) -> Result<Vec<Value>, String> {
     let mut results: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for name in names {
-        if let Some(entity) = find_entity_inner(&name)? {
+        if let Some(entity) = find_entity_inner_ctx(ctx, &name)? {
             let id = entity.get("id").and_then(Value::as_str).unwrap_or_default();
             if seen.insert(id.to_string()) {
                 results.push(entity);
             }
             continue;
         }
-        for hit in backend_text_search(&name, 3, None)? {
+        for hit in backend_text_search(ctx, &name, 3, None)? {
             let id = hit.get("id").and_then(Value::as_str).unwrap_or_default();
             if seen.insert(id.to_string()) {
                 results.push(hit);
@@ -523,18 +655,29 @@ pub fn explore(
     direction: String,
     max_files: i64,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    explore_ctx(&ctx, query, symbols, direction, max_files)
+}
+
+pub(crate) fn explore_ctx(
+    ctx: &PortCtx,
+    query: String,
+    symbols: Option<Vec<String>>,
+    direction: String,
+    max_files: i64,
+) -> Result<Value, String> {
+    require_index(ctx)?;
     let names = parse_names(query, symbols)?;
     if names.is_empty() {
         return Err(
             "InvalidRequest: Please provide symbol names or a question to explore.".to_string(),
         );
     }
-    let resolved = resolve_names(names.clone())?;
+    let resolved = resolve_names_ctx(ctx, names.clone())?;
     if resolved.is_empty() {
         return Err(format!("NotFound: Entity `{}` not found.", names.join(" ")));
     }
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     let mut by_file: Vec<(String, Vec<Value>)> = Vec::new();
     for entity in &resolved {
         let file = entity
@@ -543,7 +686,7 @@ pub fn explore(
             .unwrap_or("unknown")
             .to_string();
         let mut enriched = entity.clone();
-        let source = source_lines(entity);
+        let source = source_lines_ctx(ctx, entity);
         if let Value::Object(ref mut map) = enriched {
             map.insert(
                 "source".to_string(),
@@ -565,7 +708,7 @@ pub fn explore(
         let eid = entity.get("id").and_then(Value::as_str).unwrap_or_default();
         let name = entity.get("name").and_then(Value::as_str).unwrap_or(eid);
         if direction == "upstream" || direction == "both" {
-            for other in backend_callers(eid)?.into_iter().take(5) {
+            for other in backend_callers(ctx, eid)?.into_iter().take(5) {
                 relationships.push(json!({
                     "kind": "caller", "entity_id": eid, "entity_name": name,
                     "other_id": other.get("id").cloned().unwrap_or(Value::Null),
@@ -574,7 +717,7 @@ pub fn explore(
             }
         }
         if direction == "downstream" || direction == "both" {
-            for other in backend_callees(eid)?.into_iter().take(5) {
+            for other in backend_callees(ctx, eid)?.into_iter().take(5) {
                 relationships.push(json!({
                     "kind": "callee", "entity_id": eid, "entity_name": name,
                     "other_id": other.get("id").cloned().unwrap_or(Value::Null),
@@ -590,7 +733,11 @@ pub fn explore(
         "relationships": relationships,
         "stale_files": [],
     });
-    core_indexer::okf::enrich::enrich_explore(&mut out);
+    core_indexer::okf::enrich::enrich_explore_with_config(
+        &mut out,
+        &ctx.config.okfgraph,
+        &ctx.root,
+    );
     Ok(out)
 }
 
@@ -601,7 +748,18 @@ pub fn traverse(
     edge_kinds: Option<Vec<String>>,
     max_depth: i64,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    traverse_ctx(&ctx, entity_id, direction, edge_kinds, max_depth)
+}
+
+pub(crate) fn traverse_ctx(
+    ctx: &PortCtx,
+    entity_id: String,
+    direction: String,
+    edge_kinds: Option<Vec<String>>,
+    max_depth: i64,
+) -> Result<Value, String> {
+    require_index(ctx)?;
     if entity_id.trim().is_empty() {
         return Err("InvalidRequest: Please provide an entity ID to traverse from.".to_string());
     }
@@ -615,15 +773,15 @@ pub fn traverse(
             "InvalidRequest: Unknown direction `{direction}` (expected: downstream | upstream | both)."
         ));
     }
-    let entity = entity_or_raise(&entity_id)?;
-    let canonical = canonical_entity_id(entity_id)?;
+    let entity = entity_or_raise_ctx(ctx, &entity_id)?;
+    let canonical = canonical_entity_id_ctx(ctx, entity_id)?;
     if max_depth < 0 {
         return Err("EngineError: can't convert negative int to unsigned".to_string());
     }
     let kinds = edge_kinds.unwrap_or_default();
     let normalized_kinds = core_indexer::api::normalize_traverse_edge_kinds(&kinds)
         .map_err(|error| format!("InvalidRequest: {error}"))?;
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     let echo_kinds = if kinds.is_empty() {
         Value::Null
     } else {
@@ -654,11 +812,16 @@ pub fn traverse(
 
 /// Port of `query` (`py_agent/src/coderadar/ops.py:859`).
 pub fn query(query: String) -> Result<Vec<Value>, String> {
+    let ctx = PortCtx::default_adapter();
+    query_ctx(&ctx, query)
+}
+
+pub(crate) fn query_ctx(ctx: &PortCtx, query: String) -> Result<Vec<Value>, String> {
     if query.trim().is_empty() {
         return Err("InvalidRequest: Please provide a query.".to_string());
     }
-    require_index()?;
-    let snap = graph()?;
+    require_index(ctx)?;
+    let snap = graph(ctx)?;
     core_indexer::api::query(&snap, &query).map_err(|e| format!("InvalidRequest: {e}"))
 }
 
@@ -694,9 +857,12 @@ pub fn blob_get(digest: String) -> Result<Option<Value>, String> {
 }
 
 /// Line-numbered source for one entity, read from the indexed root.
-fn source_lines(entity: &Value) -> Option<String> {
+fn source_lines_ctx(ctx: &PortCtx, entity: &Value) -> Option<String> {
+    source_lines_at(&ctx.root, entity)
+}
+
+fn source_lines_at(root: &Path, entity: &Value) -> Option<String> {
     let file = entity.get("file_path")?.as_str()?;
-    let root = crate::state::root()?;
     let path = root.join(file);
     let text = std::fs::read_to_string(path).ok()?;
     let start = entity
@@ -722,22 +888,39 @@ fn source_lines(entity: &Value) -> Option<String> {
 
 /// Port of `read_source` (`py_agent/src/coderadar/ops.py:693`).
 pub fn read_source(entity: Value) -> Result<Option<String>, String> {
+    let ctx = PortCtx::default_adapter();
+    read_source_ctx(&ctx, entity)
+}
+
+pub(crate) fn read_source_ctx(ctx: &PortCtx, entity: Value) -> Result<Option<String>, String> {
     if !entity.is_object() {
         return Err(format!(
             "AttributeError: '{}' object has no attribute 'get'",
             py_type(&entity)
         ));
     }
-    Ok(source_lines(&entity))
+    Ok(source_lines_ctx(ctx, &entity))
 }
 
 /// Port of `stale_files` (`py_agent/src/coderadar/ops.py:717`).
 pub fn stale_files(file_paths: Vec<String>) -> Result<Vec<Value>, String> {
-    let Some(snap) = crate::state::projection() else {
+    let ctx = PortCtx::default_adapter();
+    stale_files_ctx(&ctx, file_paths)
+}
+
+pub(crate) fn stale_files_ctx(
+    ctx: &PortCtx,
+    file_paths: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    let Some(snap) = ctx.snap.clone() else {
         return Ok(Vec::new());
     };
     let stats = core_indexer::api::stats(&snap);
-    let Some(indexed_at) = stats.get("indexed_at").and_then(Value::as_f64) else {
+    let indexed_at = stats
+        .get("indexed_at")
+        .and_then(Value::as_f64)
+        .or_else(|| (ctx.indexed_at > 0.0).then_some(ctx.indexed_at));
+    let Some(indexed_at) = indexed_at else {
         return Ok(Vec::new());
     };
     if indexed_at == 0.0 {
@@ -765,11 +948,27 @@ pub fn dead_code(
     include_test_reachable: bool,
     max_findings: i64,
 ) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    dead_code_ctx(&ctx, min_confidence, include_test_reachable, max_findings)
+}
+
+pub(crate) fn dead_code_ctx(
+    ctx: &PortCtx,
+    min_confidence: f64,
+    include_test_reachable: bool,
+    max_findings: i64,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     let max = usize::try_from(max_findings)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
-    let snap = graph()?;
-    core_indexer::api::dead_code(&snap, min_confidence, include_test_reachable, max)
+    let snap = graph(ctx)?;
+    core_indexer::api::dead_code_in(
+        &snap,
+        Some(ctx.root.clone()),
+        min_confidence,
+        include_test_reachable,
+        max,
+    )
 }
 
 /// Port of `get_smells` (`py_agent/src/coderadar/ops.py:3287`).
@@ -778,17 +977,43 @@ pub fn get_smells(
     rule_id: Option<String>,
     strictness: String,
 ) -> Result<Vec<Value>, String> {
-    require_index()?;
-    let snap = graph()?;
-    core_indexer::api::smells(&snap, entity_id.as_deref(), rule_id.as_deref(), &strictness)
+    let ctx = PortCtx::default_adapter();
+    get_smells_ctx(&ctx, entity_id, rule_id, strictness)
+}
+
+pub(crate) fn get_smells_ctx(
+    ctx: &PortCtx,
+    entity_id: Option<String>,
+    rule_id: Option<String>,
+    strictness: String,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
+    let snap = graph(ctx)?;
+    core_indexer::api::smells_in(
+        &snap,
+        Some(&ctx.root),
+        &ctx.config,
+        entity_id.as_deref(),
+        rule_id.as_deref(),
+        &strictness,
+    )
 }
 
 /// Native call-edge SCC cycles (`file`, `function`, or `type` level).
 pub fn cycles(level: String, min_size: i64) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    cycles_ctx(&ctx, level, min_size)
+}
+
+pub(crate) fn cycles_ctx(
+    ctx: &PortCtx,
+    level: String,
+    min_size: i64,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     let min_size = usize::try_from(min_size)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     core_indexer::api::cycles(&snap, &level, min_size)
 }
 
@@ -798,12 +1023,22 @@ pub fn coupling(
     min_complexity: i64,
     types: Option<String>,
 ) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    coupling_ctx(&ctx, min_fanout, min_complexity, types)
+}
+
+pub(crate) fn coupling_ctx(
+    ctx: &PortCtx,
+    min_fanout: i64,
+    min_complexity: i64,
+    types: Option<String>,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     let min_fanout = usize::try_from(min_fanout)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let min_complexity = usize::try_from(min_complexity)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
-    let snap = graph()?;
+    let snap = graph(ctx)?;
     Ok(core_indexer::api::coupling(
         &snap,
         min_fanout,
@@ -818,20 +1053,39 @@ pub fn find_clones(
     min_similarity: f64,
     max_groups: i64,
 ) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    find_clones_ctx(&ctx, min_lines, min_similarity, max_groups)
+}
+
+pub(crate) fn find_clones_ctx(
+    ctx: &PortCtx,
+    min_lines: i64,
+    min_similarity: f64,
+    max_groups: i64,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     let min_lines = usize::try_from(min_lines)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
     let max_groups = usize::try_from(max_groups)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
-    let snap = graph()?;
-    core_indexer::api::clones(&snap, min_lines, min_similarity, max_groups)
+    let snap = graph(ctx)?;
+    core_indexer::api::clones_in(&snap, &ctx.root, min_lines, min_similarity, max_groups)
 }
 
 /// Port of `diagnose` (`py_agent/src/coderadar/ops.py:3313`).
 // INFALLIBLE: the native analysis symbols are statically linked into the Rust
 // binary, so the original's `NoExtension` import failure cannot occur here.
 pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String> {
-    let snap = match graph() {
+    let ctx = PortCtx::default_adapter();
+    diagnose_ctx(&ctx, unresolved, low_confidence)
+}
+
+pub(crate) fn diagnose_ctx(
+    ctx: &PortCtx,
+    unresolved: bool,
+    low_confidence: bool,
+) -> Result<Value, String> {
+    let snap = match graph(ctx) {
         Ok(snap) => snap,
         Err(_) => {
             return Ok(json!({
@@ -850,7 +1104,7 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let targets = core_indexer::api::unresolved_targets(id);
+            let targets = core_indexer::api::unresolved_targets_in(&snap, id);
             if !targets.is_empty() {
                 rows.push(json!({
                     "id": id,
@@ -866,7 +1120,7 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
     let mut bases = Vec::new();
     let mut base_count = 0usize;
     if low_confidence {
-        bases = core_indexer::api::ambiguous_base_details();
+        bases = core_indexer::api::ambiguous_base_details_in(&snap);
         base_count = bases.len();
     }
     Ok(json!({
@@ -879,11 +1133,280 @@ pub fn diagnose(unresolved: bool, low_confidence: bool) -> Result<Value, String>
 
 /// Port of `find_scaffolding` (`py_agent/src/coderadar/ops.py:3475`).
 pub fn find_scaffolding(include_secrets: bool, max_findings: i64) -> Result<Vec<Value>, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    find_scaffolding_ctx(&ctx, include_secrets, max_findings)
+}
+
+pub(crate) fn find_scaffolding_ctx(
+    ctx: &PortCtx,
+    include_secrets: bool,
+    max_findings: i64,
+) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     let max = usize::try_from(max_findings)
         .map_err(|_| "EngineError: can't convert negative int to unsigned".to_string())?;
-    let snap = graph()?;
-    core_indexer::api::scaffolding(&snap, include_secrets, max)
+    let snap = graph(ctx)?;
+    core_indexer::api::scaffolding_in(&snap, &ctx.root, include_secrets, max)
+}
+
+pub(crate) fn ctx_for_engine(engine: &core_indexer::engine::Engine) -> PortCtx {
+    if let Some(generation) = engine.capture() {
+        PortCtx::from_generation(&generation)
+    } else {
+        PortCtx {
+            root: engine.root().to_path_buf(),
+            snap: None,
+            config: engine.config().clone(),
+            indexed_at: 0.0,
+        }
+    }
+}
+
+pub(crate) fn replace_body_engine(
+    engine: &core_indexer::engine::Engine,
+    entity_id: String,
+    new_body: String,
+    expected_hash: Option<String>,
+    dry_run: bool,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    engine.with_write_permit(|engine| {
+        let ctx = ctx_for_engine(engine);
+        require_index(&ctx)?;
+        let snap = graph(&ctx)?;
+        let id = engine.canonical_entity_id(&entity_id);
+        let (plan_id, plan) =
+            engine.plan_replace_body(&id, &new_body, expected_hash, dry_run, &snap)?;
+        let result = if dry_run {
+            Value::Null
+        } else {
+            engine.apply_plan_context_session(&plan_id, Some(&id), session_id)?
+        };
+        Ok(json!({"plan": plan, "result": result, "note": ""}))
+    })
+}
+
+pub(crate) fn update_signature_engine(
+    engine: &core_indexer::engine::Engine,
+    entity_id: String,
+    new_signature: String,
+    inject_defaults: bool,
+    dry_run: bool,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    engine.with_write_permit(|engine| {
+        let ctx = ctx_for_engine(engine);
+        require_index(&ctx)?;
+        let snap = graph(&ctx)?;
+        let id = engine.canonical_entity_id(&entity_id);
+        let (plan_id, plan) =
+            engine.plan_update_signature(&id, &new_signature, inject_defaults, dry_run, &snap)?;
+        let result = if dry_run {
+            Value::Null
+        } else {
+            engine.apply_plan_context_session(&plan_id, Some(&id), session_id)?
+        };
+        Ok(json!({"plan": plan, "result": result, "note": ""}))
+    })
+}
+
+pub(crate) fn rename_engine(
+    engine: &core_indexer::engine::Engine,
+    entity_id: String,
+    new_name: String,
+    dry_run: bool,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    engine.with_write_permit(|engine| {
+        let ctx = ctx_for_engine(engine);
+        require_index(&ctx)?;
+        let snap = graph(&ctx)?;
+        let id = engine.canonical_entity_id(&entity_id);
+        let (plan_id, plan) = engine.plan_rename(&id, &new_name, dry_run, &snap)?;
+        let result = if dry_run {
+            Value::Null
+        } else {
+            engine.apply_plan_context_session(&plan_id, Some(&id), session_id)?
+        };
+        Ok(json!({"plan": plan, "result": result, "note": ""}))
+    })
+}
+
+fn canonical_file_path_for_root(root: &Path, file_path: &str) -> String {
+    let path = Path::new(file_path);
+    if path.is_absolute() {
+        let root = core_indexer::fs::strip_verbatim_prefix(root.to_path_buf());
+        if let Some(rel) = pathdiff::diff_paths(path, &root) {
+            if volume(&root) != volume(path) {
+                return file_path.to_string();
+            }
+            return format!(".{MAIN_SEPARATOR}{}", rel.to_string_lossy());
+        }
+        return file_path.to_string();
+    }
+    if file_path.starts_with("./") || file_path.starts_with(".\\") {
+        return file_path.to_string();
+    }
+    format!(".{MAIN_SEPARATOR}{file_path}")
+}
+
+pub(crate) fn create_entity_engine(
+    engine: &core_indexer::engine::Engine,
+    file_path: String,
+    language: String,
+    kind: String,
+    name: String,
+    body: String,
+    decorators: Option<Vec<String>>,
+    anchor: String,
+    signature: Option<String>,
+    dry_run: bool,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    engine.with_write_permit(|engine| {
+        let ctx = ctx_for_engine(engine);
+        require_index(&ctx)?;
+        let code = render_entity_code(
+            language.clone(),
+            kind.clone(),
+            name.clone(),
+            body,
+            decorators,
+            signature.clone().unwrap_or_default(),
+        )?;
+        if code.trim().is_empty() {
+            return Err(
+                "InvalidRequest: Cannot render entity: provide a non-empty body or kind."
+                    .to_string(),
+            );
+        }
+        let note = if signature.is_some()
+            && !["function", "method", "fn"].contains(&kind.to_lowercase().as_str())
+        {
+            format!(
+                "`signature` is only used for function-like kinds; it was ignored for kind '{kind}'."
+            )
+        } else {
+            String::new()
+        };
+        let snap = graph(&ctx)?;
+        let anchor_norm = if anchor.is_empty() {
+            "end".to_string()
+        } else if anchor == "top" || anchor == "end" {
+            anchor
+        } else {
+            engine.canonical_entity_id(&anchor)
+        };
+        let target = canonical_file_path_for_root(engine.root(), &file_path);
+        let (plan_id, plan) =
+            engine.plan_create_entity(&target, &anchor_norm, &code, dry_run, &snap)?;
+        let result = if dry_run {
+            Value::Null
+        } else {
+            engine.apply_plan_context_session(&plan_id, Some(&target), session_id)?
+        };
+        Ok(json!({"plan": plan, "result": result, "note": note}))
+    })
+}
+
+pub(crate) fn update_file_engine(
+    engine: &core_indexer::engine::Engine,
+    file_path: String,
+    content: Option<String>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    if file_path.trim().is_empty() {
+        return Err("InvalidRequest: Please provide a file path.".to_string());
+    }
+    let ctx = ctx_for_engine(engine);
+    require_index(&ctx)?;
+    let root_abs =
+        std::fs::canonicalize(engine.root()).unwrap_or_else(|_| engine.root().to_path_buf());
+    let input = Path::new(&file_path);
+    let resolved = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        root_abs.join(input)
+    };
+    let resolved_abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    if content.is_none() && !resolved_abs.exists() {
+        let removed = engine.remove_file_observed(&file_path, None)?;
+        let count = removed.get("removed").and_then(Value::as_u64).unwrap_or(0);
+        if count > 0 {
+            let warning =
+                ico_route_warning_engine(engine, &root_abs, &resolved_abs, &file_path, None);
+            return Ok(json!({
+                "affected_files": [file_path],
+                "changed_symbols": [],
+                "new_unresolved_references": [],
+                "newly_resolved_references": [],
+                "elapsed_ms": 0.0,
+                "parse_quality": "Removed",
+                "parse_errors": 0,
+                "fully_applied": true,
+                "epoch_before": 0,
+                "epoch_after": 0,
+                "source_hash": "",
+                "update_error": Value::Null,
+                "persistence_error": Value::Null,
+                "blob_error": Value::Null,
+                "route_warning": warning,
+                "removed": true,
+                "entities_removed": count,
+                "observed_at": "",
+                "source": "",
+                "lineage": "",
+                "blobs_stored": 0,
+                "blobs_skipped_oversize": 0,
+                "blobs_skipped_excluded": 0,
+                "blobs_bytes": 0,
+            }));
+        }
+    }
+    match engine.update_file_session(&file_path, content.as_deref(), session_id) {
+        Ok(result) => {
+            let warning = ico_route_warning_engine(
+                engine,
+                &root_abs,
+                &resolved_abs,
+                &file_path,
+                content.as_deref(),
+            );
+            Ok(update_report_value(&file_path, &result, warning))
+        }
+        Err(error) => {
+            let text = error
+                .strip_prefix("EngineError: ")
+                .unwrap_or(&error)
+                .to_string();
+            Ok(json!({
+                "affected_files": [file_path],
+                "changed_symbols": [],
+                "new_unresolved_references": [],
+                "newly_resolved_references": [],
+                "elapsed_ms": 0.0,
+                "parse_quality": format!("Error: {text}"),
+                "parse_errors": 1,
+                "fully_applied": false,
+                "epoch_before": 0,
+                "epoch_after": 0,
+                "source_hash": "",
+                "update_error": text,
+                "persistence_error": Value::Null,
+                "blob_error": Value::Null,
+                "route_warning": Value::Null,
+                "removed": false,
+                "entities_removed": 0,
+                "observed_at": "",
+                "source": "",
+                "lineage": "",
+                "blobs_stored": 0,
+                "blobs_skipped_oversize": 0,
+                "blobs_skipped_excluded": 0,
+                "blobs_bytes": 0,
+            }))
+        }
+    }
 }
 
 /// Port of `replace_body` (`py_agent/src/coderadar/ops.py:3506`).
@@ -906,9 +1429,10 @@ pub fn replace_body_session(
     graph_arg: Option<Value>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let _ = graph_arg;
-    let snap = graph()?;
+    let snap = graph(&ctx)?;
     let id = core_indexer::api::canonical_entity_id(&entity_id);
     let (plan_id, plan) =
         core_indexer::api::plan_replace_body(&id, &new_body, expected_hash, dry_run, &snap)?;
@@ -947,9 +1471,10 @@ pub fn update_signature_session(
     graph_arg: Option<Value>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let _ = graph_arg;
-    let snap = graph()?;
+    let snap = graph(&ctx)?;
     let id = core_indexer::api::canonical_entity_id(&entity_id);
     let (plan_id, plan) = core_indexer::api::plan_update_signature(
         &id,
@@ -984,9 +1509,10 @@ pub fn rename_session(
     graph_arg: Option<Value>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let _ = graph_arg;
-    let snap = graph()?;
+    let snap = graph(&ctx)?;
     let id = core_indexer::api::canonical_entity_id(&entity_id);
     let (plan_id, plan) = core_indexer::api::plan_rename(&id, &new_name, dry_run, &snap)?;
     let result = if dry_run {
@@ -1165,7 +1691,8 @@ pub fn create_entity_session(
     graph_arg: Option<Value>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let _ = graph_arg;
     let code = render_entity_code(
         language,
@@ -1189,7 +1716,7 @@ pub fn create_entity_session(
     } else {
         String::new()
     };
-    let snap = graph()?;
+    let snap = graph(&ctx)?;
     let anchor_norm = if anchor.is_empty() {
         "end".to_string()
     } else if anchor == "top" || anchor == "end" {
@@ -1227,7 +1754,8 @@ pub fn update_file_session(
     if file_path.trim().is_empty() {
         return Err("InvalidRequest: Please provide a file path.".to_string());
     }
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let _ = graph_arg;
     let root = crate::state::root()
         .or_else(|| std::env::current_dir().ok())
@@ -1340,6 +1868,34 @@ fn ico_route_warning(
     }
 }
 
+fn ico_route_warning_engine(
+    engine: &core_indexer::engine::Engine,
+    root: &std::path::Path,
+    resolved: &std::path::Path,
+    original: &str,
+    content: Option<&str>,
+) -> Option<String> {
+    let rel = resolved
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.starts_with("..") {
+        return None;
+    }
+    match refresh_framework_file_on_engine(
+        engine,
+        json!(root.to_string_lossy()),
+        rel,
+        content.map(str::to_string),
+    ) {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "framework-route refresh failed for {original}: {error}"
+        )),
+    }
+}
+
 fn update_report_value(file_path: &str, result: &Value, warning: Option<String>) -> Value {
     let changed: Vec<Value> = result
         .get("changed_symbols")
@@ -1441,8 +1997,12 @@ fn py_str_clone(value: &Value) -> String {
 
 /// Port of `branches` (`py_agent/src/coderadar/ops.py:1199`).
 pub fn branches(graph_arg: Option<Value>) -> Result<Vec<Value>, String> {
-    require_index()?;
-    let _ = graph_arg;
+    let ctx = PortCtx::default_adapter();
+    branches_ctx(&ctx, graph_arg)
+}
+
+pub(crate) fn branches_ctx(ctx: &PortCtx, _graph_arg: Option<Value>) -> Result<Vec<Value>, String> {
+    require_index(ctx)?;
     core_indexer::api::branches()
 }
 
@@ -1461,13 +2021,31 @@ pub fn as_of(
     valid: bool,
     graph_arg: Option<Value>,
 ) -> Result<Value, String> {
+    let ctx = PortCtx::default_adapter();
+    as_of_ctx(
+        &ctx, timestamp, query, symbols, branch, strict, at, valid, graph_arg,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn as_of_ctx(
+    ctx: &PortCtx,
+    timestamp: String,
+    query: String,
+    symbols: Option<Vec<String>>,
+    branch: String,
+    strict: bool,
+    at: Option<String>,
+    valid: bool,
+    graph_arg: Option<Value>,
+) -> Result<Value, String> {
     if timestamp.is_empty() && at.is_none() {
         return Err(
             "InvalidRequest: Please provide an ISO 8601 timestamp (e.g. '2025-01-15T10:00:00Z')."
                 .to_string(),
         );
     }
-    require_index()?;
+    require_index(ctx)?;
     let names = parse_names(query, symbols)?;
     if names.is_empty() {
         let stamp = if at.is_some() {
@@ -1490,7 +2068,7 @@ pub fn as_of(
         }));
     }
     let _ = graph_arg;
-    if let Some(root) = git_history_project() {
+    if let Some(root) = git_history_project_in(ctx) {
         return core_indexer::api::lookup_at_git(
             &root,
             &names,
@@ -1506,14 +2084,23 @@ pub fn as_of(
 
 /// Port of `history_of` (`py_agent/src/coderadar/ops.py:1496`).
 pub fn history_of(file: String, graph_arg: Option<Value>) -> Result<Value, String> {
+    let ctx = PortCtx::default_adapter();
+    history_of_ctx(&ctx, file, graph_arg)
+}
+
+pub(crate) fn history_of_ctx(
+    ctx: &PortCtx,
+    file: String,
+    graph_arg: Option<Value>,
+) -> Result<Value, String> {
     if file.trim().is_empty() {
         return Err("InvalidRequest: Please provide a file path (e.g. 'pkg/mod.py').".to_string());
     }
-    let Some(_snap) = crate::state::projection() else {
+    if ctx.snap.is_none() {
         return Err(NO_INDEX.to_string());
-    };
+    }
     let _ = graph_arg;
-    if let Some(root) = git_history_project() {
+    if let Some(root) = git_history_project_in(ctx) {
         return core_indexer::api::history_of_git(&root, &file);
     }
     core_indexer::api::history_of(&file)
@@ -1528,7 +2115,20 @@ pub fn changes_between(
     valid: bool,
     graph_arg: Option<Value>,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    changes_between_ctx(&ctx, t1, t2, scope, branch, valid, graph_arg)
+}
+
+pub(crate) fn changes_between_ctx(
+    ctx: &PortCtx,
+    t1: String,
+    t2: String,
+    scope: Option<String>,
+    branch: String,
+    valid: bool,
+    graph_arg: Option<Value>,
+) -> Result<Value, String> {
+    require_index(ctx)?;
     let _ = graph_arg;
     let start = core_indexer::api::normalize_timestamp(&t1)?;
     let end = core_indexer::api::normalize_timestamp(&t2)?;
@@ -1537,7 +2137,7 @@ pub fn changes_between(
             "InvalidRequest: empty window: t1 '{t1}' sorts after t2 '{t2}' once normalized."
         ));
     }
-    let root = git_history_project().ok_or_else(|| {
+    let root = git_history_project_in(ctx).ok_or_else(|| {
         "EngineError: changes_between needs a Git repository — the Macrame ledger was removed in Phase 3"
             .to_string()
     })?;
@@ -1974,7 +2574,8 @@ pub fn compute_embeddings_op(
     batch_size: i64,
     recompute: bool,
 ) -> Result<Value, String> {
-    require_index()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
     let pins = core_indexer::vector_store::active_pins();
     let model = model_name.unwrap_or_else(|| pins.model.clone());
     if model != pins.model {
@@ -2056,6 +2657,56 @@ pub fn search_similar_op(query: Value, top_k: i64) -> Result<Value, String> {
     core_indexer::api::search_similar_vec(&vector, top_k.max(0) as usize)
 }
 
+#[allow(clippy::type_complexity)]
+fn query_vector_ctx(
+    _ctx: &PortCtx,
+    query: &Value,
+    dimension: usize,
+    embed: &dyn Fn(&str, usize) -> Result<Vec<f64>, String>,
+) -> Result<Vec<f64>, String> {
+    match query {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                Err(
+                    "InvalidRequest: Please provide a natural-language query for semantic search."
+                        .to_string(),
+                )
+            } else {
+                embed(text, dimension)
+            }
+        }
+        Value::Array(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let value = row.as_f64().ok_or_else(|| {
+                    "InvalidRequest: embedding vectors must contain numbers".to_string()
+                })?;
+                out.push(value);
+            }
+            if out.is_empty() {
+                Err("InvalidRequest: Please provide a query vector.".to_string())
+            } else {
+                Ok(out)
+            }
+        }
+        _ => Err("InvalidRequest: query must be text or a vector".to_string()),
+    }
+}
+
+pub(crate) fn search_similar_engine(
+    engine: &core_indexer::engine::Engine,
+    ctx: &PortCtx,
+    query: Value,
+    top_k: i64,
+) -> Result<Value, String> {
+    let pins = core_indexer::vector_store::pins_from_config(engine.config());
+    let vector = query_vector_ctx(ctx, &query, pins.dimension, &|text, dimension| {
+        core_indexer::api::embed_query_text_for(&pins.model, text, dimension, engine.config())
+    })?;
+    let snap = graph(ctx)?;
+    engine.search_similar_in(&snap, &vector, top_k.max(0) as usize)
+}
+
 /// Pure-Rust counterpart of `ops.search_hybrid`.
 pub fn search_hybrid_op(query: Value, top_k: i64, query_text: String) -> Result<Value, String> {
     let (configured, dimension) = embedding_config();
@@ -2077,6 +2728,49 @@ pub fn search_hybrid_op(query: Value, top_k: i64, query_text: String) -> Result<
         );
     }
     core_indexer::api::search_hybrid_vec(&configured, &text, &vector, top_k.max(0) as usize)
+}
+
+pub(crate) fn search_hybrid_engine(
+    engine: &core_indexer::engine::Engine,
+    generation: &Generation,
+    query: Value,
+    top_k: i64,
+    query_text: String,
+) -> Result<Value, String> {
+    let pins = core_indexer::vector_store::pins_from_config(engine.config());
+    let embed = |text: &str, dimension: usize| {
+        core_indexer::api::embed_query_text_for(&pins.model, text, dimension, engine.config())
+    };
+    let (text, vector) = match &query {
+        Value::String(value) => {
+            if value.trim().is_empty() {
+                return Err(
+                    "InvalidRequest: Please provide a natural-language query for hybrid search."
+                        .to_string(),
+                );
+            }
+            (
+                value.clone(),
+                query_vector_ctx(&ctx_for_engine(engine), &query, pins.dimension, &embed)?,
+            )
+        }
+        other => (
+            query_text,
+            query_vector_ctx(&ctx_for_engine(engine), other, pins.dimension, &embed)?,
+        ),
+    };
+    if text.trim().is_empty() && vector.is_empty() {
+        return Err(
+            "InvalidRequest: Hybrid search needs query text, a query vector, or both.".to_string(),
+        );
+    }
+    engine.search_hybrid_in(
+        generation,
+        &pins.model,
+        &text,
+        &vector,
+        top_k.max(0) as usize,
+    )
 }
 
 // ── Unit 37: cold-start fast path ───────────────────────────────────────
@@ -2584,6 +3278,31 @@ fn register_routes(
     scope: &str,
 ) -> (i64, i64, i64) {
     match core_indexer::api::register_synthetic_routes(nodes, edges, scope) {
+        Ok(report) => (
+            report
+                .get("routes_upserted")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            report
+                .get("routes_retired")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            report
+                .get("pairs_retired")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        ),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+fn register_routes_on_engine(
+    engine: &core_indexer::engine::Engine,
+    nodes: Vec<(String, String, String, String, Vec<String>, String)>,
+    edges: Vec<(String, String, String)>,
+    scope: &str,
+) -> (i64, i64, i64) {
+    match engine.register_synthetic_routes(nodes, edges, scope) {
         Ok(report) => (
             report
                 .get("routes_upserted")
@@ -3564,19 +4283,45 @@ pub fn refresh_framework_file(
     rel_posix: String,
     content: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    refresh_framework_file_with(root, rel_posix, content, None)
+}
+
+fn refresh_framework_file_on_engine(
+    engine: &core_indexer::engine::Engine,
+    root: serde_json::Value,
+    rel_posix: String,
+    content: Option<String>,
+) -> Result<serde_json::Value, String> {
+    refresh_framework_file_with(root, rel_posix, content, Some(engine))
+}
+
+fn refresh_framework_file_with(
+    root: serde_json::Value,
+    rel_posix: String,
+    content: Option<String>,
+    engine: Option<&core_indexer::engine::Engine>,
+) -> Result<serde_json::Value, String> {
     let root = root_arg(&root)?;
     let root_path = std::path::Path::new(&root);
+    let register = |nodes: Vec<(String, String, String, String, Vec<String>, String)>,
+                    edges: Vec<(String, String, String)>,
+                    scope: &str| {
+        match engine {
+            Some(engine) => register_routes_on_engine(engine, nodes, edges, scope),
+            None => register_routes(nodes, edges, scope),
+        }
+    };
     if !root_path.is_dir() {
         // The Python reference confirms trial resolvers with a project
         // detection against the root; a missing root confirms none.
-        let registration = register_routes(Vec::new(), Vec::new(), &rel_posix);
+        let registration = register(Vec::new(), Vec::new(), &rel_posix);
         let mut report = empty_report();
         fill_report(&mut report, 0, 0, Vec::new(), registration);
         return Ok(report);
     }
     let source = content.or_else(|| std::fs::read_to_string(root_path.join(&rel_posix)).ok());
     let Some(source) = source else {
-        let registration = register_routes(Vec::new(), Vec::new(), &rel_posix);
+        let registration = register(Vec::new(), Vec::new(), &rel_posix);
         let mut report = empty_report();
         fill_report(&mut report, 0, 0, Vec::new(), registration);
         return Ok(report);
@@ -3597,7 +4342,7 @@ pub fn refresh_framework_file(
     edges.extend(extra_edges);
     let routes = nodes.len() as i64;
     let handlers = edges.len() as i64;
-    let registration = register_routes(nodes, edges, &rel_posix);
+    let registration = register(nodes, edges, &rel_posix);
     let mut report = empty_report();
     fill_report(&mut report, routes, handlers, frameworks, registration);
     Ok(report)
@@ -3727,8 +4472,9 @@ pub fn framework_resolve_one(
     )
 }
 pub fn framework_candidates_op(query: String, limit: i64) -> Result<Vec<Value>, String> {
-    require_index()?;
-    let snap = graph()?;
+    let ctx = PortCtx::default_adapter();
+    require_index(&ctx)?;
+    let snap = graph(&ctx)?;
     core_indexer::api::search(&snap, &query, limit.clamp(1, 20) as usize, None)
 }
 

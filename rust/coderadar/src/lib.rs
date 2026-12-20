@@ -8,6 +8,7 @@ pub mod assets;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod js;
+pub mod lifecycle;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod port;
@@ -21,6 +22,8 @@ pub mod render;
 #[allow(unused_imports)]
 pub(crate) use core_indexer::{render_api, render_data, render_remaining};
 pub mod state;
+#[doc(hidden)]
+pub mod test_hooks;
 pub mod usage;
 pub mod visualize;
 
