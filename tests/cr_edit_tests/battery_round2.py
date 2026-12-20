@@ -57,7 +57,7 @@ def cli(*args, cwd=FIX, input_text=None, timeout=120):
     try:
         p = subprocess.run(cmd, cwd=cwd, input=input_text, capture_output=True,
                            text=True, timeout=timeout, encoding="utf-8", errors="replace",
-                           env=_subprocess_env(),
+                           env=_cli_env(),
                            check=False)  # returncode asserted by callers via check()
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired as e:
@@ -68,6 +68,14 @@ def _subprocess_env():
     env = os.environ.copy()
     parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
     env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in parts)
+    return env
+
+def _cli_env():
+    """Environment for the CLI under test: the installed product, not the
+    reference package on PYTHONPATH (which would replace the facade shim)."""
+    env = _subprocess_env()
+    if "|" not in EXE:
+        env.pop("PYTHONPATH", None)
     return env
 
 # ── fixture setup ─────────────────────────────────────────────────────────
@@ -308,7 +316,8 @@ check(SEC, "shell-query", rc == 0 and "combine" in out, out[:300])
 try:
     w = subprocess.Popen([EXE, "watch", "--debounce", "200"], cwd=FIX,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, encoding="utf-8", errors="replace")
+                         text=True, encoding="utf-8", errors="replace",
+                         env=_cli_env())
     time.sleep(4)
     with open(os.path.join(FIX, "main.py"), "a", encoding="utf-8") as f:
         f.write("\n# r2 watch probe\n")
@@ -326,7 +335,8 @@ except Exception as e:  # noqa: BLE001 - harness records failure, never dies mid
 try:
     m = subprocess.Popen([EXE, "mcp", "serve"], cwd=FIX, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         text=True, encoding="utf-8", errors="replace", bufsize=1)
+                         text=True, encoding="utf-8", errors="replace", bufsize=1,
+                         env=_cli_env())
     def send(o):
         m.stdin.write(json.dumps(o) + "\n"); m.stdin.flush()
     def read_msg(t=20):
