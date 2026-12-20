@@ -349,9 +349,14 @@ try:
             if not line:
                 continue
             try:
-                return json.loads(line)
+                msg = json.loads(line)
             except Exception:  # noqa: BLE001, S112 - stdio may carry non-JSON log lines
                 continue
+            # Server-to-client requests (roots/list) are not tool replies.
+            if "method" in msg and "id" in msg:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"roots": []}})
+                continue
+            return msg
         return None
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
           "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "r2", "version": "0"}}})

@@ -207,6 +207,41 @@ def row_key(row: dict) -> tuple:
     return (numeric, str(name), row.get("line", 0), row.get("rule_id", ""))
 
 
+def root_spellings(root: Path) -> tuple[str, ...]:
+    """Every spelling a root path can take in CLI output.
+
+    On Windows a short temp path (``RUNNER~1``) is reported canonically by
+    ``resolve()``/the engines (``runneradmin``), so normalization must cover
+    both the raw and canonical spellings.
+    """
+    candidates: list[str] = []
+
+    def add(text: str) -> None:
+        if not text:
+            return
+        for value in (text, text.replace("\\\\?\\", "")):
+            if value and value not in candidates:
+                candidates.append(value)
+
+    add(str(root))
+    try:
+        add(str(root.resolve()))
+    except OSError:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetLongPathNameW(
+                str(root), buffer, len(buffer)
+            ):
+                add(buffer.value)
+        except Exception:  # noqa: BLE001, S110 - best-effort spelling only
+            pass
+    return tuple(sorted(candidates, key=len, reverse=True))
+
+
 def normalize_text(text: str, roots: tuple[str, ...], sort_lines: bool = False) -> str:
     """Compare rendered text, not formatting accidents.
 
@@ -215,6 +250,7 @@ def normalize_text(text: str, roots: tuple[str, ...], sort_lines: bool = False) 
     so the text half compares the same lines without that order.
     """
     newline = chr(10)
+    text = text.replace("\\\\?\\", "")
     for root in roots:
         text = text.replace(root, "<root>")
         text = text.replace(root.replace(chr(92), "/"), "<root>")
@@ -405,14 +441,21 @@ def main(argv: list[str] | None = None) -> int:
             if command in OFFLINE_OKF_PROBES and rust_run.returncode != 0:
                 # The fixture has no live OKFgraph owner: both front doors must
                 # refuse the same proxy operation, not crash differently.
+                roots = root_spellings(rust_root) + root_spellings(py_root)
+
                 def refusal(
                     proc: subprocess.CompletedProcess[str],
-                    rust_root: Path = rust_root,
-                    py_root: Path = py_root,
+                    roots: tuple[str, ...] = roots,
                 ) -> str:
                     for line in (proc.stderr or "").splitlines():
                         if "OKF_UNAVAILABLE" in line:
-                            return line.split(str(rust_root), 1)[0].split(str(py_root), 1)[0].strip()
+                            normalized = line.replace("\\\\?\\", "")
+                            for root in roots:
+                                normalized = normalized.replace(root, "<root>")
+                                normalized = normalized.replace(
+                                    root.replace(chr(92), "/"), "<root>"
+                                )
+                            return normalized.strip()
                     return (proc.stderr or "").strip()[:200]
 
                 if python_run.returncode == rust_run.returncode and refusal(rust_run) and refusal(rust_run) == refusal(python_run):
@@ -448,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(side, ignore_errors=True)
                 continue
             compared += 1
-            roots = (str(rust_root), str(py_root))
+            roots = root_spellings(rust_root) + root_spellings(py_root)
             difference = first_difference(
                 normalize(rust_payload, roots), normalize(python_payload, roots)
             )

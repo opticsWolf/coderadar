@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -796,6 +796,7 @@ pub struct McpSession {
     root: Arc<Mutex<Value>>,
     lazy: Arc<Mutex<Option<LazyRootRetry>>>,
     roots_probe: Arc<RootProbe>,
+    roots_capable: Arc<AtomicBool>,
     pub index: BackgroundIndex,
 }
 impl McpSession {
@@ -806,6 +807,7 @@ impl McpSession {
             root: Arc::new(Mutex::new(resolved.json())),
             lazy: Arc::new(Mutex::new(None)),
             roots_probe: Arc::new(RootProbe::default()),
+            roots_capable: Arc::new(AtomicBool::new(false)),
             index: BackgroundIndex::new(resolved.path),
         }
     }
@@ -823,6 +825,12 @@ impl McpSession {
         F: Fn(PathBuf) -> Result<Value, String> + Send + 'static,
     {
         self.index.start(move |root| build(PathBuf::from(root)));
+    }
+
+    fn client_supports_roots(message: &Value) -> bool {
+        message
+            .pointer("/params/capabilities/roots")
+            .is_some_and(Value::is_object)
     }
 
     fn client_roots(message: &Value) -> Vec<String> {
@@ -848,6 +856,8 @@ impl McpSession {
         if message.get("method").and_then(Value::as_str) != Some("initialize") {
             return;
         }
+        self.roots_capable
+            .store(Self::client_supports_roots(message), Ordering::Relaxed);
         let mut lazy = self.lazy.lock();
         if lazy.is_none() {
             *lazy = Some(LazyRootRetry::new(Self::client_roots(message)));
@@ -856,6 +866,9 @@ impl McpSession {
 
     /// Build the one `roots/list` request for a first tool call.
     pub fn roots_request(&self) -> Option<Value> {
+        if !self.roots_capable.load(Ordering::Relaxed) {
+            return None;
+        }
         let root = self.root();
         let confirmed = root["confirmed"] == true;
         let empty = self.index.is_empty();
@@ -1042,6 +1055,29 @@ mod tests {
         let index = BackgroundIndex::new(PathBuf::from("."));
         let outcome = index.wait(Duration::from_millis(50), Duration::from_millis(10));
         assert_eq!(outcome["status"], "not_started");
+    }
+
+    #[test]
+    fn roots_probe_requires_the_client_capability() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = McpSession::new(dir.path().to_path_buf(), None);
+        let initialize = |roots: bool| {
+            let capabilities = if roots {
+                json!({"roots": {}})
+            } else {
+                json!({})
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": capabilities}
+            })
+        };
+        session.on_message(&initialize(false));
+        assert!(session.roots_request().is_none());
+        session.on_message(&initialize(true));
+        assert!(session.roots_request().is_some());
     }
 
     #[test]
