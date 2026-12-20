@@ -1,6 +1,6 @@
 # CodeRadar — Rust port decision record
 
-Current state for `dev_okf` (v0.17.0). This file records the core-port
+Current state for `dev_0.18` (v0.17.1). This file records the core-port
 decisions and unit outcomes that remain relevant; historical per-release
 details live in `CHANGELOG.md` and `docs/okf-migration-plan.md`.
 

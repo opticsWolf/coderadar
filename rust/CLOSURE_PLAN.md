@@ -2,7 +2,7 @@
 
 Status: **complete — G1–G9 landed, D1–D6 passed, the D5 cutover flip is
 applied on `dev_okf`, and the OKFgraph 0.17.0 migration (Phases 0–4) is
-implemented on the same branch.** Last updated for v0.17.0.
+implemented on the same branch.** Last updated for v0.17.1.
 Companions: `rust/PORT.md` (decision record and unit log),
 `docs/okf-migration-plan.md` (OKFgraph migration plan and phases).
 
