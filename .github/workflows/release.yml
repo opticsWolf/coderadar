@@ -197,8 +197,8 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: CodeRadar ${{ github.ref_name }}
+          tag_name: ${{ github.event.inputs.version || github.ref_name }}
+          name: CodeRadar ${{ github.event.inputs.version || github.ref_name }}
           body: |
             Standalone `coderadar` binaries. These run without Python and are
             the primary product install.
@@ -228,12 +228,18 @@ jobs:
       id-token: write  # Required for trusted publishing
 
     steps:
-      - name: Download all artifacts
+      - name: Download wheels
         uses: actions/download-artifact@v4
         with:
-          pattern: '*'
+          pattern: 'wheels-*'
           path: dist
           merge-multiple: true
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
 
       - name: List artifacts
         run: ls -la dist/
