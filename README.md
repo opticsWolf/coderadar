@@ -3,7 +3,7 @@
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
 [![Python](https://img.shields.io/pypi/pyversions/coderadar-rs)](https://pypi.org/project/coderadar-rs/)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.97%2B-orange)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Languages](https://img.shields.io/badge/languages-41-brightgreen)]()
 [![Website](https://img.shields.io/badge/website-coderadar-blue)](https://opticswolf.github.io/coderadar/)
@@ -26,7 +26,7 @@ that foundation with capabilities CodeGraph doesn't have:
 | **Mutate code** | ❌ Read-only | ✅ AST-aware body replacement, indent preservation, WriteGuard safety |
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
 | **History** | ❌ | ✅ Git history and bytes read directly through `gix` — `as-of`, `changes-between`, `history` |
-| **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.19 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
+| **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.20 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
 | **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
 | **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
 | **Zero runtime boot** | 1.4s Node.js startup | ✅ <50ms — standalone Rust binary |
@@ -55,9 +55,9 @@ matrix, API guide and the external HTTP embedding configuration.
 > Migration plan: [`docs/okf-migration-plan.md`](docs/okf-migration-plan.md).
 
 ```
-Surfaces (standalone Rust binary: CLI + MCP; Python shim: CodeGraph)
+Surfaces (Rust library: `Project` API; standalone binary: CLI + MCP; Python shim: CodeGraph)
         │
-Rust workspace: rust/coderadar (facade/CLI/MCP/tests) + core_indexer
+Rust workspace: rust/coderadar (facade/CLI/MCP/library API/tests) + core_indexer
         │
 core_indexer
   Extract:  single-pass tree-sitter, 41 grammars
@@ -65,12 +65,13 @@ core_indexer
   Live:     in-memory ProjectedGraph, sub-ms queries, mutations, smells/clones
   Cache:    disposable .coderadar/cache/graph.bin (postcard, BLAKE3 fingerprint)
   History:  .git trees/blobs/diffs/path history via gix
-  Embed:    embroider 0.17.1 + ort 2.0.0-rc.13, Gemma-2 512d INT8 CPU
+  Embed:    embroider 0.17.1 + ort 2.0.0-rc.13, Gemma-2 512d INT8 CPU,
+            or OpenAI-compatible HTTP /v1/embeddings
         │
-        │ okf-ops/1 HTTP via `okf serve` (OKFgraph 0.19.0)
+        │ okf-ops/1 HTTP via `okf serve` (OKFgraph 0.20.0, schema v12)
         ▼
-OKFgraph (schema v11): annotations/comments, open items, EditEvent provenance
-chains, Commit anchors, optional CodeEntity vectors (HNSW)
+OKFgraph: annotations/comments, open items, EditEvent provenance chains,
+Commit anchors, optional CodeEntity vectors (HNSW)
 ```
 
 CodeRadar keeps **no runtime SQLite database**. The live graph is an
@@ -79,7 +80,9 @@ that is rebuilt when missing, corrupt, or stale. Durable user data
 (annotations, comments, provenance events, optional code-entity vectors) lives
 only in OKFgraph and is reached through a single-writer `okf serve` owner over
 HTTP; CodeRadar never opens `okfgraph.db` and never links OKFgraph's store
-features. Git history and committed bytes come from `.git` through `gix`.
+features. The client crate is pinned to `okfgraph = "=0.20.0"` with
+`default-features = false, features = ["client-blocking"]`. Git history and
+committed bytes come from `.git` through `gix`.
 
 | Metric | Value |
 |--------|-------|
@@ -90,7 +93,7 @@ features. Git history and committed bytes come from `.git` through `gix`.
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
 | **Embeddings** | `google/embeddinggemma-2`, 512d, INT8 CPU (FP16 CUDA when configured), preprocessing `pp2` |
-| **Durable store** | OKFgraph 0.19.0 (`okf serve`, HTTP `okf-ops/1`) for annotations/comments/provenance/entity vectors |
+| **Durable store** | OKFgraph 0.20.0 (`okf serve`, HTTP `okf-ops/1`, schema v12) for annotations/comments/provenance/entity vectors |
 
 ## Quick Start
 
@@ -392,7 +395,7 @@ patterns to handler functions via `callers()` / `callees()`.
   before-history and unavailable-content cases; no history ledger is
   persisted outside Git.
 - **Annotations, comments and open items.** All annotation operations are
-  proxies over OKFgraph 0.19.0 `okf-ops/1` (`annotations_*`, `comments_*`,
+  proxies over OKFgraph 0.20.0 `okf-ops/1` (`annotations_*`, `comments_*`,
   `open_items`). The deterministic markdown lint/repair boundary stays in
   Rust. Without `[okfgraph] enabled = true` and a live `okf serve` owner they
   fail with `OKF_UNAVAILABLE` naming the remedy.
@@ -409,7 +412,10 @@ patterns to handler functions via `callers()` / `callees()`.
   via `code_entities_upsert_embeddings` / `code_entities_search`;
   `embedding.store = "local"` writes a disposable BLAKE3-keyed
   `.coderadar/cache/vectors.bin`. Mismatched model/dimension/precision pins are
-  refused; deterministic test vectors are opt-in.
+  refused; deterministic test vectors are opt-in. Set `[embedding] endpoint_url`
+  to use an OpenAI-compatible `POST /v1/embeddings` host instead; that lane
+  works even in a build without the `embed` feature (see
+  [`docs/library.md`](docs/library.md)).
 - **Analysis.** Smell rules with confidence tiers and strictness profiles;
   cross-file type aggregation for class-scope smells; deterministic token →
   MinHash → LSH → TED clone detection; entry-point-aware dead code (including
@@ -437,7 +443,7 @@ coderadar export-annotations --out annotations.json
 # (Optionally copy .coderadar/store/coderadar.db plus -wal/-shm sidecars
 #  yourself before upgrading; the new runtime never opens them.)
 
-# 2. In v0.17, with an OKFgraph 0.19.0 owner serving the project DB:
+# 2. In v0.18, with an OKFgraph 0.20.0 owner serving the project DB:
 coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db
 ```
 
@@ -467,11 +473,16 @@ core_indexer/               # Rust core library (PyO3 `coderadar._core` + rlib)
     okf/                    # OKFgraph HTTP bridge: annotations, enrich, provenance, hash, runtime
     vector_store.rs         # OKFgraph vectors or disposable local vectors.bin
     lexical.rs              # in-memory lexical index
+    http_embed.rs           # OpenAI-compatible /v1/embeddings HTTP lane
     fs/                     # gix + watcher backends
-    lib.rs                  # PyO3 bindings + high-level `_core` functions
+    lib.rs                  # pure engine root; feature-gated PyO3 re-exports
+    python.rs               # PyO3 bindings + high-level `_core` functions (feature `python`)
 
 rust/coderadar/
-  src/                      # standalone binary (`coderadar`) + PyO3 facade (`_native`)
+  src/
+    api.rs                  # typed Rust library API (`Project`, params, rows)
+    python.rs               # PyO3 facade bindings (feature `python`)
+    cli.rs mcp.rs ...       # standalone binary front ends
   python/coderadar/         # installed wheel shim package, bundled skills/docs
 
 py_agent/src/coderadar/     # Python reference implementation (tests/diff only; not shipped)
@@ -514,6 +525,9 @@ precision = "int8"
 device = "cpu"
 preprocess_version = 2
 store = "okfgraph"          # or "local" for disposable .coderadar/cache/vectors.bin
+# endpoint_url = "http://127.0.0.1:8080"   # or use an OpenAI-compatible /v1/embeddings host
+# api_key_env = "SILK_ONNX_TOKEN"        # optional bearer token env var
+# timeout_ms = 120000
 
 [okfgraph]
 # Start the owner with `okf --db-path okfgraph.db serve`, then set enabled = true.

@@ -1,7 +1,7 @@
 # CodeRadar Architecture
 
-> **Living document.** Baseline: v0.17.1 (`dev_0.18`), OKFgraph 0.19.0
-> (`okf-ops/1`, schema v11), Rust workspace `core_indexer` + `coderadar`.
+> **Living document.** Baseline: v0.18.0, OKFgraph 0.20.0
+> (`okf-ops/1`, schema v12), Rust workspace `core_indexer` + `coderadar`.
 > Update with feature commits the way `CHANGELOG.md` is updated — a section
 > that describes behavior the code no longer has is a bug. Historical
 > decisions and release notes live in `CHANGELOG.md` and
@@ -35,8 +35,8 @@ Six ideas explain the design:
    caches are discarded and rebuilt from source.
 6. **OKFgraph owns durable knowledge.** Annotations, comments, open items,
    edit-event provenance and optional code-entity vectors live in an OKFgraph
-   0.19.0 database owned by one `okf serve` process. CodeRadar talks HTTP
-   (`okf-ops/1`) only; it never opens or links the OKFgraph store.
+   0.20.0 database (schema v12) owned by one `okf serve` process. CodeRadar
+   talks HTTP (`okf-ops/1`) only; it never opens or links the OKFgraph store.
 
 ---
 
@@ -44,21 +44,24 @@ Six ideas explain the design:
 
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
+│  Rust library: `coderadar::api::Project` (typed params/rows)      │
 │  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (45 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
                                 │ one shared op contract
 ┌─ Rust workspace ───────────────▼─────────────────────────────────┐
-│  rust/coderadar   facade, CLI parser, MCP server, PyO3 `_native` │
+│  rust/coderadar   library API, facade, CLI parser, MCP server,    │
+│                   PyO3 `_native`                                  │
 │  core_indexer     extraction, resolution, live graph, mutations,  │
 │                   analysis, query engine, cache, Git history,     │
-│                   OKFgraph client, vector store, PyO3 `_core`     │
+│                   OKFgraph client, vector store, HTTP embeddings, │
+│                   PyO3 `_core`                                    │
 └───────────────────────────────┬─────────────────────────────────┘
                                 │
       ┌─────────────────────────┼──────────────────────────────┐
       ▼                         ▼                              ▼
-  Working tree + Git      .coderadar/cache/               OKFgraph 0.19.0
+  Working tree + Git      .coderadar/cache/               OKFgraph 0.20.0
   via gix                 graph.bin (disposable)          `okf serve` owner
   history/bytes           + vectors.bin (optional local)  HTTP okf-ops/1
 ```
@@ -83,8 +86,10 @@ one OKFgraph database.
 core_indexer/                  Rust library crate (`coderadar._core` + rlib)
   queries/*.scm                41 tree-sitter query files
   src/
-    lib.rs                     PyO3 module root and high-level entry points
+    lib.rs                     pure engine root; feature-gated PyO3 re-exports
+    python.rs                  PyO3 bindings + high-level entry points (feature `python`)
     api.rs                     Pure-Rust operations façade
+    http_embed.rs              OpenAI-compatible `/v1/embeddings` HTTP lane
     extract/                   single-pass walker/tagger/spans/docstrings/decorators
     resolve/                   import, signature, framework and embedding cascade
     graph/                     ProjectedGraph, indexing, resolution, persistence,
@@ -102,8 +107,8 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     annotations.rs             deterministic markdown lint/repair boundary
     fs/                        gix + watcher backends
     ffi_*.rs                   PyO3 boundary modules (config, git, watcher, synthetic)
-rust/coderadar/                standalone binary + PyO3 `_native` facade
-  src/{cli,mcp,port,render*,assets,usage,state,visualize}.rs
+rust/coderadar/                standalone binary + Rust library API + PyO3 `_native` facade
+  src/{api,python,cli,mcp,port,render*,assets,usage,state,visualize}.rs
   python/coderadar/            wheel shim package + bundled skills/docs
 py_agent/src/coderadar/        reference Python package (tests/diff only)
 tests/                         Python test suite + checked-in fixtures
@@ -203,6 +208,9 @@ All digests are lowercase hex in JSON/keys. The contract vectors are pinned in
   Python ML runtime. Model `google/embeddinggemma-2`, dimension `512`, CPU
   precision `int8`, CUDA `fp16` when explicitly configured; preprocessing
   version `2` (`pp2`). `precision = "auto"`/`fp32` mismatches are refused.
+  Alternatively `[embedding] endpoint_url` (with optional `api_key_env` and
+  `timeout_ms`) uses an OpenAI-compatible `POST /v1/embeddings` host and works
+  without the `embed` feature or local ONNX Runtime.
 - **Embed-what:** functions, classes and modules embed `signature + docstring`
   (or signature/name fallback); other entity kinds embed `signature or name`;
   routes carry no vectors.
@@ -223,11 +231,13 @@ All digests are lowercase hex in JSON/keys. The contract vectors are pinned in
 ## 7. OKFgraph bridge
 
 `core_indexer/src/okf/` wraps the `okfgraph` client crate (version pinned to
-0.19.0, `default-features = false`, feature `client-blocking` only — no store,
+0.20.0, `default-features = false`, feature `client-blocking` only — no store,
 database or embed features). It discovers a running `okf serve` owner from
 `[okfgraph]` (`db_path`/`url`, optional `token_file`) and sends `okf-ops/1`
 HTTP operations. CodeRadar never opens `okfgraph.db` and never modifies
-OKFgraph sources.
+OKFgraph sources. OKFgraph 0.20.0 uses schema v12; CodeRadar uses its
+annotation, provenance and code-entity vector tables/ops, not the agent-session
+tables.
 
 Configuration `[okfgraph]` generated by `coderadar init`:
 `enabled = false`, `repo_id` (canonical project root with forward slashes, or
