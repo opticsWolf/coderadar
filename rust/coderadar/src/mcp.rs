@@ -10,13 +10,16 @@ use serde_json::{Value, json};
 
 static SESSION: OnceLock<McpSession> = OnceLock::new();
 
+fn api_project() -> crate::api::Project {
+    crate::api::Project::attached(&served_root())
+}
+
+fn api_rows(rows: Vec<crate::api::Row>) -> Vec<Value> {
+    rows.into_iter().map(Value::from).collect()
+}
+
 pub(crate) fn coldstart(root: PathBuf) -> Result<Value, String> {
-    let path = root.to_string_lossy().into_owned();
-    let report = core_indexer::api::coldstart_build_graph(&path, true)?;
-    if let Some(store) = report.get("store").and_then(Value::as_str) {
-        crate::state::load_from(std::path::Path::new(store), &root)?;
-    }
-    Ok(report)
+    crate::state::coldstart(root)
 }
 
 fn tool_result(id: Value, result: Result<String, String>, shared: bool) -> Value {
@@ -399,19 +402,23 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
     }
     match name {
         "coderadar_status" => {
-            let root = served_root();
-            let value = crate::cli::status_value(&root);
+            let value = api_project()
+                .status(crate::api::StatusParams {})
+                .map(Value::from)?;
             crate::render_remaining::status(value)
         }
         "coderadar_explore" => {
             let query_text = a.str("query");
             let symbol_list = a.strings("symbols");
-            match crate::port::explore(
-                query_text.clone(),
-                symbol_list.clone(),
-                a.str("direction"),
-                a.i64("max_files"),
-            ) {
+            match api_project()
+                .explore(crate::api::ExploreParams {
+                    query: query_text.clone(),
+                    symbols: symbol_list.clone(),
+                    direction: a.str("direction"),
+                    max_files: a.i64("max_files"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_data::explore(&result),
                 Err(error) if error.starts_with("InvalidRequest: ") => {
                     crate::render_remaining::explore_usage(None)
@@ -437,7 +444,14 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                         .to_string(),
                 );
             }
-            match crate::port::search(query.clone(), kind.clone(), top_k) {
+            match api_project()
+                .search(crate::api::SearchParams {
+                    query: query.clone(),
+                    kind: kind.clone(),
+                    top_k,
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => crate::render_data::search(
                     &query,
                     kind.as_deref(),
@@ -449,7 +463,13 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             }
         }
         "coderadar_node" => {
-            match crate::port::node(a.str("entity_id"), a.bool("include_neighbors")) {
+            match api_project()
+                .node(crate::api::NodeParams {
+                    entity_id: a.str("entity_id"),
+                    include_neighbors: a.bool("include_neighbors"),
+                })
+                .map(Value::from)
+            {
                 Ok(entity) => {
                     let prefix = stale_prefix(&entity)?;
                     let text = crate::render_data::node(&entity)?;
@@ -460,7 +480,12 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         }
         "coderadar_callers" => {
             let entity_id = a.str("entity_id");
-            match crate::port::callers(entity_id.clone()) {
+            match api_project()
+                .callers(crate::api::CallersParams {
+                    entity_id: entity_id.clone(),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => {
                     if rows.is_empty()
                         && crate::port::find_entity(entity_id.clone())?.is_none()
@@ -476,7 +501,12 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         }
         "coderadar_callees" => {
             let entity_id = a.str("entity_id");
-            match crate::port::callees(entity_id.clone()) {
+            match api_project()
+                .callees(crate::api::CalleesParams {
+                    entity_id: entity_id.clone(),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => {
                     if rows.is_empty()
                         && crate::port::find_entity(entity_id.clone())?.is_none()
@@ -492,7 +522,13 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         }
         "coderadar_affected" => {
             let entity_id = a.str("entity_id");
-            match crate::port::affected(entity_id.clone(), a.i64("max_depth")) {
+            match api_project()
+                .affected(crate::api::AffectedParams {
+                    entity_id: entity_id.clone(),
+                    max_depth: a.i64("max_depth"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => {
                     let prefix = match result.get("entity") {
                         Some(entity) => stale_prefix(entity)?,
@@ -504,13 +540,24 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 Err(error) => Ok(op_error_text(&error, None)),
             }
         }
-        "coderadar_resolve" => match crate::port::resolve(a.str("name"), a.i64("limit")) {
+        "coderadar_resolve" => match api_project()
+            .resolve(crate::api::ResolveParams {
+                name: a.str("name"),
+                limit: a.i64("limit"),
+            })
+            .map(Value::from)
+        {
             Ok(result) => crate::render_data::resolve(&result, "`coderadar_search`"),
             Err(error) => Ok(op_error_text(&error, None)),
         },
         "coderadar_query" => {
             let query = a.str("query");
-            match crate::port::query(query.clone()) {
+            match api_project()
+                .query(crate::api::QueryParams {
+                    query: query.clone(),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => crate::render_data::query(&query, &rows, Some(30)),
                 Err(error) => {
                     if error.starts_with("InvalidRequest: ") {
@@ -537,28 +584,41 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 );
             }
             let query_text = raw_query.as_str().unwrap_or("").to_string();
-            match crate::port::search_similar_op(raw_query, a.i64("top_k")) {
-                Ok(value) => {
-                    let rows = value.as_array().cloned().unwrap_or_default();
-                    crate::render_remaining::search_similar(query_text, rows)
-                }
+            match crate::api::EmbeddingQuery::from_value(raw_query).and_then(|query| {
+                api_project().search_similar(crate::api::SearchSimilarParams {
+                    query,
+                    top_k: a.i64("top_k"),
+                })
+            }) {
+                Ok(rows) => crate::render_remaining::search_similar(query_text, api_rows(rows)),
                 Err(error) => Ok(embedding_error_text(&error)),
             }
         }
         "coderadar_search_hybrid" => {
             let raw_query = raw.get("query").cloned().unwrap_or(Value::Null);
             let display = raw_query.as_str().unwrap_or("").to_string();
-            match crate::port::search_hybrid_op(raw_query, a.i64("top_k"), String::new()) {
-                Ok(value) => crate::render_remaining::search_hybrid(display, value),
+            match crate::api::EmbeddingQuery::from_value(raw_query).and_then(|query| {
+                api_project().search_hybrid(crate::api::SearchHybridParams {
+                    query,
+                    top_k: a.i64("top_k"),
+                    query_text: String::new(),
+                })
+            }) {
+                Ok(rows) => {
+                    crate::render_remaining::search_hybrid(display, Value::Array(api_rows(rows)))
+                }
                 Err(error) => Ok(embedding_error_text(&error)),
             }
         }
         "coderadar_compute_embeddings" => {
-            match crate::port::compute_embeddings_op(
-                a.opt_str("model_name"),
-                32,
-                a.bool("recompute"),
-            ) {
+            match api_project()
+                .compute_embeddings(crate::api::ComputeEmbeddingsParams {
+                    model_name: a.opt_str("model_name"),
+                    recompute: a.bool("recompute"),
+                    batch_size: 32,
+                })
+                .map(Value::from)
+            {
                 Ok(metrics) => crate::render_remaining::compute_embeddings(
                     metrics,
                     "`coderadar_search_similar`".to_string(),
@@ -566,23 +626,37 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 Err(error) => Ok(compute_embeddings_error_text(&error)),
             }
         }
-        "coderadar_module_children" => match crate::port::module_children(a.str("module_id")) {
+        "coderadar_module_children" => match api_project()
+            .module_children(crate::api::ModuleChildrenParams {
+                module_id: a.str("module_id"),
+            })
+            .map(Value::from)
+        {
             Ok(result) => crate::render_data::module_children(&result),
             Err(error) => Ok(op_error_text(&error, None)),
         },
         "coderadar_diagnose" => {
-            match crate::port::diagnose(a.bool("unresolved"), a.bool("low_confidence")) {
+            match api_project()
+                .diagnose(crate::api::DiagnoseParams {
+                    unresolved: a.bool("unresolved"),
+                    low_confidence: a.bool("low_confidence"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::diagnose(result),
                 Err(error) => Ok(op_error_text(&error, None)),
             }
         }
         "coderadar_traverse" => {
-            match crate::port::traverse(
-                a.str("entity_id"),
-                a.str("direction"),
-                a.strings("edge_kinds"),
-                a.i64("max_depth"),
-            ) {
+            match api_project()
+                .traverse(crate::api::TraverseParams {
+                    entity_id: a.str("entity_id"),
+                    direction: a.str("direction"),
+                    edge_kinds: a.strings("edge_kinds"),
+                    max_depth: a.i64("max_depth"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_data::traverse(&result),
                 Err(error) if error.starts_with("EngineError: ") => {
                     Ok(format!("Traversal failed: {}", error_detail(&error)))
@@ -593,7 +667,14 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         "coderadar_get_smells" => {
             let entity_id = a.opt_str("entity_id");
             let rule_id = a.opt_str("rule_id");
-            match crate::port::get_smells(entity_id.clone(), rule_id.clone(), a.str("strictness")) {
+            match api_project()
+                .get_smells(crate::api::GetSmellsParams {
+                    entity_id: entity_id.clone(),
+                    rule_id: rule_id.clone(),
+                    strictness: a.str("strictness"),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => {
                     crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref())
                 }
@@ -602,11 +683,14 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         }
         "coderadar_dead_code" => {
             let min_confidence = a.f64("min_confidence");
-            match crate::port::dead_code(
-                min_confidence,
-                a.bool("include_test_reachable"),
-                a.i64("max_findings"),
-            ) {
+            match api_project()
+                .dead_code(crate::api::DeadCodeParams {
+                    min_confidence,
+                    include_test_reachable: a.bool("include_test_reachable"),
+                    max_findings: a.i64("max_findings"),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => crate::render_data::dead_code(&rows, min_confidence),
                 Err(error) => Ok(op_error_text(&error, Some("Dead-code detection failed"))),
             }
@@ -614,7 +698,14 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         "coderadar_find_clones" => {
             let min_lines = a.i64("min_lines");
             let min_similarity = a.f64("min_similarity");
-            match crate::port::find_clones(min_lines, min_similarity, a.i64("max_groups")) {
+            match api_project()
+                .find_clones(crate::api::FindClonesParams {
+                    min_lines,
+                    min_similarity,
+                    max_groups: a.i64("max_groups"),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => crate::render_data::find_clones(&rows, min_lines, min_similarity),
                 Err(error) if error.starts_with("EngineError: ") => {
                     let detail = error_detail(&error);
@@ -631,13 +722,24 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
         }
         "coderadar_find_scaffolding" => {
             let include_secrets = a.bool("include_secrets");
-            match crate::port::find_scaffolding(include_secrets, a.i64("max_findings")) {
+            match api_project()
+                .find_scaffolding(crate::api::FindScaffoldingParams {
+                    include_secrets,
+                    max_findings: a.i64("max_findings"),
+                })
+                .map(api_rows)
+            {
                 Ok(rows) => crate::render_data::find_scaffolding(&rows, include_secrets),
                 Err(error) => Ok(op_error_text(&error, Some("Scaffold scan failed"))),
             }
         }
         "coderadar_annotations_on" => {
-            match crate::annotations_ops::annotations_on(&a.str("target")) {
+            match api_project()
+                .annotations_on(crate::api::AnnotationsOnParams {
+                    target: a.str("target"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::annotation_versions(result),
                 Err(error) if error.starts_with("EngineError: ") => {
                     Ok(format!("Annotations read failed: {}", error_detail(&error)))
@@ -645,7 +747,12 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 Err(error) => Ok(op_error_text(&error, Some("Annotations read"))),
             }
         }
-        "coderadar_comments_on" => match crate::annotations_ops::comments_on(&a.str("target")) {
+        "coderadar_comments_on" => match api_project()
+            .comments_on(crate::api::CommentsOnParams {
+                target: a.str("target"),
+            })
+            .map(Value::from)
+        {
             Ok(result) => crate::render_remaining::annotation_versions(result),
             Err(error) if error.starts_with("EngineError: ") => {
                 Ok(format!("Comments read failed: {}", error_detail(&error)))
@@ -653,7 +760,10 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             Err(error) => Ok(op_error_text(&error, Some("Comments read"))),
         },
         "coderadar_annotation_history" => {
-            match crate::annotations_ops::annotation_history(&a.str("id")) {
+            match api_project()
+                .annotation_history(crate::api::AnnotationHistoryParams { id: a.str("id") })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::annotation_versions(result),
                 Err(error) if error.starts_with("EngineError: ") => Ok(format!(
                     "Annotation history failed: {}",
@@ -663,7 +773,10 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             }
         }
         "coderadar_comment_history" => {
-            match crate::annotations_ops::comment_history(&a.str("id")) {
+            match api_project()
+                .comment_history(crate::api::CommentHistoryParams { id: a.str("id") })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::annotation_versions(result),
                 Err(error) if error.starts_with("EngineError: ") => {
                     Ok(format!("Comment history failed: {}", error_detail(&error)))
@@ -672,7 +785,12 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             }
         }
         "coderadar_open_items" => {
-            match crate::annotations_ops::open_items(a.opt_str("scope").as_deref()) {
+            match api_project()
+                .open_items(crate::api::OpenItemsParams {
+                    scope: a.opt_str("scope"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::open_items(result),
                 Err(error) if error.starts_with("EngineError: ") => {
                     Ok(format!("Open items failed: {}", error_detail(&error)))
@@ -681,16 +799,18 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             }
         }
         "coderadar_as_of" => {
-            match crate::port::as_of(
-                a.str("timestamp"),
-                a.str("query"),
-                a.strings("symbols"),
-                a.str("branch"),
-                a.bool("strict"),
-                a.opt_str("at"),
-                a.bool("valid"),
-                None,
-            ) {
+            match api_project()
+                .as_of(crate::api::AsOfParams {
+                    timestamp: a.str("timestamp"),
+                    query: a.str("query"),
+                    symbols: a.strings("symbols"),
+                    branch: a.str("branch"),
+                    strict: a.bool("strict"),
+                    at: a.opt_str("at"),
+                    valid: a.bool("valid"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_data::as_of(
                     &result,
                     None,
@@ -704,14 +824,16 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
             }
         }
         "coderadar_changes_between" => {
-            match crate::port::changes_between(
-                a.str("t1"),
-                a.str("t2"),
-                a.opt_str("scope"),
-                a.str("branch"),
-                a.bool("valid"),
-                None,
-            ) {
+            match api_project()
+                .changes_between(crate::api::ChangesBetweenParams {
+                    t1: a.str("t1"),
+                    t2: a.str("t2"),
+                    scope: a.opt_str("scope"),
+                    branch: a.str("branch"),
+                    valid: a.bool("valid"),
+                })
+                .map(Value::from)
+            {
                 Ok(result) => crate::render_remaining::changes_between(result, 25),
                 Err(error) if error.starts_with("EngineError: ") => {
                     Ok(format!("History diff failed: {}", error_detail(&error)))
@@ -719,51 +841,75 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
                 Err(error) => Ok(op_error_text(&error, Some("History diff"))),
             }
         }
-        "coderadar_replace_body" => edit_message(crate::port::replace_body(
-            a.str("entity_id"),
-            a.str("new_body"),
-            a.opt_str("expected_hash"),
-            dry_run(raw),
-            None,
-        )),
-        "coderadar_update_signature" => edit_message(crate::port::update_signature(
-            a.str("entity_id"),
-            a.str("new_signature"),
-            a.bool("inject_defaults"),
-            dry_run(raw),
-            None,
-        )),
-        "coderadar_rename" => edit_message(crate::port::rename(
-            a.str("entity_id"),
-            a.str("new_name"),
-            dry_run(raw),
-            None,
-        )),
-        "coderadar_create_entity" => edit_message(crate::port::create_entity(
-            a.str("file_path"),
-            a.str("language"),
-            a.str("kind"),
-            a.str("name"),
-            a.str("body"),
-            a.strings("decorators"),
-            a.str("anchor"),
-            a.opt_str("signature"),
-            dry_run(raw),
-            None,
-        )),
-        "coderadar_reindex" => {
-            let root = crate::state::root()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
-            match crate::port::reindex_with_op(&root, a.bool("with_embeddings"), a.bool("full")) {
-                Ok(value) => crate::render_remaining::reindex(value),
-                Err(error) => Ok(format!("Reindex failed: {}", error_detail(&error))),
-            }
-        }
+        "coderadar_replace_body" => edit_message(
+            api_project()
+                .replace_body(crate::api::ReplaceBodyParams {
+                    entity_id: a.str("entity_id"),
+                    new_body: a.str("new_body"),
+                    expected_hash: a.opt_str("expected_hash"),
+                    dry_run: dry_run(raw),
+                    session_id: None,
+                })
+                .map(Value::from),
+        ),
+        "coderadar_update_signature" => edit_message(
+            api_project()
+                .update_signature(crate::api::UpdateSignatureParams {
+                    entity_id: a.str("entity_id"),
+                    new_signature: a.str("new_signature"),
+                    inject_defaults: a.bool("inject_defaults"),
+                    dry_run: dry_run(raw),
+                    session_id: None,
+                })
+                .map(Value::from),
+        ),
+        "coderadar_rename" => edit_message(
+            api_project()
+                .rename(crate::api::RenameParams {
+                    entity_id: a.str("entity_id"),
+                    new_name: a.str("new_name"),
+                    dry_run: dry_run(raw),
+                    session_id: None,
+                })
+                .map(Value::from),
+        ),
+        "coderadar_create_entity" => edit_message(
+            api_project()
+                .create_entity(crate::api::CreateEntityParams {
+                    file_path: a.str("file_path"),
+                    language: a.str("language"),
+                    kind: a.str("kind"),
+                    name: a.str("name"),
+                    body: a.str("body"),
+                    decorators: a.strings("decorators"),
+                    anchor: a.str("anchor"),
+                    signature: a.opt_str("signature"),
+                    dry_run: dry_run(raw),
+                    session_id: None,
+                })
+                .map(Value::from),
+        ),
+        "coderadar_reindex" => match api_project()
+            .reindex(crate::api::ReindexParams {
+                with_embeddings: a.bool("with_embeddings"),
+                full: a.bool("full"),
+            })
+            .map(Value::from)
+        {
+            Ok(value) => crate::render_remaining::reindex(value),
+            Err(error) => Ok(format!("Reindex failed: {}", error_detail(&error))),
+        },
         "coderadar_update_file" => {
             let file_path = a.str("file_path");
             let content = a.opt_str("content");
-            match crate::port::update_file(file_path.clone(), content.clone(), None) {
+            match api_project()
+                .update_file(crate::api::UpdateFileParams {
+                    file_path: file_path.clone(),
+                    content: content.clone(),
+                    session_id: None,
+                })
+                .map(Value::from)
+            {
                 Ok(report) => {
                     crate::render_data::update_file(&file_path, &report, content.is_some())
                 }
@@ -894,15 +1040,19 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
             core_indexer::api::lsp_override_edges(&root.to_string_lossy(), edges)
         }
         "coderadar_context" => core_indexer::api::graphrag_mcp(raw),
-        "coderadar_cycles" => {
-            crate::port::cycles(a.str("level"), a.i64("min_size")).map(Value::Array)
-        }
-        "coderadar_coupling" => crate::port::coupling(
-            a.i64("min_fanout"),
-            a.i64("min_complexity"),
-            a.opt_str("types"),
-        )
-        .map(Value::Array),
+        "coderadar_cycles" => api_project()
+            .cycles(crate::api::CyclesParams {
+                level: a.str("level"),
+                min_size: a.i64("min_size"),
+            })
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_coupling" => api_project()
+            .coupling(crate::api::CouplingParams {
+                min_fanout: a.i64("min_fanout"),
+                min_complexity: a.i64("min_complexity"),
+                types: a.opt_str("types"),
+            })
+            .map(|rows| Value::Array(api_rows(rows))),
         other => Err(format!("unknown tool `{other}`")),
     }
 }

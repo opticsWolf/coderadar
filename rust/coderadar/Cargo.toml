@@ -14,14 +14,25 @@ description = "Live semantic code graph: CLI, MCP server, and Python bindings"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-core_indexer = { version = "=0.17.1", path = "../../core_indexer" }
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+core_indexer = { version = "=0.18.0", path = "../../core_indexer", default-features = false }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"], optional = true }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 regex = "1"
 fancy-regex = "0.14"
 pathdiff = "0.2"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
+
+[features]
+default = ["python", "embed", "cli", "mcp"]
+# PyO3 extension module and bindings (core_indexer `_core` included).
+python = ["dep:pyo3", "core_indexer/python"]
+# In-process embeddings via embroider/ort.
+embed = ["core_indexer/embed"]
+# `coderadar` CLI binary (clap).
+cli = ["dep:clap"]
+# MCP stdio server layer.
+mcp = []
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -33,3 +44,4 @@ trivial_numeric_casts = "warn"
 [[bin]]
 name = "coderadar"
 path = "src/main.rs"
+required-features = ["cli"]

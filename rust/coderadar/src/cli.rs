@@ -109,7 +109,7 @@ fn classify_error(message: String) -> Failure {
     }
     Failure { message, code: 1 }
 }
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{annotations_ops as notes, port, render, state};
 
@@ -423,12 +423,14 @@ enum Command {
     #[command(external_subcommand)]
     External(Vec<String>),
     /// Model Context Protocol server
+    #[cfg(feature = "mcp")]
     Mcp {
         #[command(subcommand)]
         action: McpCommand,
     },
 }
 
+#[cfg(feature = "mcp")]
 #[derive(Subcommand)]
 enum McpCommand {
     /// Serve JSON-RPC on stdin/stdout
@@ -576,7 +578,10 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                         println!("{}", pretty(&core_indexer::api::stats_full(&snap))?);
                     }
                     _ if trimmed.starts_with("query ") => {
-                        let rows = port::query(trimmed[6..].to_string())?;
+                        let rows =
+                            api_rows(api_project(project).query(crate::api::QueryParams {
+                                query: trimmed[6..].to_string(),
+                            })?);
                         if rows.is_empty() {
                             println!("No results");
                         }
@@ -585,16 +590,21 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                         }
                     }
                     _ if trimmed.starts_with("traverse ") => {
-                        let value = port::traverse(
-                            trimmed[9..].trim().to_string(),
-                            "both".to_string(),
-                            None,
-                            3,
-                        )?;
+                        let value: Value = api_project(project)
+                            .traverse(crate::api::TraverseParams {
+                                entity_id: trimmed[9..].trim().to_string(),
+                                direction: "both".to_string(),
+                                edge_kinds: None,
+                                max_depth: 3,
+                            })?
+                            .into();
                         println!("{}", pretty(&value)?);
                     }
                     _ if trimmed.starts_with("callers ") => {
-                        let rows = port::callers(trimmed[8..].trim().to_string())?;
+                        let rows =
+                            api_rows(api_project(project).callers(crate::api::CallersParams {
+                                entity_id: trimmed[8..].trim().to_string(),
+                            })?);
                         if rows.is_empty() {
                             println!("No callers found for {}", trimmed[8..].trim());
                         }
@@ -685,8 +695,13 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                         .unwrap_or(std::path::Path::new(&path))
                         .to_string_lossy()
                         .replace('\\', "/");
-                    match port::update_file(rel.clone(), None, None) {
+                    match api_project(project).update_file(crate::api::UpdateFileParams {
+                        file_path: rel.clone(),
+                        content: None,
+                        session_id: None,
+                    }) {
                         Ok(report) => {
+                            let report: Value = report.into();
                             println!("updated {rel}: {}", pretty(&report)?);
                             flush_stdout();
                             let _ = port::refresh_framework_file(
@@ -944,11 +959,14 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         },
         "get-smells" => {
             ensure_loaded(project)?;
-            let rows = port::get_smells(
-                external_flag("--entity-id"),
-                external_flag("--rule-id"),
-                external_flag("--strictness").unwrap_or_else(|| "normal".to_string()),
-            )?;
+            let rows = api_rows(
+                api_project(project).get_smells(crate::api::GetSmellsParams {
+                    entity_id: external_flag("--entity-id"),
+                    rule_id: external_flag("--rule-id"),
+                    strictness: external_flag("--strictness")
+                        .unwrap_or_else(|| "normal".to_string()),
+                })?,
+            );
             let entity_id = external_flag("--entity-id");
             let rule_id = external_flag("--rule-id");
             let format = external_format(tail)?;
@@ -958,17 +976,19 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         }
         "find-clones" => {
             ensure_loaded(project)?;
-            let rows = port::find_clones(
-                external_flag("--min-lines")
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(10),
-                external_flag("--min-similarity")
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .unwrap_or(0.8),
-                external_flag("--max-groups")
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(100),
-            )?;
+            let rows = api_rows(
+                api_project(project).find_clones(crate::api::FindClonesParams {
+                    min_lines: external_flag("--min-lines")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(10),
+                    min_similarity: external_flag("--min-similarity")
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .unwrap_or(0.8),
+                    max_groups: external_flag("--max-groups")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(100),
+                })?,
+            );
             let min_lines = external_flag("--min-lines")
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(10);
@@ -982,12 +1002,14 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         }
         "find-scaffolding" => {
             ensure_loaded(project)?;
-            let rows = port::find_scaffolding(
-                tail.iter().any(|value| value == "--include-secrets"),
-                external_flag("--max-findings")
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(100),
-            )?;
+            let rows = api_rows(
+                api_project(project).find_scaffolding(crate::api::FindScaffoldingParams {
+                    include_secrets: tail.iter().any(|value| value == "--include-secrets"),
+                    max_findings: external_flag("--max-findings")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(100),
+                })?,
+            );
             let include_secrets = tail.iter().any(|value| value == "--include-secrets");
             let format = external_format(tail)?;
             emit_result(&Value::Array(rows.clone()), &format, |_| {
@@ -1087,7 +1109,11 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let target = tail
                 .first()
                 .ok_or_else(|| "missing target id".to_string())?;
-            let value = notes::comments_on(target)?;
+            let value: Value = api_project(project)
+                .comments_on(crate::api::CommentsOnParams {
+                    target: target.clone(),
+                })?
+                .into();
             let format = external_format(tail)?;
             emit_result(&value, &format, |value| {
                 port::annotation_versions(value.clone())
@@ -1098,7 +1124,9 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let id = tail
                 .first()
                 .ok_or_else(|| "missing annotation id".to_string())?;
-            let value = notes::annotation_history(id)?;
+            let value: Value = api_project(project)
+                .annotation_history(crate::api::AnnotationHistoryParams { id: id.clone() })?
+                .into();
             let format = external_format(tail)?;
             emit_result(&value, &format, |value| {
                 port::annotation_versions(value.clone())
@@ -1109,7 +1137,9 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let id = tail
                 .first()
                 .ok_or_else(|| "missing comment id".to_string())?;
-            let value = notes::comment_history(id)?;
+            let value: Value = api_project(project)
+                .comment_history(crate::api::CommentHistoryParams { id: id.clone() })?
+                .into();
             let format = external_format(tail)?;
             emit_result(&value, &format, |value| {
                 port::annotation_versions(value.clone())
@@ -1120,7 +1150,11 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let id = tail
                 .first()
                 .ok_or_else(|| "missing module id".to_string())?;
-            let value = port::module_children(id.clone())?;
+            let value: Value = api_project(project)
+                .module_children(crate::api::ModuleChildrenParams {
+                    module_id: id.clone(),
+                })?
+                .into();
             let format = external_format(tail)?;
             emit_result(&value, &format, crate::render_data::module_children)?;
         }
@@ -1133,7 +1167,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 .and_then(|i| tail.get(i + 1))
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(5);
-            let value = port::resolve(name.clone(), limit)?;
+            let value: Value = api_project(project)
+                .resolve(crate::api::ResolveParams {
+                    name: name.clone(),
+                    limit,
+                })?
+                .into();
             let format = external_format(tail)?;
             emit_result(&value, &format, |value| {
                 crate::render_data::resolve(value, "`coderadar search`")
@@ -1147,7 +1186,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 unresolved = true;
                 low_confidence = true;
             }
-            let result = port::diagnose(unresolved, low_confidence)?;
+            let result: Value = api_project(project)
+                .diagnose(crate::api::DiagnoseParams {
+                    unresolved,
+                    low_confidence,
+                })?
+                .into();
             let format = external_format(tail)?;
             emit(&result, &format, |_| {
                 port::render_diagnose(result.clone()).unwrap_or_default()
@@ -1168,7 +1212,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         }
         "reindex" => {
             let root = find_root(project);
-            let result = port::reindex_op(&root)?;
+            let result: Value = api_project(&root)
+                .reindex(crate::api::ReindexParams {
+                    with_embeddings: false,
+                    full: false,
+                })?
+                .into();
             if external_flag("--format").as_deref() == Some("json") {
                 println!("{}", pretty(&result)?);
             } else {
@@ -1490,6 +1539,14 @@ fn root(cli: &Cli) -> PathBuf {
     find_root(&start)
 }
 
+fn api_project(root: &Path) -> crate::api::Project {
+    crate::api::Project::attached(root)
+}
+
+fn api_rows(rows: Vec<crate::api::Row>) -> Vec<Value> {
+    rows.into_iter().map(Into::into).collect()
+}
+
 fn ensure_loaded(root: &Path) -> Result<(), String> {
     if state::projection().is_none() {
         state::load(root)?;
@@ -1574,36 +1631,6 @@ fn emit_result(
         println!("{}", text(value)?);
     }
     Ok(())
-}
-
-pub(crate) fn status_value(root: &Path) -> Value {
-    let config = root.join(".coderadar.toml");
-    let store = state::default_store_path(root);
-    let loaded = state::projection();
-    let (stats, store_fresh) = match &loaded {
-        Some(snap) => {
-            let fresh = std::fs::metadata(&store).ok().map(|_| true);
-            (Some(core_indexer::api::stats_full(snap)), fresh)
-        }
-        None => (None, None),
-    };
-    let age_seconds = stats.as_ref().and_then(|stats| {
-        let indexed_at = stats.get("indexed_at").and_then(Value::as_f64)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs_f64();
-        Some((now - indexed_at).max(0.0))
-    });
-    serde_json::json!({
-        "root": root.to_string_lossy(),
-        "config": if config.is_file() { json!(config.to_string_lossy()) } else { Value::Null },
-        "store": if store.is_file() { json!(store.to_string_lossy()) } else { Value::Null },
-        "loaded": loaded.is_some(),
-        "store_fresh": store_fresh,
-        "age_seconds": age_seconds,
-        "stats": stats,
-    })
 }
 
 /// Execute the CLI entry point and return the process exit code.
@@ -1767,7 +1794,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Command::Status { format } => {
             let _ = ensure_loaded(&project);
-            let value = status_value(&project);
+            let value: Value = api_project(&project)
+                .status(crate::api::StatusParams {})?
+                .into();
             emit_result(&value, &format, |value| port::status(value.clone()))?;
             if format == "text" {
                 print_effective_excludes(&project);
@@ -1780,7 +1809,11 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::search(query.clone(), kind.clone(), top_k)?;
+            let rows = api_rows(api_project(&project).search(crate::api::SearchParams {
+                query: query.clone(),
+                kind: kind.clone(),
+                top_k,
+            })?);
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::search(
                     &query,
@@ -1793,12 +1826,19 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Command::Node { id, neighbors } => {
             ensure_loaded(&project)?;
-            let entity = port::node(id, neighbors)?;
+            let entity: Value = api_project(&project)
+                .node(crate::api::NodeParams {
+                    entity_id: id,
+                    include_neighbors: neighbors,
+                })?
+                .into();
             emit_result(&entity, &cli.format, crate::render_data::node)?;
         }
         Command::Callers { id } => {
             ensure_loaded(&project)?;
-            let rows = port::callers(id.clone())?;
+            let rows = api_rows(api_project(&project).callers(crate::api::CallersParams {
+                entity_id: id.clone(),
+            })?);
             if cli.format == "json" {
                 println!("{}", pretty(&Value::Array(rows))?);
             } else if rows.is_empty() {
@@ -1813,7 +1853,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Command::Callees { id } => {
             ensure_loaded(&project)?;
-            let rows = port::callees(id.clone())?;
+            let rows = api_rows(api_project(&project).callees(crate::api::CalleesParams {
+                entity_id: id.clone(),
+            })?);
             if cli.format == "json" {
                 println!("{}", pretty(&Value::Array(rows))?);
             } else if rows.is_empty() {
@@ -1828,7 +1870,12 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Command::Affected { id, max_depth } => {
             ensure_loaded(&project)?;
-            let result = port::affected(id.clone(), max_depth)?;
+            let result: Value = api_project(&project)
+                .affected(crate::api::AffectedParams {
+                    entity_id: id.clone(),
+                    max_depth,
+                })?
+                .into();
             emit_result(&result, &cli.format, |value| {
                 crate::render_data::affected(&id, value)
             })?;
@@ -1846,12 +1893,15 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             } else {
                 Some(symbols.clone())
             };
-            let result = match port::explore(
-                query_text.clone(),
-                symbol_list.clone(),
-                direction,
-                max_files,
-            ) {
+            let result: Value = match api_project(&project)
+                .explore(crate::api::ExploreParams {
+                    query: query_text.clone(),
+                    symbols: symbol_list.clone(),
+                    direction,
+                    max_files,
+                })
+                .map(Into::into)
+            {
                 Ok(result) => result,
                 Err(error) if error.starts_with("InvalidRequest: ") => {
                     let text = crate::render_remaining::explore_usage(Some(
@@ -1885,21 +1935,25 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             max_depth,
         } => {
             ensure_loaded(&project)?;
-            let result = port::traverse(
-                id,
-                direction,
-                if edge_kinds.is_empty() {
-                    None
-                } else {
-                    Some(edge_kinds)
-                },
-                max_depth,
-            )?;
+            let result: Value = api_project(&project)
+                .traverse(crate::api::TraverseParams {
+                    entity_id: id,
+                    direction,
+                    edge_kinds: if edge_kinds.is_empty() {
+                        None
+                    } else {
+                        Some(edge_kinds)
+                    },
+                    max_depth,
+                })?
+                .into();
             emit_result(&result, &cli.format, crate::render_data::traverse)?;
         }
         Command::Query { text, format } => {
             ensure_loaded(&project)?;
-            let rows = port::query(text.clone())?;
+            let rows = api_rows(api_project(&project).query(crate::api::QueryParams {
+                query: text.clone(),
+            })?);
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::query(&text, &rows, Some(30))
             })?;
@@ -1911,7 +1965,11 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::dead_code(min_confidence, include_test_reachable, max_findings)?;
+            let rows = api_rows(api_project(&project).dead_code(crate::api::DeadCodeParams {
+                min_confidence,
+                include_test_reachable,
+                max_findings,
+            })?);
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::dead_code(&rows, min_confidence)
             })?;
@@ -1923,7 +1981,13 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::get_smells(entity_id.clone(), rule_id.clone(), strictness)?;
+            let rows = api_rows(
+                api_project(&project).get_smells(crate::api::GetSmellsParams {
+                    entity_id: entity_id.clone(),
+                    rule_id: rule_id.clone(),
+                    strictness,
+                })?,
+            );
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::get_smells(&rows, entity_id.as_deref(), rule_id.as_deref())
             })?;
@@ -1935,7 +1999,13 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::find_clones(min_lines, min_similarity, max_groups)?;
+            let rows = api_rows(api_project(&project).find_clones(
+                crate::api::FindClonesParams {
+                    min_lines,
+                    min_similarity,
+                    max_groups,
+                },
+            )?);
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::find_clones(&rows, min_lines, min_similarity)
             })?;
@@ -1946,7 +2016,9 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::cycles(level, min_size)?;
+            let rows = api_rows(
+                api_project(&project).cycles(crate::api::CyclesParams { level, min_size })?,
+            );
             emit(&Value::Array(rows), &format, render_cycles)?;
         }
         Command::Coupling {
@@ -1956,7 +2028,11 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::coupling(min_fanout, min_complexity, types)?;
+            let rows = api_rows(api_project(&project).coupling(crate::api::CouplingParams {
+                min_fanout,
+                min_complexity,
+                types,
+            })?);
             emit(&Value::Array(rows), &format, render_coupling)?;
         }
         Command::Scaffolding {
@@ -1965,7 +2041,12 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             format,
         } => {
             ensure_loaded(&project)?;
-            let rows = port::find_scaffolding(include_secrets, max_findings)?;
+            let rows = api_rows(api_project(&project).find_scaffolding(
+                crate::api::FindScaffoldingParams {
+                    include_secrets,
+                    max_findings,
+                },
+            )?);
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::find_scaffolding(&rows, include_secrets)
             })?;
@@ -2001,20 +2082,21 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         } => {
             ensure_loaded(&project)?;
             let timestamp_text = timestamp.unwrap_or_default();
-            let result = port::as_of(
-                timestamp_text.clone(),
-                query.unwrap_or_default(),
-                if symbols.is_empty() {
-                    None
-                } else {
-                    Some(symbols)
-                },
-                branch,
-                strict,
-                at,
-                valid,
-                None,
-            )?;
+            let result: Value = api_project(&project)
+                .as_of(crate::api::AsOfParams {
+                    timestamp: timestamp_text.clone(),
+                    query: query.unwrap_or_default(),
+                    symbols: if symbols.is_empty() {
+                        None
+                    } else {
+                        Some(symbols)
+                    },
+                    branch,
+                    strict,
+                    at,
+                    valid,
+                })?
+                .into();
             let example =
                 format!("coderadar as-of --timestamp \"{timestamp_text}\" --symbols User");
             emit_result(&result, &cli.format, |value| {
@@ -2046,7 +2128,15 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             let t2 = t2
                 .or_else(|| positional.get(1).cloned())
                 .ok_or_else(|| "missing --t2".to_string())?;
-            let result = port::changes_between(t1, t2, scope, branch, valid, None)?;
+            let result: Value = api_project(&project)
+                .changes_between(crate::api::ChangesBetweenParams {
+                    t1,
+                    t2,
+                    scope,
+                    branch,
+                    valid,
+                })?
+                .into();
             emit(&result, &cli.format, render::json_text)?;
         }
         Command::Branches => {
@@ -2077,12 +2167,22 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             recompute,
         } => {
             ensure_loaded(&project)?;
-            let result = port::compute_embeddings_op(model, batch_size, recompute)?;
+            let result: Value = api_project(&project)
+                .compute_embeddings(crate::api::ComputeEmbeddingsParams {
+                    model_name: model,
+                    recompute,
+                    batch_size,
+                })?
+                .into();
             emit(&result, &cli.format, render::json_text)?;
         }
         Command::SearchSimilar { query, top_k } => {
             ensure_loaded(&project)?;
-            let result = port::search_similar_op(Value::String(query), top_k)?;
+            let rows = api_project(&project).search_similar(crate::api::SearchSimilarParams {
+                query: crate::api::EmbeddingQuery::Text(query),
+                top_k,
+            })?;
+            let result = Value::Array(api_rows(rows));
             emit(&result, &cli.format, render::json_text)?;
         }
         Command::SearchHybrid {
@@ -2096,7 +2196,12 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             } else {
                 query_text
             };
-            let result = port::search_hybrid_op(Value::String(text), top_k, query)?;
+            let rows = api_project(&project).search_hybrid(crate::api::SearchHybridParams {
+                query: crate::api::EmbeddingQuery::Text(text),
+                top_k,
+                query_text: query,
+            })?;
+            let result = Value::Array(api_rows(rows));
             emit(&result, &cli.format, render::json_text)?;
         }
         Command::ReplaceBody {
@@ -2106,7 +2211,15 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             apply,
         } => {
             ensure_loaded(&project)?;
-            let result = port::replace_body(id, body, expected_hash, !apply, None)?;
+            let result: Value = api_project(&project)
+                .replace_body(crate::api::ReplaceBodyParams {
+                    entity_id: id,
+                    new_body: body,
+                    expected_hash,
+                    dry_run: !apply,
+                    session_id: None,
+                })?
+                .into();
             finish_edit(&result, &cli.format)?;
         }
         Command::UpdateSignature {
@@ -2116,7 +2229,15 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             apply,
         } => {
             ensure_loaded(&project)?;
-            let result = port::update_signature(id, signature, inject_defaults, !apply, None)?;
+            let result: Value = api_project(&project)
+                .update_signature(crate::api::UpdateSignatureParams {
+                    entity_id: id,
+                    new_signature: signature,
+                    inject_defaults,
+                    dry_run: !apply,
+                    session_id: None,
+                })?
+                .into();
             finish_edit(&result, &cli.format)?;
         }
         Command::Rename {
@@ -2125,7 +2246,14 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             apply,
         } => {
             ensure_loaded(&project)?;
-            let result = port::rename(id, new_name, !apply, None)?;
+            let result: Value = api_project(&project)
+                .rename(crate::api::RenameParams {
+                    entity_id: id,
+                    new_name,
+                    dry_run: !apply,
+                    session_id: None,
+                })?
+                .into();
             finish_edit(&result, &cli.format)?;
         }
         Command::CreateEntity {
@@ -2140,22 +2268,24 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             apply,
         } => {
             ensure_loaded(&project)?;
-            let result = port::create_entity(
-                file.to_string_lossy().to_string(),
-                language,
-                kind,
-                name,
-                body,
-                if decorator.is_empty() {
-                    None
-                } else {
-                    Some(decorator)
-                },
-                anchor,
-                signature,
-                !apply,
-                None,
-            )?;
+            let result: Value = api_project(&project)
+                .create_entity(crate::api::CreateEntityParams {
+                    file_path: file.to_string_lossy().to_string(),
+                    language,
+                    kind,
+                    name,
+                    body,
+                    decorators: if decorator.is_empty() {
+                        None
+                    } else {
+                        Some(decorator)
+                    },
+                    anchor,
+                    signature,
+                    dry_run: !apply,
+                    session_id: None,
+                })?
+                .into();
             finish_edit(&result, &cli.format)?;
         }
         Command::UpdateFile { file, content } => {
@@ -2165,7 +2295,13 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
                 other => other,
             };
             let from_content = content.is_some();
-            let result = port::update_file(file.to_string_lossy().to_string(), content, None)?;
+            let result: Value = api_project(&project)
+                .update_file(crate::api::UpdateFileParams {
+                    file_path: file.to_string_lossy().to_string(),
+                    content,
+                    session_id: None,
+                })?
+                .into();
             emit_result(&result, &cli.format, |value| {
                 crate::render_data::update_file(&file.to_string_lossy(), value, from_content)
             })?;
@@ -2198,21 +2334,29 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         Command::AnnotationsOn { target } => {
             ensure_loaded(&project)?;
-            let result = notes::annotations_on(&target)?;
+            let result: Value = api_project(&project)
+                .annotations_on(crate::api::AnnotationsOnParams { target })?
+                .into();
             emit_result(&result, &cli.format, |value| {
                 port::annotation_versions(value.clone())
             })?;
         }
         Command::CommentsOn { target } => {
             ensure_loaded(&project)?;
-            let result = notes::comments_on(&target)?;
+            let result: Value = api_project(&project)
+                .comments_on(crate::api::CommentsOnParams { target })?
+                .into();
             emit_result(&result, &cli.format, |value| {
                 port::annotation_versions(value.clone())
             })?;
         }
         Command::OpenItems { scope, scope_pos } => {
             ensure_loaded(&project)?;
-            let result = notes::open_items(scope.or(scope_pos).as_deref())?;
+            let result: Value = api_project(&project)
+                .open_items(crate::api::OpenItemsParams {
+                    scope: scope.or(scope_pos),
+                })?
+                .into();
             emit_result(&result, &cli.format, |value| {
                 port::open_items(value.clone())
             })?;
@@ -2248,6 +2392,7 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             emit(&result, &cli.format, render::json_text)?;
         }
         Command::External(args) => run_external(args, &project)?,
+        #[cfg(feature = "mcp")]
         Command::Mcp { action } => match action {
             McpCommand::Serve { path } => {
                 let path_text = path.as_ref().map(|p| p.to_string_lossy().into_owned());

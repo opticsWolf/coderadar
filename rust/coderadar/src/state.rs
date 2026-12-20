@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use core_indexer::types::ProjectedGraph;
+use serde_json::{Value, json};
 
 static PROJECTION: OnceLock<RwLock<Option<Arc<ProjectedGraph>>>> = OnceLock::new();
 static STORE_PATH: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
@@ -88,4 +89,50 @@ pub fn clear() {
     if let Ok(mut p) = projection_slot().write() {
         *p = None;
     }
+}
+
+/// Cold-start (or reuse the disposable cache for) a project and load its
+/// projection into the process state. Shared by MCP and the Python shim.
+///
+/// # Errors
+/// Returns the engine message when the index cannot be built or loaded.
+pub fn coldstart(root: std::path::PathBuf) -> Result<Value, String> {
+    let path = root.to_string_lossy().into_owned();
+    let report = core_indexer::api::coldstart_build_graph(&path, true)?;
+    if let Some(store) = report.get("store").and_then(Value::as_str) {
+        load_from(std::path::Path::new(store), &root)?;
+    }
+    Ok(report)
+}
+
+/// Status JSON for `root`, shared by the CLI and the MCP tool so both front
+/// doors print the same payload.
+pub fn status_value(root: &Path) -> Value {
+    let config = root.join(".coderadar.toml");
+    let store = default_store_path(root);
+    let loaded = projection();
+    let (stats, store_fresh) = match &loaded {
+        Some(snap) => {
+            let fresh = std::fs::metadata(&store).ok().map(|_| true);
+            (Some(core_indexer::api::stats_full(snap)), fresh)
+        }
+        None => (None, None),
+    };
+    let age_seconds = stats.as_ref().and_then(|stats| {
+        let indexed_at = stats.get("indexed_at").and_then(Value::as_f64)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        Some((now - indexed_at).max(0.0))
+    });
+    json!({
+        "root": root.to_string_lossy(),
+        "config": if config.is_file() { json!(config.to_string_lossy()) } else { Value::Null },
+        "store": if store.is_file() { json!(store.to_string_lossy()) } else { Value::Null },
+        "loaded": loaded.is_some(),
+        "store_fresh": store_fresh,
+        "age_seconds": age_seconds,
+        "stats": stats,
+    })
 }

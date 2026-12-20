@@ -894,6 +894,18 @@ pub fn replace_body(
     dry_run: bool,
     graph_arg: Option<Value>,
 ) -> Result<Value, String> {
+    replace_body_session(entity_id, new_body, expected_hash, dry_run, graph_arg, None)
+}
+
+/// [`replace_body`] with an explicit provenance `session_id`.
+pub fn replace_body_session(
+    entity_id: String,
+    new_body: String,
+    expected_hash: Option<String>,
+    dry_run: bool,
+    graph_arg: Option<Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
     require_index()?;
     let _ = graph_arg;
     let snap = graph()?;
@@ -903,7 +915,7 @@ pub fn replace_body(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
+        core_indexer::api::apply_plan_context_session(&plan_id, Some(&id), session_id)?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -915,6 +927,25 @@ pub fn update_signature(
     inject_defaults: bool,
     dry_run: bool,
     graph_arg: Option<Value>,
+) -> Result<Value, String> {
+    update_signature_session(
+        entity_id,
+        new_signature,
+        inject_defaults,
+        dry_run,
+        graph_arg,
+        None,
+    )
+}
+
+/// [`update_signature`] with an explicit provenance `session_id`.
+pub fn update_signature_session(
+    entity_id: String,
+    new_signature: String,
+    inject_defaults: bool,
+    dry_run: bool,
+    graph_arg: Option<Value>,
+    session_id: Option<&str>,
 ) -> Result<Value, String> {
     require_index()?;
     let _ = graph_arg;
@@ -930,7 +961,7 @@ pub fn update_signature(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
+        core_indexer::api::apply_plan_context_session(&plan_id, Some(&id), session_id)?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -942,6 +973,17 @@ pub fn rename(
     dry_run: bool,
     graph_arg: Option<Value>,
 ) -> Result<Value, String> {
+    rename_session(entity_id, new_name, dry_run, graph_arg, None)
+}
+
+/// [`rename`] with an explicit provenance `session_id`.
+pub fn rename_session(
+    entity_id: String,
+    new_name: String,
+    dry_run: bool,
+    graph_arg: Option<Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
     require_index()?;
     let _ = graph_arg;
     let snap = graph()?;
@@ -950,7 +992,7 @@ pub fn rename(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan_context(&plan_id, Some(&id))?
+        core_indexer::api::apply_plan_context_session(&plan_id, Some(&id), session_id)?
     };
     Ok(json!({"plan": plan, "result": result, "note": ""}))
 }
@@ -1103,6 +1145,26 @@ pub fn create_entity(
     dry_run: bool,
     graph_arg: Option<Value>,
 ) -> Result<Value, String> {
+    create_entity_session(
+        file_path, language, kind, name, body, decorators, anchor, signature, dry_run, graph_arg,
+        None,
+    )
+}
+
+/// [`create_entity`] with an explicit provenance `session_id`.
+pub fn create_entity_session(
+    file_path: String,
+    language: String,
+    kind: String,
+    name: String,
+    body: String,
+    decorators: Option<Vec<String>>,
+    anchor: String,
+    signature: Option<String>,
+    dry_run: bool,
+    graph_arg: Option<Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
     require_index()?;
     let _ = graph_arg;
     let code = render_entity_code(
@@ -1141,7 +1203,7 @@ pub fn create_entity(
     let result = if dry_run {
         Value::Null
     } else {
-        core_indexer::api::apply_plan_context(&plan_id, Some(&target))?
+        core_indexer::api::apply_plan_context_session(&plan_id, Some(&target), session_id)?
     };
     Ok(json!({"plan": plan, "result": result, "note": note}))
 }
@@ -1151,6 +1213,16 @@ pub fn update_file(
     file_path: String,
     content: Option<String>,
     graph_arg: Option<Value>,
+) -> Result<Value, String> {
+    update_file_session(file_path, content, graph_arg, None)
+}
+
+/// [`update_file`] with an explicit provenance `session_id`.
+pub fn update_file_session(
+    file_path: String,
+    content: Option<String>,
+    graph_arg: Option<Value>,
+    session_id: Option<&str>,
 ) -> Result<Value, String> {
     if file_path.trim().is_empty() {
         return Err("InvalidRequest: Please provide a file path.".to_string());
@@ -1201,7 +1273,7 @@ pub fn update_file(
             }));
         }
     }
-    match core_indexer::api::update_file(&file_path, content.as_deref()) {
+    match core_indexer::api::update_file_session(&file_path, content.as_deref(), session_id) {
         Ok(result) => {
             let warning =
                 ico_route_warning(&root_abs, &resolved_abs, &file_path, content.as_deref());
