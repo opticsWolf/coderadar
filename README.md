@@ -1,4 +1,4 @@
-# CodeRadar v0.17.1
+# CodeRadar v0.18.0
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -36,9 +36,21 @@ that foundation with capabilities CodeGraph doesn't have:
 answers that **and** "what was it last week?" **and** "what would it look like
 if I changed X?" **and** "apply that change safely."
 
+## Library use (0.18.0)
+
+`coderadar` can be linked as a plain Rust library without Python or ONNX
+Runtime: `Project::open(root, ProjectConfig::default())` returns a
+thread-safe handle with typed, serde-serializable parameters and rows for the
+33 shared operations plus `cycles` and `coupling`. Mutations accept typed
+`session_id` and `dry_run` parameters. Build with
+`--no-default-features --features embed` (or `--no-default-features`) for a
+non-Python library. See [`docs/library.md`](docs/library.md) for the feature
+matrix, API guide and the external HTTP embedding configuration.
+
 ## Architecture
 
 > Full system design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ·
+> Rust library API: [`docs/library.md`](docs/library.md) ·
 > Operator cheat sheet: [`docs/QUICKREF.md`](docs/QUICKREF.md) ·
 > Migration plan: [`docs/okf-migration-plan.md`](docs/okf-migration-plan.md).
 

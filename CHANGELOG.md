@@ -4,6 +4,39 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.18.0 (2026-12-20) — Rust library API, feature flags, per-project concurrency, HTTP embeddings
+
+Makes CodeRadar usable as a plain Rust library (for Reticule and other Rust
+consumers) while keeping today's default product unchanged.
+
+- **Feature flags.** `coderadar` now has `python`, `embed`, `cli` and `mcp`
+  features, all on by default. `core_indexer` gains `python`, `watcher`,
+  `embed` and `dynamic-ort`. PyO3 bindings moved out of `lib.rs` into
+  `python.rs` behind `python`; `--no-default-features --features embed`
+  builds without pyo3.
+- **Library API.** New `coderadar::api` module with
+  `Project::open(root, ProjectConfig)` and typed methods for the 33 shared
+  operations plus `cycles` and `coupling`. Every parameter and `Row` type
+  derives `Serialize`/`Deserialize`; rows carry the same JSON shape as the
+  existing front ends (including `schema_version`). CLI, MCP and Python
+  bindings now route shared operations through the API.
+- **Session id and dry run.** Mutations accept typed `session_id` and
+  `dry_run`; `session_id` flows into `provenance_record_edit` events
+  (`MutationOutcome` carries the caller's id; `None` keeps the process
+  default).
+- **Concurrency.** `Project` is `Send + Sync`. Reads share the engine gate
+  and run concurrently; mutations and reindexes serialize per canonical
+  project root.
+- **External embeddings.** `[embedding]` accepts `endpoint_url`,
+  `api_key_env` and `timeout_ms`. Vectors can be requested from an
+  OpenAI-compatible `POST /v1/embeddings` host (for example
+  `silk-onnx-serve`) without loading the local ONNX model; works with or
+  without the `embed` feature.
+- **OKFgraph 0.20.0.** The bridge dependency is bumped to `=0.20.0`.
+- **Docs.** New [`docs/library.md`](docs/library.md) covers features, the API
+  and HTTP embedding configuration. `Project`/API/CLI/MCP/Python parity
+  suites remain unchanged.
+
 ## 0.17.1 (2026-12-20) — Rust dead-code fixes, type aggregation, schema v1, cycles/coupling
 
 Addresses GitHub issue #2 with the Weave `spaghetti.py` audit as the spec for
