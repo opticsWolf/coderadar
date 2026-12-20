@@ -316,6 +316,27 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
             config.embedding.store,
             String
         );
+        take!(
+            embed,
+            "endpoint_url",
+            "embedding.endpoint_url",
+            config.embedding.endpoint_url,
+            Option<String>
+        );
+        take!(
+            embed,
+            "api_key_env",
+            "embedding.api_key_env",
+            config.embedding.api_key_env,
+            Option<String>
+        );
+        take!(
+            embed,
+            "timeout_ms",
+            "embedding.timeout_ms",
+            config.embedding.timeout_ms,
+            u64
+        );
     }
 
     if let Some(watch) = section(root, "watch")? {
@@ -661,6 +682,9 @@ const EMBEDDING_SCHEMA: &[(&str, Schema)] = &[
     ("precision", Schema::Leaf),
     ("device", Schema::Leaf),
     ("store", Schema::Leaf),
+    ("endpoint_url", Schema::Leaf),
+    ("api_key_env", Schema::Leaf),
+    ("timeout_ms", Schema::Leaf),
 ];
 const DATABASE_SCHEMA: &[(&str, Schema)] = &[
     ("path", Schema::Leaf),
@@ -764,14 +788,19 @@ fn filter_by_schema(src: &Map<String, Value>, schema: &[(&str, Schema)]) -> Map<
 /// Only type errors from a usable file are returned; I/O failures are
 /// reported in the JSON result as `config_error`.
 pub fn activate_root(root: &Path) -> Result<Value, String> {
-    let path = root.join(".coderadar.toml");
+    activate_file(&root.join(".coderadar.toml"))
+}
+
+/// Activate one explicit TOML config file (same validation and fallback as
+/// [`activate_root`]). Used by `coderadar::api::ProjectConfig::config_file`.
+pub fn activate_file(path: &Path) -> Result<Value, String> {
     let mut config_present = false;
     let mut config_error: Option<String> = None;
     let raw = if !path.exists() {
         json!({})
     } else {
         config_present = true;
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<toml::Value>(&text) {
                 Ok(doc) => serde_json::to_value(doc)
                     .map_err(|error| format!("config '{}': {error}", path.display()))?,
@@ -870,6 +899,9 @@ fn config_json(config: &graph::GraphConfig) -> Value {
             "precision": &config.embedding.precision,
             "device": &config.embedding.device,
             "store": &config.embedding.store,
+            "endpoint_url": &config.embedding.endpoint_url,
+            "api_key_env": &config.embedding.api_key_env,
+            "timeout_ms": config.embedding.timeout_ms,
         },
         "database_policy": {
             "store_source_blobs": config.database.store_source_blobs,

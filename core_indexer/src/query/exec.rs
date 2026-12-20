@@ -2,9 +2,12 @@
 // Streaming and aggregated query modes against the in-memory projected graph.
 
 use std::collections::HashMap;
+#[cfg(feature = "python")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "python")]
 use std::sync::Arc;
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::query::grammar::{
@@ -30,6 +33,7 @@ pub enum QueryValue {
     Null,
 }
 
+#[cfg(feature = "python")]
 impl QueryRow {
     pub fn to_pyobject(self, py: Python<'_>) -> PyObject {
         let dict = pyo3::types::PyDict::new(py);
@@ -61,6 +65,7 @@ impl QueryRow {
     }
 }
 
+#[cfg(feature = "python")]
 impl QueryValue {
     pub fn to_pyobject(self, py: Python<'_>) -> PyObject {
         match self {
@@ -1449,6 +1454,7 @@ fn apply_order(rows: &mut [QueryRow], order: &crate::query::grammar::OrderBy) {
 
 // ── Python Query Iterator (§7.2a) ──────────────────────────────────────────
 
+#[cfg(feature = "python")]
 #[pyclass]
 pub struct QueryIterator {
     rows: Vec<QueryRow>,
@@ -1458,6 +1464,7 @@ pub struct QueryIterator {
     items_since_check: usize,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl QueryIterator {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1488,6 +1495,7 @@ impl QueryIterator {
     }
 }
 
+#[cfg(feature = "python")]
 impl QueryIterator {
     pub fn new(rows: Vec<QueryRow>) -> Self {
         Self {

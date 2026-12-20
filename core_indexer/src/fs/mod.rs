@@ -2,6 +2,7 @@
 pub mod git;
 #[cfg(test)]
 pub(crate) mod git_test_support;
+#[cfg(feature = "watcher")]
 pub mod watcher;
 
 use std::path::{Path, PathBuf};

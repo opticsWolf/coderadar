@@ -28,6 +28,7 @@ impl CodeGraph {
     /// One (entity, edge_kind, direction) neighbor lookup — pure Rust. The
     /// single place where each edge kind's reverse/forward index mapping is
     /// spelled out. `up`/`down` are pre-computed booleans (Send-friendly).
+    #[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
     pub(crate) fn neighbors_of(
         snap: &ProjectedGraph,
         id: &str,
@@ -141,6 +142,7 @@ impl CodeGraph {
     /// (not on pop), so diamonds produce one entry per reachable node.
     ///
     /// `kinds` must already be normalised lower-case (`inherits` → `extends`).
+    #[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
     pub(crate) fn traverse_bfs(
         snap: &ProjectedGraph,
         start_id: &str,
@@ -241,6 +243,7 @@ impl CodeGraph {
     /// (`External`) calls/imports, but NOT `Builtin` (expected, ubiquitous).
     /// Used by the `traverse_unresolved` pyfunction to surface silent
     /// traversal truncation (plan 2.3).
+    #[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
     pub(crate) fn count_unresolved_targets(
         snap: &ProjectedGraph,
         id: &str,

@@ -466,6 +466,9 @@ pub struct MutationOutcome<'a> {
     /// `DiskMutationStatus` spelling (`Installed`, `RejectedStale`, ...).
     pub disk_status: &'a str,
     pub rationale: Option<&'a str>,
+    /// Caller-supplied provenance session id (Silk's conversation id). `None`
+    /// falls back to the process/session default.
+    pub session_id: Option<&'a str>,
 }
 
 /// One provenance batch whose synchronous flush failed. The events stay in
@@ -640,7 +643,10 @@ pub fn record_mutation_with_bridge(
     outcome: &MutationOutcome<'_>,
 ) -> Result<ProvenanceReport, BridgeError> {
     let root = runtime::resolve_root(Some(root));
-    let session = session_id();
+    let session = outcome
+        .session_id
+        .map(str::to_string)
+        .unwrap_or_else(session_id);
     let status = status_for_disk(outcome.disk_status);
     let op_kind = op_kind_for_tool(outcome.tool);
     let rationale = outcome
@@ -792,7 +798,8 @@ pub fn record_mutation_with_bridge(
         .diff_patch(diff_patch)
         .targets(event_targets);
         builder.based_on = based_on;
-        let event = builder.build();
+        let mut event = builder.build();
+        event.session_id = session.clone();
         previous_event_id = Some(event.event_id.clone());
         writer.push(event);
     }
@@ -881,6 +888,7 @@ pub fn record_update_file(
         post_bytes: post,
         disk_status: if applied { "Installed" } else { "Restored" },
         rationale: None,
+        session_id: None,
     };
     record_mutation(root, &outcome)
 }
@@ -962,6 +970,44 @@ mod tests {
         let parsed = Uuid::parse_str(&id).unwrap();
         assert_eq!(parsed.get_version_num(), 7);
         assert!(!session_id().is_empty());
+    }
+
+    #[test]
+    fn mutation_outcome_session_id_reaches_provenance_record_edit() {
+        let root = repo_root();
+        let pre = b"def f():\n    return 1\n".to_vec();
+        let post = b"def f():\n    return 2\n".to_vec();
+        let transport = StubTransport::new(|op, _params| match op {
+            "provenance_agent_blame" => Ok(json!({
+                "repo": "repo", "canonical_id": "a.py::f",
+                "latest": null, "latest_event": null,
+                "latest_by_file": {}, "chain": {"head_event_id": null}, "events": []
+            })),
+            "provenance_record_edit" => Ok(json!({
+                "event_ids": ["e1"], "entry_hashes": ["00".repeat(32)],
+                "closed_event_ids": [], "commit_closed": false, "head_seq": 1
+            })),
+            other => panic!("unexpected {other}"),
+        });
+        let bridge = OkfBridge::with_transport("repo", transport.clone());
+        let mut pre_map = BTreeMap::new();
+        pre_map.insert("a.py".into(), pre);
+        let mut post_map = BTreeMap::new();
+        post_map.insert("a.py".into(), Some(post));
+        let outcome = MutationOutcome {
+            tool: "replace_entity_body",
+            targets: vec!["a.py::f".into()],
+            affected_files: vec!["a.py".into()],
+            pre_bytes: pre_map,
+            post_bytes: post_map,
+            disk_status: "Installed",
+            rationale: None,
+            session_id: Some("silk-conversation-42"),
+        };
+        record_mutation_with_bridge(&bridge, &root, &outcome).unwrap();
+        let params = transport.last_params("provenance_record_edit").unwrap();
+        assert_eq!(params["events"][0]["session_id"], "silk-conversation-42");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1070,6 +1116,7 @@ mod tests {
             post_bytes: post_map,
             disk_status: "Installed",
             rationale: Some("update body"),
+            session_id: None,
         };
         let report = record_mutation_with_bridge(&bridge, &root, &outcome).unwrap();
         assert_eq!(report.batch_size, 1);
@@ -1131,6 +1178,7 @@ mod tests {
             post_bytes: post_map,
             disk_status: "Installed",
             rationale: None,
+            session_id: None,
         };
         let report = record_mutation_with_bridge(&bridge, &root, &outcome).unwrap();
         assert_eq!(report.batch_size, 2);
@@ -1174,6 +1222,7 @@ mod tests {
                 post_bytes: BTreeMap::new(),
                 disk_status,
                 rationale: None,
+                session_id: None,
             };
             record_mutation_with_bridge(&bridge, &root, &outcome).unwrap();
             let params = transport.last_params("provenance_record_edit").unwrap();
@@ -1199,6 +1248,7 @@ mod tests {
             post_bytes: BTreeMap::new(),
             disk_status: "Installed",
             rationale: None,
+            session_id: None,
         };
         let error = record_mutation_with_bridge(&bridge, &root, &outcome).unwrap_err();
         assert_eq!(error.code, "OKF_UNAVAILABLE");
@@ -1297,6 +1347,7 @@ mod tests {
             post_bytes: BTreeMap::new(),
             disk_status: "Installed",
             rationale: None,
+            session_id: None,
         };
         let report = record_mutation(&root, &outcome).unwrap();
         assert!(report.is_none());

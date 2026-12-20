@@ -263,6 +263,14 @@ pub struct EmbeddingConfig {
     /// `"okfgraph"` (default) writes code vectors through OKFgraph;
     /// `"local"` uses the disposable `.coderadar/cache/vectors.bin`.
     pub store: String,
+    /// Optional OpenAI-compatible HTTP embedding endpoint (`/v1/embeddings`).
+    /// When set, vectors are requested from this host instead of loading the
+    /// in-process ONNX model (so `embed` can be off).
+    pub endpoint_url: Option<String>,
+    /// Optional environment variable holding a bearer token for `endpoint_url`.
+    pub api_key_env: Option<String>,
+    /// Timeout in milliseconds for one HTTP embedding request.
+    pub timeout_ms: u64,
 }
 impl Default for EmbeddingConfig {
     fn default() -> Self {
@@ -274,6 +282,9 @@ impl Default for EmbeddingConfig {
             precision: "int8".into(),
             device: "cpu".into(),
             store: "okfgraph".into(),
+            endpoint_url: None,
+            api_key_env: None,
+            timeout_ms: 120_000,
         }
     }
 }

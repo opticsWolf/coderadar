@@ -256,7 +256,7 @@ pub fn entity_json(snap: &ProjectedGraph, entity_id: &str) -> Option<Value> {
                 s
             })
             .collect();
-        let keyword = crate::ffi_convert::declaration_keyword(&f.id);
+        let keyword = crate::convert_pure::declaration_keyword(&f.id);
         let sig = if keyword.is_empty() {
             format!("{}({})", f.name, params.join(", "))
         } else {
@@ -653,7 +653,7 @@ pub fn unresolved_json(entity_id: &str) -> Value {
     json!({
         "id": entity_id,
         "name": name,
-        "kind": crate::ffi_convert::unresolved_ref_kind(entity_id),
+        "kind": crate::convert_pure::unresolved_ref_kind(entity_id),
     })
 }
 
@@ -1912,6 +1912,18 @@ pub fn apply_plan(id: &str) -> Result<Value, String> {
 /// Apply a previously planned mutation with an explicit canonical target id
 /// (used by the ported mutation ops so provenance events target entities).
 pub fn apply_plan_context(id: &str, target: Option<&str>) -> Result<Value, String> {
+    apply_plan_context_session(id, target, None)
+}
+
+/// Apply a planned mutation with an explicit provenance session id.
+///
+/// # Errors
+/// Returns `MutationFailed` when the plan is unknown or the write fails.
+pub fn apply_plan_context_session(
+    id: &str,
+    target: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
     let plan = plans()
         .write()
         .map_err(|e| mutation_error(e.to_string()))?
@@ -1938,6 +1950,7 @@ pub fn apply_plan_context(id: &str, target: Option<&str>) -> Result<Value, Strin
             post_bytes: std::collections::BTreeMap::new(),
             disk_status: &disk_status,
             rationale: None,
+            session_id,
         },
     );
     crate::okf::provenance::attach_report(&mut value, outcome)?;
@@ -1949,6 +1962,18 @@ pub fn apply_plan_context(id: &str, target: Option<&str>) -> Result<Value, Strin
 /// # Errors
 /// Returns the engine's update failure.
 pub fn update_file(file_path: &str, content: Option<&str>) -> Result<Value, String> {
+    update_file_session(file_path, content, None)
+}
+
+/// Sync one file into the graph with an explicit provenance session id.
+///
+/// # Errors
+/// Returns the engine's update failure.
+pub fn update_file_session(
+    file_path: &str,
+    content: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
     let files = vec![file_path.to_string()];
     let pre_bytes = crate::okf::provenance::capture_pre_files(&files);
     let outcome = match (|| -> Result<_, String> {
@@ -1975,6 +2000,7 @@ pub fn update_file(file_path: &str, content: Option<&str>) -> Result<Value, Stri
                     post_bytes: std::collections::BTreeMap::new(),
                     disk_status: "Restored",
                     rationale: None,
+                    session_id,
                 },
             );
             let _ = crate::okf::provenance::attach_report(&mut scratch, outcome);
@@ -2034,6 +2060,7 @@ pub fn update_file(file_path: &str, content: Option<&str>) -> Result<Value, Stri
             post_bytes,
             disk_status: if applied { "Installed" } else { "Restored" },
             rationale: None,
+            session_id,
         },
     );
     crate::okf::provenance::attach_report(&mut value, outcome)?;
@@ -2206,11 +2233,14 @@ pub const EMBED_MODEL: &str = "google/embeddinggemma-2";
 pub const EMBED_DIMENSION: usize = 512;
 pub const EMBED_PRECISION: &str = "int8";
 
+#[cfg(feature = "embed")]
 type EmbedEngine = Arc<parking_lot::Mutex<embroider::JinaV5>>;
 
+#[cfg(feature = "embed")]
 static EMBROIDER_MODELS: OnceLock<parking_lot::Mutex<HashMap<String, EmbedEngine>>> =
     OnceLock::new();
 
+#[cfg(feature = "embed")]
 fn embedding_runtime_pins() -> (String, String, String, usize) {
     let pins = crate::vector_store::active_pins();
     (
@@ -2221,6 +2251,7 @@ fn embedding_runtime_pins() -> (String, String, String, usize) {
     )
 }
 
+#[cfg(feature = "embed")]
 fn resolve_embedding_precision(
     device: &str,
     configured: &str,
@@ -2255,6 +2286,7 @@ fn resolve_embedding_precision(
     Ok(precision)
 }
 
+#[cfg(feature = "embed")]
 fn open_embedding_engine(model_name: &str, dimension: usize) -> Result<EmbedEngine, String> {
     if model_name != EMBED_MODEL {
         // Support registry models only when explicitly configured; the
@@ -2301,6 +2333,7 @@ fn open_embedding_engine(model_name: &str, dimension: usize) -> Result<EmbedEngi
     Ok(engine)
 }
 
+#[cfg(feature = "embed")]
 fn embedding_model_checked(model_name: &str, dimension: usize) -> Result<EmbedEngine, String> {
     open_embedding_engine(model_name, dimension)
 }
@@ -2476,19 +2509,41 @@ pub fn embed_texts_with_dimension(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    let engine = embedding_model_checked(model_name, dimension)?;
-    let mut all: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
-    let chunk = batch_size.max(1);
-    for slice in texts.chunks(chunk) {
-        let vectors = engine
-            .lock()
-            .encode_many(slice, "Document")
-            .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
-        for vector in vectors {
-            all.push(vector.into_iter().map(f64::from).collect());
+    if let Some(external) = crate::http_embed::active_external() {
+        let mut all: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
+        for slice in texts.chunks(batch_size.max(1)) {
+            let vectors = crate::http_embed::embed_batch(
+                &external, model_name, slice, "Document", dimension,
+            )?;
+            all.extend(vectors);
         }
+        return Ok(all);
     }
-    Ok(all)
+    #[cfg(feature = "embed")]
+    {
+        let engine = embedding_model_checked(model_name, dimension)?;
+        let mut all: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
+        let chunk = batch_size.max(1);
+        for slice in texts.chunks(chunk) {
+            let vectors = engine
+                .lock()
+                .encode_many(slice, "Document")
+                .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
+            for vector in vectors {
+                all.push(vector.into_iter().map(f64::from).collect());
+            }
+        }
+        Ok(all)
+    }
+    #[cfg(not(feature = "embed"))]
+    {
+        let _ = (model_name, batch_size);
+        Err(
+            "MissingDependency: in-process embeddings require the `embed` feature; \
+             configure [embedding] endpoint_url for the HTTP embedding lane"
+                .to_string(),
+        )
+    }
 }
 
 /// Embed a search query using the same engine and the `Query` task prompt
@@ -2503,12 +2558,34 @@ pub fn embed_query_text(
     if deterministic_embeddings_enabled() {
         return Ok(deterministic_vector(query, dimension));
     }
-    let engine = embedding_model_checked(model_name, dimension)?;
-    let vector = engine
-        .lock()
-        .encode_one(query, "Query")
-        .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
-    Ok(vector.into_iter().map(f64::from).collect())
+    if let Some(external) = crate::http_embed::active_external() {
+        let vectors = crate::http_embed::embed_batch(
+            &external,
+            model_name,
+            &[query.to_string()],
+            "Query",
+            dimension,
+        )?;
+        return Ok(vectors.into_iter().next().unwrap_or_default());
+    }
+    #[cfg(feature = "embed")]
+    {
+        let engine = embedding_model_checked(model_name, dimension)?;
+        let vector = engine
+            .lock()
+            .encode_one(query, "Query")
+            .map_err(|error| format!("EngineError: embroider embedding failed: {error:#}"))?;
+        Ok(vector.into_iter().map(f64::from).collect())
+    }
+    #[cfg(not(feature = "embed"))]
+    {
+        let _ = model_name;
+        Err(
+            "MissingDependency: in-process embeddings require the `embed` feature; \
+             configure [embedding] endpoint_url for the HTTP embedding lane"
+                .to_string(),
+        )
+    }
 }
 
 /// Whether the explicit deterministic hashing fallback is enabled.
@@ -3535,6 +3612,7 @@ mod embedding_model_tests {
         );
     }
 
+    #[cfg(feature = "embed")]
     #[test]
     fn unknown_model_is_an_explicit_error() {
         let Err(error) = embedding_model_checked("not/a/model", 512) else {
@@ -3543,6 +3621,7 @@ mod embedding_model_tests {
         assert!(error.contains("MissingDependency"), "{error}");
     }
 
+    #[cfg(feature = "embed")]
     #[test]
     fn auto_and_fp32_precision_are_refused_explicitly() {
         assert!(resolve_embedding_precision("cpu", "auto").is_err());

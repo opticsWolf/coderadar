@@ -13,7 +13,7 @@ name = "core_indexer"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"], optional = true }
 tree-sitter = "0.26"
 tree-sitter-language-pack = { version = "1.14", features = ["config"] }
 petgraph = "0.6"
@@ -43,7 +43,7 @@ toml = "0.8"
 regex = "1"
 # ONNX embeddings (Gemma-2 text tower) via embroider 0.17.1. Its exact
 # `ort = =2.0.0-rc.13` pin is aligned below; no PyTorch/fastembed stack.
-embroider = { version = "=0.17.1", default-features = false, features = ["runtime"] }
+embroider = { version = "=0.17.1", default-features = false, features = ["runtime"], optional = true }
 # Unit E1: opt-in dynamic loading of an external ONNX Runtime build (the
 # release path that has to match the Python wheel's runtime exactly).
 ort = { version = "=2.0.0-rc.13", default-features = false, optional = true }
@@ -56,14 +56,22 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v7"] }
 # OKFgraph client only: client-blocking never enables store/lbug/embed, so
 # CodeRadar links no graph database or ONNX runtime from OKFgraph.
-okfgraph = { version = "=0.19.0", default-features = false, features = ["client-blocking"] }
+okfgraph = { version = "=0.20.0", default-features = false, features = ["client-blocking"] }
+# HTTP embedding lane (OpenAI-compatible /v1/embeddings): always
+# available so a process can embed without the `embed` feature/ORT.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 
 [features]
-default = ["watcher"]
+default = ["watcher", "python"]
+# PyO3 bindings + extension-module (keep `cargo build -p core_indexer` as the
+# Python extension). Off in a plain library build: no pyo3 in the tree.
+python = ["dep:pyo3", "watcher"]
 watcher = ["dep:notify", "dep:notify-debouncer-mini"]
+# In-process ONNX embeddings via embroider (which brings ort).
+embed = ["dep:embroider"]
 # `cargo build --features dynamic-ort` links no ONNX Runtime and instead
 # loads `ORT_DYLIB_PATH` (or an adjacent `onnxruntime.dll`) at run time.
-dynamic-ort = ["dep:ort", "ort/load-dynamic"]
+dynamic-ort = ["embed", "dep:ort", "ort/load-dynamic"]
 
 [dev-dependencies]
 tempfile = "3"
