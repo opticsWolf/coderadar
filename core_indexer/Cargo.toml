@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 documentation.workspace = true
+description = "Core indexing engine for CodeRadar"
 
 [lib]
 name = "core_indexer"

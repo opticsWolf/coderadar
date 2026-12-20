@@ -3,13 +3,13 @@
 //! Captured commands bypass clap (adding top-level variants overflowed the
 //! derive stack), so `--help` is answered from this table instead of being
 //! passed through as an argument. The text lives in
-//! `rust/golden/cli_usage.json` so the Rust sources stay code.
+//! `golden/cli_usage.json` so the Rust sources stay code.
 
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
-const USAGE: &str = include_str!("../../golden/cli_usage.json");
+const USAGE: &str = include_str!("../golden/cli_usage.json");
 
 fn table() -> &'static Value {
     static TABLE: OnceLock<Value> = OnceLock::new();

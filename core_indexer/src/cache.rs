@@ -776,7 +776,7 @@ mod config_fingerprint_tests {
     #[test]
     fn fingerprint_matches_hash_contract_fixture_cases() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/okf/embeddings/hash_contract.json"
+            "../tests/fixtures/okf/embeddings/hash_contract.json"
         ))
         .expect("hash contract fixture");
         let cases = fixture["config_fingerprint_cases"].as_array().unwrap();

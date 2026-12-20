@@ -3553,7 +3553,7 @@ mod embedding_model_tests {
     #[test]
     fn embed_body_and_dedup_match_hash_contract() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/okf/embeddings/hash_contract.json"
+            "../tests/fixtures/okf/embeddings/hash_contract.json"
         ))
         .expect("hash contract fixture");
         let config = &fixture["coderadar_config"];

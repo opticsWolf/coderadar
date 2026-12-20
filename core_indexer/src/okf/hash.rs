@@ -92,7 +92,7 @@ mod tests {
 
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!(
-            "../../../tests/fixtures/okf/embeddings/hash_contract.json"
+            "../../tests/fixtures/okf/embeddings/hash_contract.json"
         ))
         .expect("hash contract fixture")
     }

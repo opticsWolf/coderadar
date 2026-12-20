@@ -2,16 +2,16 @@
 //!
 //! One declarative table is the single source of truth for `tools/list` and
 //! for dispatch defaults. The shared tools are captured from the Python
-//! server (`rust/golden/mcp_tools.json`), so `inputSchema` stays identical by
+//! server (`golden/mcp_tools.json`), so `inputSchema` stays identical by
 //! construction; the Rust-only tools live next to them in
-//! `rust/golden/mcp_extra_tools.json`.
+//! `golden/mcp_extra_tools.json`.
 
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-const SHARED_TOOLS: &str = include_str!("../../rust/golden/mcp_tools.json");
-const EXTRA_TOOLS: &str = include_str!("../../rust/golden/mcp_extra_tools.json");
+const SHARED_TOOLS: &str = include_str!("../golden/mcp_tools.json");
+const EXTRA_TOOLS: &str = include_str!("../golden/mcp_extra_tools.json");
 
 /// One advertised MCP tool.
 #[derive(Debug)]
