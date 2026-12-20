@@ -131,19 +131,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    # The closure-plan gates that do not need a Python interpreter or the
-    # embedding model: fmt, clippy, the workspace tests, CLI parity (JSON and
-    # text), MCP conformance and the import surface, then the release binary's
-    # clean-machine smoke. The recorded-case behavior gate (`rust-anything
-    # gate`) stays local: `rust-anything` is a cargo-installed dev tool, not a
-    # dependency of this repository.
+    # Differential contract gates against the Python reference: CLI parity
+    # (JSON and text), import surface and cutover verification, then the
+    # release binary's clean-machine smoke. fmt/clippy/tests run in the Lint
+    # and Rust test jobs; MCP conformance runs in the dogfood job. The
+    # recorded-case behavior gate (`rust-anything gate`) stays local:
+    # `rust-anything` is a cargo-installed dev tool, not a repository
+    # dependency.
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -168,8 +167,8 @@ jobs:
             cp target/debug/coderadar.dll rust/coderadar/python/coderadar/_native.pyd
           fi
 
-      - name: Port audit
-        run: python rust/audit.py --quick --skip gate
+      - name: Port contract checks
+        run: python rust/audit.py --quick --skip gate,fmt,clippy,tests,mcp
 
       - name: Release binary smoke
         run: python rust/smoke.py
