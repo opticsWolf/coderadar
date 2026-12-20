@@ -461,19 +461,40 @@ fn magic_config() -> OkfgraphConfig {
 fn active_bridge() -> Result<OkfBridge, ProxyError> {
     let config = magic_config();
     let root = runtime::resolve_root(None);
-    let db_path = runtime::resolved_db_path(&config, &root);
+    bridge_with_okfgraph_config(&config, &root)
+}
+
+/// Connect the annotation proxy using an explicit project configuration/root.
+pub fn bridge_with_okfgraph_config(
+    config: &OkfgraphConfig,
+    root: &Path,
+) -> Result<OkfBridge, ProxyError> {
+    let root = runtime::resolve_root(Some(root));
+    let db_path = runtime::resolved_db_path(config, &root);
     if !config.enabled {
         return Err(ProxyError::from_bridge(&BridgeError::unavailable(
             &db_path,
             "the OKFgraph bridge is disabled ([okfgraph] enabled = false)",
         )));
     }
-    let resolved = runtime::resolve_config_paths(&config, &root);
+    let resolved = runtime::resolve_config_paths(config, &root);
     OkfBridge::connect(&resolved, &root, None).map_err(|error| ProxyError::from_bridge(&error))
 }
 
 pub fn create(kind: &str, about: &str, raw_body: &str) -> Result<ann::Created, ProxyError> {
     let bridge = active_bridge()?;
+    create_remote(&bridge, kind, about, raw_body)
+}
+
+/// Explicit-config variant of [`create`].
+pub fn create_with_config(
+    config: &OkfgraphConfig,
+    root: &Path,
+    kind: &str,
+    about: &str,
+    raw_body: &str,
+) -> Result<ann::Created, ProxyError> {
+    let bridge = bridge_with_okfgraph_config(config, root)?;
     create_remote(&bridge, kind, about, raw_body)
 }
 
@@ -492,13 +513,44 @@ pub fn versions_for_chain(kind: &str, about: &str) -> Result<Vec<ann::AnnVersion
     versions_for_chain_remote(&bridge, kind, about)
 }
 
+/// Explicit-config variant of [`versions_for_chain`].
+pub fn versions_for_chain_with_config(
+    config: &OkfgraphConfig,
+    root: &Path,
+    kind: &str,
+    about: &str,
+) -> Result<Vec<ann::AnnVersion>, ProxyError> {
+    let bridge = bridge_with_okfgraph_config(config, root)?;
+    versions_for_chain_remote(&bridge, kind, about)
+}
+
 pub fn history(id: &str) -> Result<Vec<ann::AnnVersion>, ProxyError> {
     let bridge = active_bridge()?;
     history_remote(&bridge, id)
 }
 
+/// Explicit-config variant of [`history`].
+pub fn history_with_config(
+    config: &OkfgraphConfig,
+    root: &Path,
+    id: &str,
+) -> Result<Vec<ann::AnnVersion>, ProxyError> {
+    let bridge = bridge_with_okfgraph_config(config, root)?;
+    history_remote(&bridge, id)
+}
+
 pub fn open_items(scope: Option<&str>) -> Result<Vec<ann::OpenItem>, ProxyError> {
     let bridge = active_bridge()?;
+    open_items_remote(&bridge, scope)
+}
+
+/// Explicit-config variant of [`open_items`].
+pub fn open_items_with_config(
+    config: &OkfgraphConfig,
+    root: &Path,
+    scope: Option<&str>,
+) -> Result<Vec<ann::OpenItem>, ProxyError> {
+    let bridge = bridge_with_okfgraph_config(config, root)?;
     open_items_remote(&bridge, scope)
 }
 

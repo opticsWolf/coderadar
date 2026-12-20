@@ -83,6 +83,22 @@ pub fn active_config_json() -> Value {
     crate::config_activation::active_json()
 }
 
+/// The process-wide active configuration Arc (default adapter reads).
+pub fn active_config_arc() -> Arc<crate::graph::GraphConfig> {
+    crate::active_config()
+}
+
+/// Legacy global graph revision and indexed-at timestamp.
+pub fn global_generation_meta() -> (Option<i64>, f64) {
+    let revision = *crate::LEDGER_REVISION.read();
+    let indexed_at = crate::GLOBAL_GRAPH
+        .read()
+        .as_ref()
+        .map(|graph| graph.indexed_at())
+        .unwrap_or(0.0);
+    (revision, indexed_at)
+}
+
 /// Configured LSP surface (no server is started).
 pub fn lsp_status() -> Value {
     crate::lsp::status()
@@ -1045,12 +1061,29 @@ pub fn dead_code(
     include_test_reachable: bool,
     max_findings: usize,
 ) -> Result<Vec<Value>, String> {
+    dead_code_in(
+        snap,
+        crate::INDEXED_ROOT.read().clone(),
+        min_confidence,
+        include_test_reachable,
+        max_findings,
+    )
+}
+
+/// Dead-code findings against an explicit project root.
+pub fn dead_code_in(
+    snap: &Arc<ProjectedGraph>,
+    root: Option<PathBuf>,
+    min_confidence: f64,
+    include_test_reachable: bool,
+    max_findings: usize,
+) -> Result<Vec<Value>, String> {
     if !(0.0..=1.0).contains(&min_confidence) {
         return Err("InvalidRequest: min_confidence must be in [0.0, 1.0]".to_string());
     }
     let options = crate::graph::deadcode::DeadCodeOptions {
         include_test_only: include_test_reachable,
-        root: crate::INDEXED_ROOT.read().clone(),
+        root,
     };
     let findings = crate::graph::deadcode::detect_dead(snap, options);
     let mut rows = Vec::new();
@@ -1108,9 +1141,31 @@ pub fn smells(
     rule_id: Option<&str>,
     strictness: &str,
 ) -> Result<Vec<Value>, String> {
+    let root = crate::INDEXED_ROOT.read().clone();
+    let config = crate::active_config();
+    smells_in(
+        snap,
+        root.as_deref(),
+        &config,
+        entity_id,
+        rule_id,
+        strictness,
+    )
+}
+
+/// Smell findings against an explicit root and configuration.
+pub fn smells_in(
+    snap: &Arc<ProjectedGraph>,
+    root: Option<&Path>,
+    config: &crate::graph::GraphConfig,
+    entity_id: Option<&str>,
+    rule_id: Option<&str>,
+    strictness: &str,
+) -> Result<Vec<Value>, String> {
     let profile = crate::smells::profile::Strictness::parse(strictness)
         .map_err(|e| format!("InvalidRequest: {e}"))?;
-    let findings = crate::smells::engine::SmellEngine::new().run_with_strictness(snap, profile);
+    let findings =
+        crate::smells::engine::SmellEngine::new().run_with_context(snap, profile, root, config);
     let mut rows = Vec::new();
     for finding in findings.iter() {
         if entity_id.is_some_and(|id| id != finding.entity_id) {
@@ -1170,6 +1225,18 @@ pub fn clones(
     min_similarity: f64,
     max_groups: usize,
 ) -> Result<Vec<Value>, String> {
+    let root = crate::indexed_root();
+    clones_in(snap, &root, min_lines, min_similarity, max_groups)
+}
+
+/// Clone groups against an explicit project root.
+pub fn clones_in(
+    snap: &Arc<ProjectedGraph>,
+    root: &Path,
+    min_lines: usize,
+    min_similarity: f64,
+    max_groups: usize,
+) -> Result<Vec<Value>, String> {
     if !(0.0..=1.0).contains(&min_similarity) {
         return Err("InvalidRequest: min_similarity must be in [0.0, 1.0]".to_string());
     }
@@ -1178,7 +1245,7 @@ pub fn clones(
         min_similarity,
     };
     let detected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::clones::detect_clones(snap, options)
+        crate::clones::detect_clones_with_root(snap, options, root)
     }))
     .map_err(|_| {
         "EngineError: clone detection panicked internally (please report with min_lines/min_similarity); no results — not a clean scan".to_string()
@@ -1201,7 +1268,8 @@ pub fn clones(
         let mut instances = Vec::new();
         for instance in &group.instances {
             let source = sources.entry(instance.file.clone()).or_insert_with(|| {
-                crate::graph::module_resolution::read_project_file(&instance.file).into_bytes()
+                crate::graph::module_resolution::read_project_file_with_root(&instance.file, root)
+                    .into_bytes()
             });
             let (start_line, start_col) = crate::types::line_col_at(source, instance.span.start);
             let (end_line, end_col) = crate::types::line_col_at(source, instance.span.end);
@@ -1236,7 +1304,17 @@ pub fn scaffolding(
         .read()
         .clone()
         .ok_or_else(|| "EngineError: No graph loaded — run coderadar init first".to_string())?;
-    let root = crate::fs::strip_verbatim_prefix(root);
+    scaffolding_in(snap, &root, include_secrets, max_findings)
+}
+
+/// Scaffolding findings against an explicit project root.
+pub fn scaffolding_in(
+    snap: &Arc<ProjectedGraph>,
+    root: &Path,
+    include_secrets: bool,
+    max_findings: usize,
+) -> Result<Vec<Value>, String> {
+    let root = crate::fs::strip_verbatim_prefix(root.to_path_buf());
     let cfg = crate::scaffold::ScaffoldConfig {
         include_secrets,
         ..Default::default()
@@ -1767,7 +1845,7 @@ pub fn canonical_entity_id(entity_id: &str) -> String {
     crate::canonical_entity_id(entity_id)
 }
 
-fn plan_json(plan: &MutationPlan) -> Value {
+pub(crate) fn plan_json(plan: &MutationPlan) -> Value {
     let mut sources: HashMap<String, Vec<u8>> = HashMap::new();
     let edits: Vec<Value> = plan
         .edits
@@ -2506,10 +2584,22 @@ pub fn embed_texts_with_dimension(
     batch_size: usize,
     dimension: usize,
 ) -> Result<Vec<Vec<f64>>, String> {
+    let config = crate::active_config();
+    embed_texts_with_dimension_for(model_name, texts, batch_size, dimension, &config)
+}
+
+/// Embed a batch with explicit model/runtime config (HTTP lane pin isolation).
+pub fn embed_texts_with_dimension_for(
+    model_name: &str,
+    texts: &[String],
+    batch_size: usize,
+    dimension: usize,
+    config: &crate::graph::GraphConfig,
+) -> Result<Vec<Vec<f64>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(external) = crate::http_embed::active_external() {
+    if let Some(external) = crate::http_embed::external_from_config(config) {
         let mut all: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
         for slice in texts.chunks(batch_size.max(1)) {
             let vectors = crate::http_embed::embed_batch(
@@ -2555,10 +2645,21 @@ pub fn embed_query_text(
     query: &str,
     dimension: usize,
 ) -> Result<Vec<f64>, String> {
+    let config = crate::active_config();
+    embed_query_text_for(model_name, query, dimension, &config)
+}
+
+/// Embed one query using an explicit configuration's HTTP lane settings.
+pub fn embed_query_text_for(
+    model_name: &str,
+    query: &str,
+    dimension: usize,
+    config: &crate::graph::GraphConfig,
+) -> Result<Vec<f64>, String> {
     if deterministic_embeddings_enabled() {
         return Ok(deterministic_vector(query, dimension));
     }
-    if let Some(external) = crate::http_embed::active_external() {
+    if let Some(external) = crate::http_embed::external_from_config(config) {
         let vectors = crate::http_embed::embed_batch(
             &external,
             model_name,
@@ -2627,13 +2728,33 @@ pub fn embed_texts_checked(
     dimension: usize,
     deterministic: bool,
 ) -> Result<Vec<Vec<f64>>, String> {
+    let config = crate::active_config();
+    embed_texts_checked_for(
+        model_name,
+        texts,
+        batch_size,
+        dimension,
+        deterministic,
+        &config,
+    )
+}
+
+/// [`embed_texts_checked`] with an explicit configuration for the HTTP lane.
+pub fn embed_texts_checked_for(
+    model_name: &str,
+    texts: &[String],
+    batch_size: usize,
+    dimension: usize,
+    deterministic: bool,
+    config: &crate::graph::GraphConfig,
+) -> Result<Vec<Vec<f64>>, String> {
     if deterministic {
         return Ok(texts
             .iter()
             .map(|text| deterministic_vector(text, dimension))
             .collect());
     }
-    let vectors = embed_texts_with_dimension(model_name, texts, batch_size, dimension)?;
+    let vectors = embed_texts_with_dimension_for(model_name, texts, batch_size, dimension, config)?;
     for vector in &vectors {
         if vector.len() != dimension {
             return Err(format!(
@@ -2648,7 +2769,7 @@ pub fn embed_texts_checked(
 
 // ── Unit 12: embedding-backed search (pure Rust) ─────────────────────────
 
-fn materialize_scored_ids(
+pub(crate) fn materialize_scored_ids(
     snap: &ProjectedGraph,
     mut scored: Vec<(String, f64)>,
     top_k: usize,
@@ -2733,6 +2854,16 @@ pub fn search_hybrid_vec(
         .into_iter()
         .map(|(id, _)| id)
         .collect();
+    search_hybrid_fuse(&snap, &keyword, &vector, top_k)
+}
+
+/// Reciprocal-rank fusion of keyword and vector id lists over one snapshot.
+pub(crate) fn search_hybrid_fuse(
+    snap: &ProjectedGraph,
+    keyword: &[String],
+    vector: &[String],
+    top_k: usize,
+) -> Result<Value, String> {
     const RRF_K: usize = 60;
     let mut scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     let mut vector_rank: std::collections::HashMap<String, usize> =
@@ -2757,7 +2888,7 @@ pub fn search_hybrid_vec(
     let rows: Vec<Value> = fused
         .into_iter()
         .filter_map(|(id, score)| {
-            let mut row = entity_json(&snap, &id)?;
+            let mut row = entity_json(snap, &id)?;
             if let Some(map) = row.as_object_mut() {
                 insert(map, "score", score);
                 match vector_rank.get(&id) {
@@ -2855,6 +2986,11 @@ pub fn unresolved_targets(entity_id: &str) -> Vec<String> {
     crate::graph::CodeGraph::list_unresolved_targets(&snap, entity_id)
 }
 
+/// Snapshot-explicit unresolved call targets for one entity.
+pub fn unresolved_targets_in(snap: &ProjectedGraph, entity_id: &str) -> Vec<String> {
+    crate::graph::CodeGraph::list_unresolved_targets(snap, entity_id)
+}
+
 /// Ambiguous base-class findings as plain JSON rows.
 pub fn ambiguous_base_details() -> Vec<Value> {
     let guard = crate::GLOBAL_GRAPH.read();
@@ -2862,6 +2998,11 @@ pub fn ambiguous_base_details() -> Vec<Value> {
         return Vec::new();
     };
     let snap = graph.snapshot();
+    ambiguous_base_details_in(&snap)
+}
+
+/// Snapshot-explicit ambiguous base-class findings.
+pub fn ambiguous_base_details_in(snap: &ProjectedGraph) -> Vec<Value> {
     snap.ambiguous_bases
         .iter()
         .map(|a| {
@@ -3012,20 +3153,28 @@ pub fn register_synthetic_routes(
 
 /// Stats plus the ledger stamp fields the Python CLI surfaces.
 pub fn stats_full(snap: &ProjectedGraph) -> Value {
+    let graph_guard = crate::GLOBAL_GRAPH.read();
+    let indexed_at = graph_guard
+        .as_ref()
+        .map(|graph| graph.indexed_at())
+        .unwrap_or(0.0);
+    let revision = *crate::LEDGER_REVISION.read();
+    let root = crate::indexed_root();
+    stats_full_in(snap, &root, revision, indexed_at)
+}
+
+/// Stats plus the revision/indexed-root snapshots for an explicit generation.
+pub fn stats_full_in(
+    snap: &ProjectedGraph,
+    root: &Path,
+    revision: Option<i64>,
+    indexed_at: f64,
+) -> Value {
     let mut value = stats(snap);
     if let Some(map) = value.as_object_mut() {
-        let revision = json!(*crate::LEDGER_REVISION.read());
-        let graph_guard = crate::GLOBAL_GRAPH.read();
-        let indexed_at = graph_guard
-            .as_ref()
-            .map(|graph| graph.indexed_at())
-            .unwrap_or(0.0);
-        map.insert("revision".into(), revision);
+        map.insert("revision".into(), json!(revision));
         map.insert("indexed_at".into(), json!(indexed_at));
-        map.insert(
-            "indexed_root".into(),
-            json!(crate::indexed_root().to_string_lossy()),
-        );
+        map.insert("indexed_root".into(), json!(root.to_string_lossy()));
     }
     value
 }

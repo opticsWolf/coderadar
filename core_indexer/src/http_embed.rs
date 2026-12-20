@@ -18,11 +18,6 @@ pub(crate) struct ExternalEmbedding {
     pub timeout_ms: u64,
 }
 
-/// The configured HTTP embedding lane, if `[embedding] endpoint_url` is set.
-pub(crate) fn active_external() -> Option<ExternalEmbedding> {
-    external_from_config(&crate::active_config())
-}
-
 pub(crate) fn external_from_config(config: &GraphConfig) -> Option<ExternalEmbedding> {
     let endpoint = config
         .embedding

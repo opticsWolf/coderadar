@@ -11,6 +11,7 @@ pub mod clones;
 pub mod coldstart;
 pub mod config_activation;
 pub(crate) mod convert_pure;
+pub mod engine;
 pub mod extract;
 #[cfg(feature = "python")]
 mod ffi_config;
@@ -304,9 +305,6 @@ pub(crate) fn analyze_inner(
     create_store: bool,
     extra_excludes: &[String],
 ) -> Result<AnalyzeOutcome, String> {
-    use crate::types::Language;
-    use std::fs;
-
     // §1.9: cumulative blob counters describe the generation this analyze
     // produces — reset here, incremented by every write-through put.
     crate::storage::reset_blob_stats();
@@ -314,7 +312,7 @@ pub(crate) fn analyze_inner(
     // must not be inherited from the last one.
     crate::storage::reset_edge_persist_error();
     let config = active_config();
-    let graph = CodeGraph::new((*config).clone());
+    let fingerprint = crate::cache::config_fingerprint();
     // F14: the write-time canonical form strips THIS root — it must be
     // visible before the walk mints the first id, not after the flush.
     // (Previously set at the end; every FileTask fell back to unrooted
@@ -322,6 +320,34 @@ pub(crate) fn analyze_inner(
     *INDEXED_ROOT.write() = std::fs::canonicalize(root)
         .ok()
         .or_else(|| Some(std::path::PathBuf::from(root)));
+    let (graph, mut outcome) =
+        analyze_graph(root, create_store, extra_excludes, &config, fingerprint)?;
+    let blob_totals = crate::storage::blob_stats_snapshot();
+    outcome.blobs_stored = blob_totals.stored;
+    outcome.blobs_skipped_oversize = blob_totals.skipped_oversize;
+    outcome.blobs_skipped_excluded = blob_totals.skipped_excluded;
+    outcome.blobs_bytes = blob_totals.bytes;
+    let mut guard = GLOBAL_GRAPH.write();
+    *guard = Some(graph);
+    Ok(outcome)
+}
+
+/// Analyze a project against an explicit configuration and cache fingerprint
+/// without touching process-global graph/config state.
+pub(crate) fn analyze_graph(
+    root: &str,
+    create_store: bool,
+    extra_excludes: &[String],
+    config: &graph::GraphConfig,
+    fingerprint: [u8; 32],
+) -> Result<(CodeGraph, AnalyzeOutcome), String> {
+    use crate::types::Language;
+    use std::fs;
+
+    let graph_root = std::fs::canonicalize(root)
+        .map(crate::fs::strip_verbatim_prefix)
+        .unwrap_or_else(|_| crate::fs::strip_verbatim_prefix(std::path::PathBuf::from(root)));
+    let graph = CodeGraph::new_with_root(config.clone(), graph_root.clone());
 
     // Phase 3: no persistent database is opened or created. Live analysis
     // writes only the in-memory ProjectedGraph and the disposable cache.
@@ -348,7 +374,7 @@ pub(crate) fn analyze_inner(
     let cache_allowed =
         root_path.is_dir() && (git_hist.is_some() || root_path.join(".coderadar").exists());
     let mut cache_payload = if cache_allowed {
-        crate::cache::load(root_path).unwrap_or_default()
+        crate::cache::load_with_fingerprint(root_path, fingerprint).unwrap_or_default()
     } else {
         crate::cache::CachePayload::default()
     };
@@ -404,9 +430,11 @@ pub(crate) fn analyze_inner(
                                 // F14: mint the canonical id form at write time —
                                 // the walk's spelling embeds the root used (`.`
                                 // vs absolute), so it is normalized here.
-                                let canon = crate::graph::module_resolution::canonical_file_form(
-                                    &path.to_string_lossy(),
-                                );
+                                let canon =
+                                    crate::graph::module_resolution::canonical_file_form_with_root(
+                                        &path.to_string_lossy(),
+                                        &graph_root,
+                                    );
                                 tasks.push(FileTask {
                                     path: canon,
                                     source,
@@ -428,8 +456,9 @@ pub(crate) fn analyze_inner(
                             match fs::read_to_string(path) {
                                 Ok(source) => {
                                     let canon =
-                                        crate::graph::module_resolution::canonical_file_form(
+                                        crate::graph::module_resolution::canonical_file_form_with_root(
                                             &path.to_string_lossy(),
+                                            &graph_root,
                                         );
                                     tasks.push(FileTask {
                                         path: canon,
@@ -654,7 +683,8 @@ pub(crate) fn analyze_inner(
                 graph.commit_projection(proj);
             }
             if cache_allowed && cache_changed {
-                let _ = crate::cache::write(root_path, &cache_payload);
+                let _ =
+                    crate::cache::write_with_fingerprint(root_path, &cache_payload, fingerprint);
             }
         } // if !tasks.is_empty()
     }
@@ -678,20 +708,19 @@ pub(crate) fn analyze_inner(
         graph.commit_projection(projection);
     }
 
-    let mut guard = GLOBAL_GRAPH.write();
-    *guard = Some(graph);
-
-    let blob_totals = crate::storage::blob_stats_snapshot();
-    Ok(AnalyzeOutcome {
-        files_indexed,
-        total_entities,
-        failures,
-        panicked_workers,
-        blobs_stored: blob_totals.stored,
-        blobs_skipped_oversize: blob_totals.skipped_oversize,
-        blobs_skipped_excluded: blob_totals.skipped_excluded,
-        blobs_bytes: blob_totals.bytes,
-    })
+    Ok((
+        graph,
+        AnalyzeOutcome {
+            files_indexed,
+            total_entities,
+            failures,
+            panicked_workers,
+            blobs_stored: 0,
+            blobs_skipped_oversize: 0,
+            blobs_skipped_excluded: 0,
+            blobs_bytes: 0,
+        },
+    ))
 }
 
 // ── Mutation planning ──────────────────────────────────────────────────────
@@ -702,10 +731,16 @@ pub(crate) fn analyze_inner(
 /// (qualified name) never contains a path, so the head is everything
 /// before the first `::`. Ids without `::` pass through untouched.
 pub(crate) fn canonical_entity_id(entity_id: &str) -> String {
+    let root = crate::indexed_root();
+    canonical_entity_id_with_root(entity_id, &root)
+}
+
+/// Canonicalize an entity id's file head against an explicit project root.
+pub(crate) fn canonical_entity_id_with_root(entity_id: &str, root: &std::path::Path) -> String {
     match entity_id.split_once("::") {
         Some((head, tail)) => format!(
             "{}::{}",
-            crate::graph::module_resolution::canonical_file_form(head),
+            crate::graph::module_resolution::canonical_file_form_with_root(head, root),
             tail
         ),
         None => entity_id.to_string(),

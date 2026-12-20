@@ -56,7 +56,8 @@ impl CodeGraph {
             // the migration still converges on the first update. Collect
             // across ALL entity maps (functions/classes alone left constants,
             // aliases, imports and the module itself behind).
-            let canon = super::module_resolution::canonical_file_form(file_path);
+            let canon =
+                super::module_resolution::canonical_file_form_with_root(file_path, &self.root);
             let legacy = lookup.trim_start_matches("./").trim_start_matches(".\\");
             let prefixes = [
                 format!("{}::", lookup),
@@ -277,7 +278,7 @@ impl CodeGraph {
         // would resolve imports to an id that no longer exists.
         super::module_resolution::rebuild_module_path_index(&mut projection);
         self.commit_projection(projection);
-        remove_file_cache(file_path);
+        remove_file_cache(&self.root, self.config_fingerprint, file_path);
         removed.into_iter().collect()
     }
 
@@ -880,16 +881,19 @@ impl CodeGraph {
             if p.is_absolute() {
                 p.to_path_buf()
             } else {
-                let root = crate::indexed_root();
+                let root = &self.root;
                 let cand = root.join(p);
                 if cand.exists() {
                     cand
                 } else {
-                    std::env::current_dir().unwrap_or(root).join(p)
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| root.clone())
+                        .join(p)
                 }
             }
         };
-        let canonical = super::module_resolution::canonical_file_form(file_path);
+        let canonical =
+            super::module_resolution::canonical_file_form_with_root(file_path, &self.root);
         let file_path = canonical.as_str();
         let lang = Language::from_extension(
             std::path::Path::new(file_path)
@@ -968,7 +972,14 @@ impl CodeGraph {
         let persistence_errors: Vec<String> = Vec::new();
         let _ = &lineage;
         self.commit_projection(projection);
-        update_file_cache(file_path, &source, &units, &lang);
+        update_file_cache(
+            &self.root,
+            self.config_fingerprint,
+            file_path,
+            &source,
+            &units,
+            &lang,
+        );
 
         // Track affected files (this file + any callers)
         let mut affected_files = vec![file_path.to_string()];
@@ -1218,13 +1229,20 @@ impl CodeGraph {
 
 /// Update the disposable `.coderadar/cache/graph.bin` entry for one live file.
 /// Best-effort: the cache is never allowed to fail a live update.
-fn update_file_cache(file_path: &str, source: &str, units: &[ExtractedUnit], language: &Language) {
-    let root = crate::indexed_root();
+fn update_file_cache(
+    root: &std::path::Path,
+    fingerprint: [u8; 32],
+    file_path: &str,
+    source: &str,
+    units: &[ExtractedUnit],
+    language: &Language,
+) {
+    let root = root.to_path_buf();
     if !root.is_dir() {
         return;
     }
     let rel = crate::git_graph::normalize_rel(std::path::Path::new(file_path));
-    let mut payload = crate::cache::load(&root).unwrap_or_default();
+    let mut payload = crate::cache::load_with_fingerprint(&root, fingerprint).unwrap_or_default();
     payload
         .files
         .retain(|_, entry| entry.path != rel && entry.path != file_path);
@@ -1255,17 +1273,16 @@ fn update_file_cache(file_path: &str, source: &str, units: &[ExtractedUnit], lan
             line_count: crate::git_graph::line_count_of(source.as_bytes()),
         },
     );
-    let _ = crate::cache::write(&root, &payload);
+    let _ = crate::cache::write_with_fingerprint(&root, &payload, fingerprint);
 }
 
 /// Drop a deleted file's disposable cache entries.
-fn remove_file_cache(file_path: &str) {
-    let root = crate::indexed_root();
+fn remove_file_cache(root: &std::path::Path, fingerprint: [u8; 32], file_path: &str) {
     if !root.is_dir() {
         return;
     }
     let rel = crate::git_graph::normalize_rel(std::path::Path::new(file_path));
-    let Some(mut payload) = crate::cache::load(&root) else {
+    let Some(mut payload) = crate::cache::load_with_fingerprint(root, fingerprint) else {
         return;
     };
     let before = payload.files.len();
@@ -1273,6 +1290,6 @@ fn remove_file_cache(file_path: &str) {
         .files
         .retain(|_, entry| entry.path != rel && entry.path != file_path);
     if payload.files.len() != before {
-        let _ = crate::cache::write(&root, &payload);
+        let _ = crate::cache::write_with_fingerprint(root, &payload, fingerprint);
     }
 }

@@ -171,6 +171,16 @@ fn xxh_tokens(tokens: &[u32]) -> u64 {
 /// Detect clone groups across every function in the projection.
 /// Memoizes tokenization by `content_hash` within this run.
 pub fn detect_clones(graph: &ProjectedGraph, options: CloneOptions) -> Vec<CloneGroup> {
+    let root = crate::indexed_root();
+    detect_clones_with_root(graph, options, &root)
+}
+
+/// Clone detection bound to an explicit project root.
+pub fn detect_clones_with_root(
+    graph: &ProjectedGraph,
+    options: CloneOptions,
+    root: &std::path::Path,
+) -> Vec<CloneGroup> {
     // Module sources read once each; language per module.
     let mut sources: HashMap<&EntityId, String> = HashMap::new();
     let mut languages: HashMap<&EntityId, Language> = HashMap::new();
@@ -178,9 +188,12 @@ pub fn detect_clones(graph: &ProjectedGraph, options: CloneOptions) -> Vec<Clone
     for (mid, m) in &graph.modules {
         // F14 follow-up: module paths are canonical root-relative ids —
         // resolve against the indexed root, not the CWD.
-        if let Ok(src) = std::fs::read_to_string(crate::graph::module_resolution::disk_path_for(
-            &m.path.to_string_lossy(),
-        )) {
+        if let Ok(src) =
+            std::fs::read_to_string(crate::graph::module_resolution::disk_path_for_with_root(
+                &m.path.to_string_lossy(),
+                root,
+            ))
+        {
             sources.insert(mid, src);
         }
         languages.insert(mid, m.language);

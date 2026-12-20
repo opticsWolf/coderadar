@@ -200,9 +200,18 @@ pub fn merge_fragment(into: &mut ProjectedGraph, fragment: ProjectedGraph) {
 }
 
 /// Run the existing resolution cascade over a merged projection.
-pub fn resolve_projection(root: &Path, mut projection: ProjectedGraph) -> ProjectedGraph {
+pub fn resolve_projection(root: &Path, projection: ProjectedGraph) -> ProjectedGraph {
     let config = crate::active_config();
-    let graph = CodeGraph::new((*config).clone());
+    resolve_projection_with_config(root, projection, &config)
+}
+
+/// Root/config-explicit resolution cascade over a merged projection.
+pub fn resolve_projection_with_config(
+    root: &Path,
+    mut projection: ProjectedGraph,
+    config: &crate::graph::GraphConfig,
+) -> ProjectedGraph {
+    let graph = CodeGraph::new_with_root(config.clone(), root.to_path_buf());
     crate::graph::ImportGraph::build_import_edges_from_projection(&graph.import_graph, &projection);
     crate::graph::rebuild_module_path_index(&mut projection);
     projection.path_maps =
@@ -297,11 +306,24 @@ fn cache_file_for(
 
 /// Build the full projection for one commit tree using the disposable cache.
 pub fn projection_for_commit(root: &Path, commit: gix::ObjectId) -> Result<GitProjection, String> {
+    let config = crate::active_config();
+    let fingerprint = crate::cache::config_fingerprint();
+    projection_for_commit_with_config(root, commit, &config, fingerprint)
+}
+
+/// Build the projection for one commit tree using an explicit configuration
+/// and cache fingerprint.
+pub fn projection_for_commit_with_config(
+    root: &Path,
+    commit: gix::ObjectId,
+    config: &crate::graph::GraphConfig,
+    fingerprint: [u8; 32],
+) -> Result<GitProjection, String> {
     let hist = GitHistory::open(root).map_err(|e| e.to_string())?;
     let tree = hist.tree(commit).map_err(|e| e.to_string())?;
-    let mut payload = cache::load(root).unwrap_or_default();
+    let mut payload = cache::load_with_fingerprint(root, fingerprint).unwrap_or_default();
     let mut changed = false;
-    let mut projection = empty_projection();
+    let mut projection = empty_projection_with_config(config);
     let mut files = BTreeMap::new();
     for (path, blob) in tree {
         let rel = normalize_rel(&path);
@@ -335,10 +357,10 @@ pub fn projection_for_commit(root: &Path, commit: gix::ObjectId) -> Result<GitPr
             },
         );
     }
-    let mut projection = resolve_projection(root, projection);
+    let mut projection = resolve_projection_with_config(root, projection, config);
     apply_cached_synthetic(&mut projection, &payload, &files);
     if changed {
-        let _ = cache::write(root, &payload);
+        let _ = cache::write_with_fingerprint(root, &payload, fingerprint);
     }
     Ok(GitProjection {
         graph: Arc::new(projection),
@@ -350,12 +372,22 @@ pub fn projection_for_commit(root: &Path, commit: gix::ObjectId) -> Result<GitPr
 /// keys when the project is a Git repository (and BLAKE3 content keys for
 /// non-Git projects).
 pub fn projection_for_worktree(root: &Path) -> Result<GitProjection, String> {
-    let hist = GitHistory::open(root).ok();
-    let mut payload = cache::load(root).unwrap_or_default();
-    let mut changed = false;
-    let mut projection = empty_projection();
-    let mut files = BTreeMap::new();
     let config = crate::active_config();
+    let fingerprint = crate::cache::config_fingerprint();
+    projection_for_worktree_with_config(root, &config, fingerprint)
+}
+
+/// Explicit-config variant of [`projection_for_worktree`].
+pub fn projection_for_worktree_with_config(
+    root: &Path,
+    config: &crate::graph::GraphConfig,
+    fingerprint: [u8; 32],
+) -> Result<GitProjection, String> {
+    let hist = GitHistory::open(root).ok();
+    let mut payload = cache::load_with_fingerprint(root, fingerprint).unwrap_or_default();
+    let mut changed = false;
+    let mut projection = empty_projection_with_config(config);
+    let mut files = BTreeMap::new();
     for entry in crate::project_walk(&root.to_string_lossy(), &config.project, &[]) {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
@@ -411,10 +443,10 @@ pub fn projection_for_worktree(root: &Path) -> Result<GitProjection, String> {
             },
         );
     }
-    let mut projection = resolve_projection(root, projection);
+    let mut projection = resolve_projection_with_config(root, projection, config);
     apply_cached_synthetic(&mut projection, &payload, &files);
     if changed && (hist.is_some() || root.join(".coderadar").exists()) {
-        let _ = cache::write(root, &payload);
+        let _ = cache::write_with_fingerprint(root, &payload, fingerprint);
     }
     Ok(GitProjection {
         graph: Arc::new(projection),
@@ -428,10 +460,11 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
 
 fn empty_projection() -> ProjectedGraph {
     let config = crate::active_config();
-    CodeGraph::new((*config).clone())
-        .snapshot()
-        .as_ref()
-        .clone()
+    empty_projection_with_config(&config)
+}
+
+fn empty_projection_with_config(config: &crate::graph::GraphConfig) -> ProjectedGraph {
+    CodeGraph::new(config.clone()).snapshot().as_ref().clone()
 }
 
 // ── Resolution helpers ───────────────────────────────────────────────────

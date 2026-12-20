@@ -28,14 +28,24 @@ pub enum EnrichOutcome {
 /// Enrich `canonical_ids` in one batched op when `[okfgraph]` is enabled.
 pub fn enrich_ids(canonical_ids: &[String]) -> EnrichOutcome {
     let config = runtime::active_okfgraph_config();
+    let root = runtime::resolve_root(None);
+    enrich_ids_with_config(canonical_ids, &config, &root)
+}
+
+/// Enrich `canonical_ids` using an explicit project configuration and root.
+pub fn enrich_ids_with_config(
+    canonical_ids: &[String],
+    config: &crate::graph::OkfgraphConfig,
+    root: &std::path::Path,
+) -> EnrichOutcome {
     if !config.enabled {
         return EnrichOutcome::Disabled;
     }
     if canonical_ids.is_empty() {
         return EnrichOutcome::Attached(BTreeMap::new());
     }
-    let root = runtime::resolve_root(None);
-    let resolved = runtime::resolve_config_paths(&config, &root);
+    let root = runtime::resolve_root(Some(root));
+    let resolved = runtime::resolve_config_paths(config, &root);
     match OkfBridge::connect(&resolved, &root, None) {
         Ok(bridge) => enrich_ids_with_bridge(&bridge, canonical_ids),
         Err(error) => EnrichOutcome::Unavailable(error.to_error_string()),
@@ -128,9 +138,34 @@ pub fn enrich_rows(rows: &mut [Value]) {
     attach_rows(rows, &outcome);
 }
 
+/// Attach enrichment to search rows using an explicit config and root.
+pub fn enrich_rows_with_config(
+    rows: &mut [Value],
+    config: &crate::graph::OkfgraphConfig,
+    root: &std::path::Path,
+) {
+    let ids = collect_ids(rows.iter());
+    if ids.is_empty() {
+        return;
+    }
+    let outcome = enrich_ids_with_config(&ids, config, root);
+    attach_rows(rows, &outcome);
+}
+
 /// Attach enrichment to an `explore`-shaped JSON object: every entity inside
 /// `files[].entities[]`, and a top-level warning when unreachable.
 pub fn enrich_explore(value: &mut Value) {
+    let config = runtime::active_okfgraph_config();
+    let root = runtime::resolve_root(None);
+    enrich_explore_with_config(value, &config, &root);
+}
+
+/// Attach enrichment to an `explore` result using an explicit config and root.
+pub fn enrich_explore_with_config(
+    value: &mut Value,
+    config: &crate::graph::OkfgraphConfig,
+    root: &std::path::Path,
+) {
     let mut ids: Vec<String> = Vec::new();
     if let Some(files) = value.get("files").and_then(Value::as_array) {
         for file in files {
@@ -146,7 +181,7 @@ pub fn enrich_explore(value: &mut Value) {
     if ids.is_empty() {
         return;
     }
-    let outcome = enrich_ids(&ids);
+    let outcome = enrich_ids_with_config(&ids, config, root);
     match &outcome {
         EnrichOutcome::Unavailable(warning) => {
             if let Some(object) = value.as_object_mut() {

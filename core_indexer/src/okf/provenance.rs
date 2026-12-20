@@ -605,11 +605,20 @@ pub fn record_mutation(
     outcome: &MutationOutcome<'_>,
 ) -> Result<Option<ProvenanceReport>, BridgeError> {
     let config = runtime::active_okfgraph_config();
+    record_mutation_with_config(root, &config, outcome)
+}
+
+/// Record one mutation attempt using an explicit OKFgraph configuration.
+pub fn record_mutation_with_config(
+    root: &Path,
+    config: &crate::graph::OkfgraphConfig,
+    outcome: &MutationOutcome<'_>,
+) -> Result<Option<ProvenanceReport>, BridgeError> {
     if !config.enabled {
         return Ok(None);
     }
     let root = runtime::resolve_root(Some(root));
-    let resolved = runtime::resolve_config_paths(&config, &root);
+    let resolved = runtime::resolve_config_paths(config, &root);
     let bridge = match OkfBridge::connect(&resolved, &root, None) {
         Ok(bridge) => bridge,
         Err(error) => {
@@ -620,8 +629,8 @@ pub fn record_mutation(
                 error: error.clone(),
             });
             let bridge =
-                OkfBridge::with_transport(runtime::resolved_repo_id(&config, &root), transport)
-                    .with_db_path(runtime::resolved_db_path(&config, &root));
+                OkfBridge::with_transport(runtime::resolved_repo_id(config, &root), transport)
+                    .with_db_path(runtime::resolved_db_path(config, &root));
             return record_mutation_with_bridge(&bridge, &root, outcome)
                 .map(Some)
                 .map_err(|reported| {
@@ -896,11 +905,19 @@ pub fn record_update_file(
 /// Capture raw file bytes before a mutation attempt, keyed by the planner's
 /// file spelling. Missing/unreadable files hash as empty bytes (new file).
 pub fn capture_pre_files(files: &[String]) -> BTreeMap<String, Vec<u8>> {
+    let root = crate::indexed_root();
+    capture_pre_files_with_root(files, &root)
+}
+
+/// Capture raw file bytes before a mutation attempt against an explicit root.
+pub fn capture_pre_files_with_root(files: &[String], root: &Path) -> BTreeMap<String, Vec<u8>> {
     files
         .iter()
         .map(|file| {
-            let bytes = std::fs::read(crate::graph::module_resolution::disk_path_for(file))
-                .unwrap_or_default();
+            let bytes = std::fs::read(crate::graph::module_resolution::disk_path_for_with_root(
+                file, root,
+            ))
+            .unwrap_or_default();
             (file.clone(), bytes)
         })
         .collect()
@@ -908,10 +925,22 @@ pub fn capture_pre_files(files: &[String]) -> BTreeMap<String, Vec<u8>> {
 
 /// Capture raw file bytes after a mutation attempt.
 pub fn capture_post_files(files: &[String]) -> BTreeMap<String, Option<Vec<u8>>> {
+    let root = crate::indexed_root();
+    capture_post_files_with_root(files, &root)
+}
+
+/// Capture raw file bytes after a mutation attempt against an explicit root.
+pub fn capture_post_files_with_root(
+    files: &[String],
+    root: &Path,
+) -> BTreeMap<String, Option<Vec<u8>>> {
     files
         .iter()
         .map(|file| {
-            let bytes = std::fs::read(crate::graph::module_resolution::disk_path_for(file)).ok();
+            let bytes = std::fs::read(crate::graph::module_resolution::disk_path_for_with_root(
+                file, root,
+            ))
+            .ok();
             (file.clone(), bytes)
         })
         .collect()
@@ -926,6 +955,16 @@ pub fn attach_report(
     result: &mut Value,
     outcome: Result<Option<ProvenanceReport>, BridgeError>,
 ) -> Result<(), String> {
+    let enabled = runtime::active_okfgraph_config().enabled;
+    attach_report_with_enabled(result, outcome, enabled)
+}
+
+/// Attach a provenance report using an explicit enabled flag.
+pub fn attach_report_with_enabled(
+    result: &mut Value,
+    outcome: Result<Option<ProvenanceReport>, BridgeError>,
+    enabled: bool,
+) -> Result<(), String> {
     match outcome {
         Ok(None) => Ok(()),
         Ok(Some(report)) => {
@@ -935,7 +974,7 @@ pub fn attach_report(
             Ok(())
         }
         Err(error) => {
-            if runtime::active_okfgraph_config().enabled {
+            if enabled {
                 if let Some(object) = result.as_object_mut() {
                     let text = error.to_error_string();
                     object.insert("provenance_warning".into(), Value::String(text.clone()));

@@ -44,11 +44,11 @@ fn lsp_candidate_confidence(call: &crate::types::ResolvedCall) -> Option<f32> {
     }
 }
 
-fn normalized_path_key(path: &std::path::Path) -> String {
+fn normalized_path_key(path: &std::path::Path, root: &std::path::Path) -> String {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        crate::indexed_root().join(path)
+        root.join(path)
     };
     let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
     crate::fs::strip_verbatim_prefix(resolved)
@@ -58,15 +58,19 @@ fn normalized_path_key(path: &std::path::Path) -> String {
 }
 
 /// Map an LSP override target (`file#line:column`) back to a known entity.
-fn entity_id_at_override(projection: &ProjectedGraph, target: &str) -> Option<EntityId> {
+fn entity_id_at_override(
+    projection: &ProjectedGraph,
+    target: &str,
+    root: &std::path::Path,
+) -> Option<EntityId> {
     let (path_text, position) = target.rsplit_once('#')?;
     let (line_text, _) = position.split_once(':')?;
     let line = line_text.parse::<usize>().ok()?;
-    let key = normalized_path_key(std::path::Path::new(path_text));
+    let key = normalized_path_key(std::path::Path::new(path_text), root);
     let module_ids: Vec<EntityId> = projection
         .modules
         .values()
-        .filter(|module| normalized_path_key(&module.path) == key)
+        .filter(|module| normalized_path_key(&module.path, root) == key)
         .map(|module| module.id.clone())
         .collect();
     if module_ids.is_empty() {
@@ -142,8 +146,10 @@ fn record_lsp_override(
 /// Unresolved calls score 0.0 and internal heuristic calls 0.85, so both are
 /// re-checked under the default 0.90 threshold. Builtins and external targets
 /// are skipped. Server failures are best-effort: the original result stays.
+#[allow(clippy::too_many_arguments)]
 fn apply_lsp_overrides(
     projection: &ProjectedGraph,
+    root: &std::path::Path,
     func_id: &str,
     calls: &[UnresolvedRef],
     resolved: &mut [crate::types::ResolvedCall],
@@ -169,7 +175,7 @@ fn apply_lsp_overrides(
         return;
     };
     let language = format!("{:?}", module.language).to_ascii_lowercase();
-    let workspace = crate::indexed_root();
+    let workspace = root.to_path_buf();
     let source_path = if module.path.is_absolute() {
         module.path.clone()
     } else {
@@ -193,7 +199,7 @@ fn apply_lsp_overrides(
                 if let Some(target) = overridden
                     .get("target_id")
                     .and_then(|value| value.as_str())
-                    .and_then(|target| entity_id_at_override(projection, target))
+                    .and_then(|target| entity_id_at_override(projection, target, root))
                 {
                     record_lsp_override(
                         resolved,
@@ -542,6 +548,7 @@ impl CodeGraph {
     #[allow(clippy::too_many_arguments)]
     fn resolve_one_function(
         func_id: &str,
+        root: &std::path::Path,
         calls: &[crate::types::UnresolvedRef],
         sibling_funcs: &std::collections::HashMap<String, String>,
         import_targets: &std::collections::HashMap<String, (String, String)>,
@@ -871,6 +878,7 @@ impl CodeGraph {
 
         apply_lsp_overrides(
             projection,
+            root,
             func_id,
             calls,
             &mut resolved,
@@ -892,7 +900,7 @@ impl CodeGraph {
 
         self.resolve_refs_scoped(projection, scope_file);
 
-        let mut orchestrator = ResolutionOrchestrator::with_config(&self.config.import_graph);
+        let mut orchestrator = ResolutionOrchestrator::with_engine_config(&self.config, &self.root);
         // v0.5: Use the shared import graph (edges built during insert_extracted)
         // instead of a fresh empty graph, enabling multi-hop transitive resolution.
         let import_graph_guard = self.import_graph.read();
@@ -1251,7 +1259,8 @@ impl CodeGraph {
             let projection_ro: &ProjectedGraph = projection; // shared borrow
             let methods_ref: &MethodsByClass = &methods_by_class;
 
-            let import_cfg: &crate::graph::ImportGraphConfig = &self.config.import_graph;
+            let graph_config: &crate::graph::GraphConfig = &self.config;
+            let root_ref: &std::path::Path = &self.root;
 
             std::thread::scope(|s| {
                 let results_ref = &results_mutex;
@@ -1263,10 +1272,12 @@ impl CodeGraph {
                     let import_graph = import_graph_ref;
                     s.spawn(move || {
                         let mut local = Vec::new();
-                        let mut orch = ResolutionOrchestrator::with_config(import_cfg);
+                        let mut orch =
+                            ResolutionOrchestrator::with_engine_config(graph_config, root_ref);
                         for (fid, calls, lkp) in &chunk_owned {
                             let (rc, ep, ev, cf) = Self::resolve_one_function(
                                 fid,
+                                root_ref,
                                 calls,
                                 &lkp.0,
                                 &lkp.1,
@@ -1289,6 +1300,7 @@ impl CodeGraph {
             for (fid, calls, lkp) in &all_work {
                 let (rc, ep, ev, cf) = Self::resolve_one_function(
                     fid,
+                    &self.root,
                     calls,
                     &lkp.0,
                     &lkp.1,

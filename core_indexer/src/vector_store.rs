@@ -304,9 +304,17 @@ fn uniform_dimension(rows: &[LocalRow]) -> Result<usize, String> {
 /// `OKF_UNAVAILABLE` error naming `okf serve` and the configured DB path.
 pub fn required_bridge(root: Option<&Path>) -> Result<OkfBridge, String> {
     let config = runtime::active_okfgraph_config();
+    required_bridge_with_config(&config, root)
+}
+
+/// Connect using an explicit OKFgraph configuration.
+pub fn required_bridge_with_config(
+    config: &crate::graph::OkfgraphConfig,
+    root: Option<&Path>,
+) -> Result<OkfBridge, String> {
     let root = runtime::resolve_root(root);
-    let resolved = runtime::resolve_config_paths(&config, &root);
-    let db_path = runtime::resolved_db_path(&config, &root);
+    let resolved = runtime::resolve_config_paths(config, &root);
+    let db_path = runtime::resolved_db_path(config, &root);
     if !config.enabled {
         return Err(crate::okf::error::BridgeError::unavailable(
             &db_path,
@@ -399,6 +407,21 @@ pub fn persist_vectors(
     snap: &crate::types::ProjectedGraph,
 ) -> Result<serde_json::Value, String> {
     let pins = active_pins();
+    let config = crate::active_config();
+    let root = crate::indexed_root();
+    persist_vectors_with(&pins, &config.okfgraph, &root, model, entries, snap)
+}
+
+/// Persist vectors using explicit pins, OKFgraph config and project root.
+pub fn persist_vectors_with(
+    pins: &EmbeddingPins,
+    okfgraph: &crate::graph::OkfgraphConfig,
+    project_root: &Path,
+    model: &str,
+    entries: &[(String, String)],
+    snap: &crate::types::ProjectedGraph,
+) -> Result<serde_json::Value, String> {
+    let pins = pins.clone();
     if model != pins.model {
         return Err(format!(
             "InvalidRequest: embedding model {model:?} differs from configured pin {:?}; \
@@ -454,7 +477,7 @@ pub fn persist_vectors(
     }
     match kind {
         StoreKind::Okfgraph => {
-            let bridge = required_bridge(None)?;
+            let bridge = required_bridge_with_config(okfgraph, Some(project_root))?;
             check_remote_pins(&bridge, &pins)?;
             let items: Vec<EmbeddingUpsertItem> = rows
                 .iter()
@@ -483,7 +506,7 @@ pub fn persist_vectors(
             }))
         }
         StoreKind::Local => {
-            let root = crate::indexed_root();
+            let root = project_root.to_path_buf();
             let mut merged: BTreeMap<String, LocalRow> = BTreeMap::new();
             let mut skipped = 0usize;
             if let Some(existing) = load_local(&root) {
@@ -544,10 +567,20 @@ pub fn search_local(
     top_k: usize,
 ) -> Result<Vec<(String, f64)>, String> {
     let pins = active_pins();
+    search_local_with_pins(root, &pins, query, top_k)
+}
+
+/// Local vector search using explicit embedding pins.
+pub fn search_local_with_pins(
+    root: &Path,
+    pins: &EmbeddingPins,
+    query: &[f64],
+    top_k: usize,
+) -> Result<Vec<(String, f64)>, String> {
     let Some(file) = load_local(root) else {
         return Ok(Vec::new());
     };
-    check_local_pins(&file, &pins)?;
+    check_local_pins(&file, pins)?;
     if query.len() != file.dimension {
         return Err(format!(
             "InvalidRequest: embedding dimension mismatch: query is {}-dim but local cache \
@@ -578,6 +611,16 @@ pub fn search_okfgraph(
     top_k: usize,
 ) -> Result<Vec<(String, f64)>, String> {
     let pins = active_pins();
+    search_okfgraph_with_pins(bridge, &pins, query, top_k)
+}
+
+/// OKFgraph vector search using explicit embedding pins.
+pub fn search_okfgraph_with_pins(
+    bridge: &OkfBridge,
+    pins: &EmbeddingPins,
+    query: &[f64],
+    top_k: usize,
+) -> Result<Vec<(String, f64)>, String> {
     if query.len() != pins.dimension {
         return Err(format!(
             "InvalidRequest: embedding dimension mismatch: query is {}-dim but configured \
@@ -586,7 +629,7 @@ pub fn search_okfgraph(
             pins.dimension
         ));
     }
-    check_remote_pins(bridge, &pins)?;
+    check_remote_pins(bridge, pins)?;
     let vector: Vec<f32> = query.iter().map(|v| *v as f32).collect();
     let result = bridge
         .code_entities_search(

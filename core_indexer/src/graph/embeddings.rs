@@ -152,7 +152,8 @@ impl CodeGraph {
         // Canonical ids are forward-slash root-relative (§5.1); the dot-prefixed
         // and backslashed spellings are kept as lookup fallbacks for stores
         // written before the migration.
-        let canonical = super::module_resolution::canonical_file_form(file_path);
+        let canonical =
+            super::module_resolution::canonical_file_form_with_root(file_path, &self.root);
         let normalized = file_path.replace(['\\', '/'], "/");
         let normalized = normalized.trim_start_matches("./").to_string();
         let module_id_a = format!("{canonical}::module");

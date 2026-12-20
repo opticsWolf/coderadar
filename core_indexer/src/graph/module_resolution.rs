@@ -859,11 +859,15 @@ fn find_symbol_in_module_guarded(
 /// smells, scaffold, dead-code) share it with the mutation engine instead
 /// of each assuming CWD == indexed root.
 pub(crate) fn disk_path_for(path: &str) -> std::path::PathBuf {
+    disk_path_for_with_root(path, &crate::indexed_root())
+}
+
+/// Root-explicit variant of [`disk_path_for`].
+pub(crate) fn disk_path_for_with_root(path: &str, root: &std::path::Path) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     if p.is_absolute() {
         return p.to_path_buf();
     }
-    let root = crate::indexed_root();
     let cand = root.join(p);
     if cand.exists() {
         return cand;
@@ -873,13 +877,20 @@ pub(crate) fn disk_path_for(path: &str) -> std::path::PathBuf {
             return cand;
         }
     }
-    std::env::current_dir().unwrap_or(root).join(p)
+    std::env::current_dir()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .join(p)
 }
 
 /// Read a project file by canonical id-form path: empty string when
 /// missing (callers treat unreadable as skip, never as crash).
 pub(crate) fn read_project_file(path: &str) -> String {
     std::fs::read_to_string(disk_path_for(path)).unwrap_or_default()
+}
+
+/// Root-explicit variant of [`read_project_file`].
+pub(crate) fn read_project_file_with_root(path: &str, root: &std::path::Path) -> String {
+    std::fs::read_to_string(disk_path_for_with_root(path, root)).unwrap_or_default()
 }
 
 #[cfg(test)]

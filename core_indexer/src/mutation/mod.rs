@@ -154,7 +154,21 @@ fn module_file_path(projection: &ProjectedGraph, module_id: &str) -> String {
 /// Read a project file by module-derived path / resolve a canonical
 /// id-form path for disk IO (F14): centralized in module_resolution so
 /// analysis passes share the same root-aware resolution as the engine.
-use crate::graph::module_resolution::{disk_path_for, read_project_file};
+use crate::graph::module_resolution::{disk_path_for_with_root, read_project_file_with_root};
+
+fn mutation_root(project_root: Option<&std::path::Path>) -> std::path::PathBuf {
+    project_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::indexed_root)
+}
+
+fn disk_path_for_at(path: &str, project_root: Option<&std::path::Path>) -> std::path::PathBuf {
+    disk_path_for_with_root(path, &mutation_root(project_root))
+}
+
+fn read_project_file_at(path: &str, project_root: Option<&std::path::Path>) -> String {
+    read_project_file_with_root(path, &mutation_root(project_root))
+}
 
 /// Confirm that `span` in `source` still holds the identifier the index recorded.///
 /// Spans are captured at index time. The stale-write hash carried on every edit
@@ -206,7 +220,11 @@ fn line_col_to_byte(source: &[u8], line: usize, col: usize) -> Option<usize> {
 /// a word-boundary `name` immediately followed by `(`. Deliberately dumb —
 /// no syntax, no expansion: a hit may be a comment, a string, or a same-name
 /// call to a different entity, and the report says so.
-fn textual_call_sites(projection: &ProjectedGraph, name: &str) -> Vec<(String, u32, String)> {
+fn textual_call_sites(
+    projection: &ProjectedGraph,
+    name: &str,
+    project_root: Option<&std::path::Path>,
+) -> Vec<(String, u32, String)> {
     let needle = format!("{}(", name);
     let mut out: Vec<(String, u32, String)> = Vec::new();
     let mut visited: Vec<String> = Vec::new();
@@ -217,7 +235,7 @@ fn textual_call_sites(projection: &ProjectedGraph, name: &str) -> Vec<(String, u
         } else {
             continue;
         }
-        let source = read_project_file(&file);
+        let source = read_project_file_at(&file, project_root);
         for (idx, line) in source.lines().enumerate() {
             // One report per line is enough — the snippet carries the context.
             for (pos, _) in line.match_indices(&needle) {
@@ -292,8 +310,9 @@ fn push_textual_backstop(
     name: &str,
     covered: &[(String, u32)],
     unverified: &mut Vec<UnverifiedSite>,
+    project_root: Option<&std::path::Path>,
 ) {
-    for (file, line, snippet) in textual_call_sites(projection, name) {
+    for (file, line, snippet) in textual_call_sites(projection, name, project_root) {
         if covered
             .iter()
             .any(|(f, l)| f == &file && line.saturating_sub(1) <= *l && *l <= line + 1)
@@ -451,8 +470,11 @@ fn attempt_sibling(file: &str, attempt_id: &str, suffix: &str) -> String {
 }
 
 /// Resolve a plan target and read its bytes once.
-fn resolve_target_bytes(file: &str) -> Result<(std::path::PathBuf, Vec<u8>), std::io::Error> {
-    let disk_path = disk_path_for(file);
+fn resolve_target_bytes(
+    file: &str,
+    project_root: Option<&std::path::Path>,
+) -> Result<(std::path::PathBuf, Vec<u8>), std::io::Error> {
+    let disk_path = disk_path_for_at(file, project_root);
     let bytes = std::fs::read(&disk_path).or_else(|_| std::fs::read(file))?;
     Ok((disk_path, bytes))
 }
@@ -951,7 +973,7 @@ impl MutationEngine {
 
         // Detect indent style from the file (spaces vs tabs, width).
         let file_path = module_file_path(projection, &fn_entity.parent_module);
-        let file_source = read_project_file(&file_path);
+        let file_source = read_project_file_at(&file_path, self.project_root.as_deref());
 
         // Stale-write guard: hash the current body span content so apply() can
         // reject the edit if the file changed between planning and applying.
@@ -1033,7 +1055,7 @@ impl MutationEngine {
         // tool promises a preview for review and renders it in a ```diff
         // fence, so the preview has to be one.
         let preview = if dry_run {
-            crate::mutation::edit::diff_preview_for_edits(&edits)
+            crate::mutation::edit::diff_preview_for_edits_at(&edits, self.project_root.as_deref())
         } else {
             String::new()
         };
@@ -1067,7 +1089,7 @@ impl MutationEngine {
         let params_span = fn_entity.params_span;
 
         let def_file = module_file_path(projection, &fn_entity.parent_module);
-        let def_source = read_project_file(&def_file);
+        let def_source = read_project_file_at(&def_file, self.project_root.as_deref());
 
         // Warnings live for the whole plan: the rebase below may add one.
         let mut warnings = Vec::new();
@@ -1198,7 +1220,10 @@ impl MutationEngine {
                         let source = match caller_sources.get(caller_id.as_str()) {
                             Some(s) => s.clone(),
                             None => {
-                                let s = read_project_file(&caller_file);
+                                let s = read_project_file_at(
+                                    &caller_file,
+                                    self.project_root.as_deref(),
+                                );
                                 caller_sources.insert(caller_id.clone(), s.clone());
                                 s
                             }
@@ -1254,7 +1279,10 @@ impl MutationEngine {
                             let source = match caller_sources.get(caller_id.as_str()) {
                                 Some(s) => s.clone(),
                                 None => {
-                                    let s = read_project_file(&caller_file);
+                                    let s = read_project_file_at(
+                                        &caller_file,
+                                        self.project_root.as_deref(),
+                                    );
                                     caller_sources.insert(caller_id.clone(), s.clone());
                                     s
                                 }
@@ -1330,7 +1358,13 @@ impl MutationEngine {
                 module_file_path(projection, &fn_entity.parent_module),
                 fn_entity.line as u32,
             ));
-            push_textual_backstop(projection, &fn_entity.name, &covered, &mut unverified);
+            push_textual_backstop(
+                projection,
+                &fn_entity.name,
+                &covered,
+                &mut unverified,
+                self.project_root.as_deref(),
+            );
         }
 
         let plan_id = ulid::Ulid::new().to_string();
@@ -1339,7 +1373,7 @@ impl MutationEngine {
         // tool promises a preview for review and renders it in a ```diff
         // fence, so the preview has to be one.
         let preview = if dry_run {
-            crate::mutation::edit::diff_preview_for_edits(&edits)
+            crate::mutation::edit::diff_preview_for_edits_at(&edits, self.project_root.as_deref())
         } else {
             String::new()
         };
@@ -1483,7 +1517,8 @@ impl MutationEngine {
                 continue;
             };
             let caller_file = module_file_path(projection, &caller_fn.parent_module);
-            let caller_source = read_project_file(&caller_file).into_bytes();
+            let caller_source =
+                read_project_file_at(&caller_file, self.project_root.as_deref()).into_bytes();
 
             for (i, rc) in caller_fn.resolved_calls.iter().enumerate() {
                 let matched_target = match rc {
@@ -1674,7 +1709,7 @@ impl MutationEngine {
         }
 
         for (file, language, import_ids) in &by_file {
-            let source = read_project_file(file).into_bytes();
+            let source = read_project_file_at(file, self.project_root.as_deref()).into_bytes();
             let tree: Option<tree_sitter::Tree> = crate::graph::CodeGraph::ts_language(language)
                 .and_then(|ts_lang| {
                     let mut parser = tree_sitter::Parser::new();
@@ -1849,7 +1884,7 @@ impl MutationEngine {
 
         // 1. Definition: rewrite name_span
         let def_file = module_file_path(projection, &fn_entity.parent_module);
-        let def_source = read_project_file(&def_file).into_bytes();
+        let def_source = read_project_file_at(&def_file, self.project_root.as_deref()).into_bytes();
         // The definition anchors the whole rename — if the index no longer
         // agrees with disk here, every span in this plan is suspect. Fail the
         // plan rather than renaming call sites against a definition we would
@@ -1914,7 +1949,8 @@ impl MutationEngine {
                     continue;
                 };
                 let member_file = module_file_path(projection, &member.parent_module);
-                let member_source = read_project_file(&member_file).into_bytes();
+                let member_source =
+                    read_project_file_at(&member_file, self.project_root.as_deref()).into_bytes();
                 if !span_holds_name(&member_source, member.name_span, &member.name) {
                     warnings.push(format!(
                         "`{}` was not renamed — its name span no longer matches disk; reindex and retry",
@@ -1983,14 +2019,20 @@ impl MutationEngine {
                 module_file_path(projection, &fn_entity.parent_module),
                 fn_entity.line as u32,
             ));
-            push_textual_backstop(projection, &fn_entity.name, &covered, &mut unverified);
+            push_textual_backstop(
+                projection,
+                &fn_entity.name,
+                &covered,
+                &mut unverified,
+                self.project_root.as_deref(),
+            );
         }
 
         // A real diff, not "replace 412 bytes at 1830..2242": the MCP
         // tool promises a preview for review and renders it in a ```diff
         // fence, so the preview has to be one.
         let preview = if dry_run {
-            crate::mutation::edit::diff_preview_for_edits(&edits)
+            crate::mutation::edit::diff_preview_for_edits_at(&edits, self.project_root.as_deref())
         } else {
             String::new()
         };
@@ -2037,7 +2079,7 @@ impl MutationEngine {
 
         // 1. Definition: rewrite name_span
         let def_file = module_file_path(projection, &cls.parent_module);
-        let def_source = read_project_file(&def_file).into_bytes();
+        let def_source = read_project_file_at(&def_file, self.project_root.as_deref()).into_bytes();
         if !span_holds_name(&def_source, cls.name_span, &cls.name) {
             return Err(MutationError::StaleIndex {
                 file: def_file,
@@ -2065,7 +2107,8 @@ impl MutationEngine {
                 continue;
             };
             let sub_file = module_file_path(projection, &sub.parent_module);
-            let sub_source = read_project_file(&sub_file).into_bytes();
+            let sub_source =
+                read_project_file_at(&sub_file, self.project_root.as_deref()).into_bytes();
 
             for base in sub.bases.iter().filter(|b| b.name == cls.name) {
                 if base.path.is_empty() {
@@ -2159,14 +2202,20 @@ impl MutationEngine {
                 }
             }
             covered.extend(structural_call_site_lines(projection, &targets));
-            push_textual_backstop(projection, &cls.name, &covered, &mut unverified);
+            push_textual_backstop(
+                projection,
+                &cls.name,
+                &covered,
+                &mut unverified,
+                self.project_root.as_deref(),
+            );
         }
 
         // A real diff, not "replace 412 bytes at 1830..2242": the MCP
         // tool promises a preview for review and renders it in a ```diff
         // fence, so the preview has to be one.
         let preview = if dry_run {
-            crate::mutation::edit::diff_preview_for_edits(&edits)
+            crate::mutation::edit::diff_preview_for_edits_at(&edits, self.project_root.as_deref())
         } else {
             String::new()
         };
@@ -2193,7 +2242,8 @@ impl MutationEngine {
     ) -> Result<MutationPlan, MutationError> {
         // 1. Determine insertion point + replacement (with newline normalization)
         // F14: agent-supplied target resolves against the indexed root.
-        let file_bytes = std::fs::read(disk_path_for(target_file)).unwrap_or_default();
+        let file_bytes = std::fs::read(disk_path_for_at(target_file, self.project_root.as_deref()))
+            .unwrap_or_default();
         let file_len = file_bytes.len();
         let code_trimmed = code.trim_matches(['\n', '\r']);
 
@@ -2253,7 +2303,7 @@ impl MutationEngine {
         // tool promises a preview for review and renders it in a ```diff
         // fence, so the preview has to be one.
         let preview = if dry_run {
-            crate::mutation::edit::diff_preview_for_edits(&edits)
+            crate::mutation::edit::diff_preview_for_edits_at(&edits, self.project_root.as_deref())
         } else {
             String::new()
         };
@@ -2426,41 +2476,45 @@ impl MutationEngine {
         // nothing about the surrounding file.
         for file_path in &file_order {
             let edits = by_file.get(file_path).cloned().unwrap_or_default();
-            let (disk_path, bytes) = match resolve_target_bytes(file_path) {
-                Ok(found) => found,
-                Err(e) => {
-                    attempts.insert(
-                        file_path.clone(),
-                        FileAttempt {
-                            file: file_path.clone(),
-                            disk_path: disk_path_for(file_path),
-                            original: String::new(),
-                            pre_hash: String::new(),
-                            prepared: String::new(),
-                            prepared_hash: String::new(),
-                            backup_path: None,
-                            state: FileMutationState::Untouched,
-                            installed_hash: None,
-                            final_hash: None,
-                            error: Some(file_error("read_failed", format!("read failed: {e}"))),
-                        },
-                    );
-                    let failure = Some(mutation_failure(
-                        "read",
-                        "read_failed",
-                        format!("read failed for {file_path}: {e}"),
-                    ));
-                    return disk_outcome(
-                        attempt_id,
-                        DiskMutationStatus::NotInstalled,
-                        failure.clone(),
-                        failure,
-                        &attempts,
-                        &file_order,
-                        syntax_errors,
-                    );
-                }
-            };
+            let (disk_path, bytes) =
+                match resolve_target_bytes(file_path, self.project_root.as_deref()) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        attempts.insert(
+                            file_path.clone(),
+                            FileAttempt {
+                                file: file_path.clone(),
+                                disk_path: disk_path_for_at(
+                                    file_path,
+                                    self.project_root.as_deref(),
+                                ),
+                                original: String::new(),
+                                pre_hash: String::new(),
+                                prepared: String::new(),
+                                prepared_hash: String::new(),
+                                backup_path: None,
+                                state: FileMutationState::Untouched,
+                                installed_hash: None,
+                                final_hash: None,
+                                error: Some(file_error("read_failed", format!("read failed: {e}"))),
+                            },
+                        );
+                        let failure = Some(mutation_failure(
+                            "read",
+                            "read_failed",
+                            format!("read failed for {file_path}: {e}"),
+                        ));
+                        return disk_outcome(
+                            attempt_id,
+                            DiskMutationStatus::NotInstalled,
+                            failure.clone(),
+                            failure,
+                            &attempts,
+                            &file_order,
+                            syntax_errors,
+                        );
+                    }
+                };
             let original = match String::from_utf8(bytes.clone()) {
                 Ok(text) => text,
                 Err(e) => {
@@ -5762,7 +5816,7 @@ mod tests {
             graph.index_file(src, &file_str, &Language::Python).unwrap();
             let projection = (*graph.snapshot()).clone();
 
-            let sites = textual_call_sites(&projection, "target_fn");
+            let sites = textual_call_sites(&projection, "target_fn", None);
             let lines: Vec<u32> = sites.iter().map(|(_, l, _)| *l).collect();
             assert_eq!(lines, vec![2, 3, 4], "{:?}", sites);
         }

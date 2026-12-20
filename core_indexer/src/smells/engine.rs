@@ -56,6 +56,19 @@ impl SmellEngine {
         graph: &ProjectedGraph,
         strictness: Strictness,
     ) -> Vec<Finding> {
+        let root = crate::INDEXED_ROOT.read().clone();
+        let config = crate::active_config();
+        self.run_with_context(graph, strictness, root.as_deref(), &config)
+    }
+
+    /// Run all rules with an explicit project root and configuration.
+    pub fn run_with_context(
+        &self,
+        graph: &ProjectedGraph,
+        strictness: Strictness,
+        root: Option<&std::path::Path>,
+        config: &crate::graph::GraphConfig,
+    ) -> Vec<Finding> {
         let mut findings = Vec::new();
 
         let mut rules_by_scope: HashMap<Scope, Vec<&Box<dyn SmellRule>>> = HashMap::new();
@@ -68,7 +81,7 @@ impl SmellEngine {
         // rule (Stage 1); harmonic centrality feeds triage signals (Stage 5).
         // The root comes from the process-global the analyze pipeline set:
         // test-path walking and pyproject entry points need it (plan §2.4).
-        let root = crate::INDEXED_ROOT.read().clone();
+        let root = root.map(std::path::Path::to_path_buf);
         let entries =
             crate::graph::deadcode::entry_points::detect_entry_points(graph, root.as_deref());
         let dead: HashMap<_, _> = crate::graph::deadcode::detect_dead(
@@ -93,7 +106,7 @@ impl SmellEngine {
         // refine cyclomatic with CFG math and expose unreachable_blocks for
         // the intra-dead-statements rule. Cached per content_hash per run;
         // bodies that don't parse degrade silently to the AST numbers.
-        let use_cfg = crate::active_config().analysis.use_cfg_metrics;
+        let use_cfg = config.analysis.use_cfg_metrics;
         let mut cfg_cache: HashMap<u64, Option<CfgFacts>> = HashMap::new();
         if let Some(rules) = rules_by_scope.get(&Scope::Method) {
             for (id, f) in &graph.functions {

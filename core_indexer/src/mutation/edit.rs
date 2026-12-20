@@ -117,6 +117,15 @@ pub fn unified_diff(path: &str, old_source: &str, new_source: &str) -> String {
 /// A file that cannot be read or whose spans do not apply falls back to a
 /// one-line description of the edit rather than an empty preview.
 pub fn diff_preview_for_edits(edits: &[MutationEdit]) -> String {
+    let root = crate::indexed_root();
+    diff_preview_for_edits_at(edits, Some(&root))
+}
+
+/// Diff a plan's edits using an explicit project root for path resolution.
+pub fn diff_preview_for_edits_at(
+    edits: &[MutationEdit],
+    project_root: Option<&std::path::Path>,
+) -> String {
     let mut files: Vec<&str> = edits.iter().map(|e| e.file.as_str()).collect();
     files.sort();
     files.dedup();
@@ -126,7 +135,11 @@ pub fn diff_preview_for_edits(edits: &[MutationEdit]) -> String {
         let for_file: Vec<MutationEdit> =
             edits.iter().filter(|e| e.file == file).cloned().collect();
         // F14: edit files are canonical root-relative ids — resolve for disk.
-        match std::fs::read_to_string(crate::graph::module_resolution::disk_path_for(file)) {
+        let disk_path = match project_root {
+            Some(root) => crate::graph::module_resolution::disk_path_for_with_root(file, root),
+            None => crate::graph::module_resolution::disk_path_for(file),
+        };
+        match std::fs::read_to_string(disk_path) {
             Ok(original) => match apply_edits_to_file(&original, &for_file) {
                 Ok(updated) => out.push_str(&unified_diff(file, &original, &updated)),
                 Err(e) => out.push_str(&format!("# {}: edits do not apply ({:?})\n", file, e)),

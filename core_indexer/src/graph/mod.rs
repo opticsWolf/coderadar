@@ -77,6 +77,11 @@ pub struct CodeGraph {
 
     // Configuration (immutable after construction)
     pub config: GraphConfig,
+    /// Canonical project root this graph belongs to. Path normalization and
+    /// disposable cache writes use it instead of the process-global root.
+    pub root: std::path::PathBuf,
+    /// Fingerprint of the graph's effective configuration for cache headers.
+    pub config_fingerprint: [u8; 32],
 
     /// Unix seconds of the last committed projection. See `commit_projection`.
     pub indexed_at: RwLock<f64>,
@@ -94,6 +99,16 @@ pub struct CodeGraph {
 
 impl CodeGraph {
     pub fn new(config: GraphConfig) -> Self {
+        let root = crate::indexed_root();
+        Self::new_with_root(config, root)
+    }
+
+    /// Construct a graph bound to an explicit project root instead of the
+    /// process-global indexed root.
+    pub fn new_with_root(config: GraphConfig, root: std::path::PathBuf) -> Self {
+        let root = crate::fs::strip_verbatim_prefix(root);
+        let config_json = crate::config_activation::json_for_config(&config);
+        let config_fingerprint = crate::cache::config_fingerprint_for(&config_json);
         let projection = ProjectedGraph {
             modules: HashMap::new(),
             classes: HashMap::new(),
@@ -129,6 +144,8 @@ impl CodeGraph {
             call_graph: RwLock::new(CallGraph::new()),
             resolution_cache: RwLock::new(ResolutionCache::new()),
             config,
+            root,
+            config_fingerprint,
             indexed_at: RwLock::new(0.0),
             epoch: std::sync::atomic::AtomicU64::new(0),
             lexical_cache: parking_lot::Mutex::new(None),

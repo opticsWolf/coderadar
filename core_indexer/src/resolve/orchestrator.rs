@@ -34,11 +34,25 @@ pub struct ResolutionOrchestrator {
     /// CodeGraph's reachableModules cache (resolution/index.ts).
     /// MIT license. https://github.com/opticsWolf/codegraph
     pub transitives_cache: std::collections::HashMap<String, Vec<ImportNode>>,
+    /// Explicit workspace root for LSP overrides; `None` uses the legacy
+    /// process-global indexed root.
+    pub root: Option<std::path::PathBuf>,
+    /// Explicit LSP config for owned engines; `None` uses active config.
+    pub lsp: Option<crate::graph::LSPConfig>,
 }
 
 impl ResolutionOrchestrator {
     pub fn new() -> Self {
         Self::with_config(&crate::graph::ImportGraphConfig::default())
+    }
+
+    /// Build an orchestrator bound to an engine's import config, root and LSP
+    /// config instead of process-global state.
+    pub fn with_engine_config(config: &crate::graph::GraphConfig, root: &std::path::Path) -> Self {
+        let mut orch = Self::with_config(&config.import_graph);
+        orch.root = Some(root.to_path_buf());
+        orch.lsp = Some(config.resolution.lsp.clone());
+        orch
     }
 
     /// Build an orchestrator that honours the project's import-graph settings.
@@ -51,6 +65,8 @@ impl ResolutionOrchestrator {
             max_import_depth: config.max_import_depth,
             include_same_package: config.include_same_package,
             transitives_cache: std::collections::HashMap::new(),
+            root: None,
+            lsp: None,
         }
     }
 
@@ -184,11 +200,14 @@ impl ResolutionOrchestrator {
     /// LSP result. Server failures are best-effort: the original edge stays
     /// in place so an optional server cannot fail an otherwise valid index.
     fn apply_lsp_overrides(&self, edges: &mut [ResolvedEdge], references: &[ParsedReference]) {
-        let cfg = crate::active_config().resolution.lsp.clone();
+        let cfg = self
+            .lsp
+            .clone()
+            .unwrap_or_else(|| crate::active_config().resolution.lsp.clone());
         if !cfg.enabled {
             return;
         }
-        let workspace = crate::indexed_root();
+        let workspace = self.root.clone().unwrap_or_else(crate::indexed_root);
         for edge in edges.iter_mut() {
             if !crate::lsp::should_override(edge.confidence) {
                 continue;

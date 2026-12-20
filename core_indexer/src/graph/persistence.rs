@@ -12,15 +12,18 @@ use std::sync::Arc;
 
 /// Mirror the in-memory synthetic route/edge state into `.coderadar/cache/graph.bin`
 /// so a later cold load restores the same projection (Phase 3 live-update law).
-fn persist_synthetic_cache(projection: &ProjectedGraph) {
-    let root = crate::indexed_root();
+fn persist_synthetic_cache(
+    root: &std::path::Path,
+    fingerprint: [u8; 32],
+    projection: &ProjectedGraph,
+) {
     if !root.is_dir() {
         return;
     }
-    if crate::git_history::GitHistory::open(&root).is_err() && !root.join(".coderadar").exists() {
+    if crate::git_history::GitHistory::open(root).is_err() && !root.join(".coderadar").exists() {
         return;
     }
-    let mut payload = crate::cache::load(&root).unwrap_or_default();
+    let mut payload = crate::cache::load_with_fingerprint(root, fingerprint).unwrap_or_default();
     payload.routes = projection
         .routes
         .iter()
@@ -39,7 +42,7 @@ fn persist_synthetic_cache(projection: &ProjectedGraph) {
         })
         .collect();
     payload.synthetic_edges = projection.synthetic_edges.iter().cloned().collect();
-    let _ = crate::cache::write(&root, &payload);
+    let _ = crate::cache::write_with_fingerprint(root, &payload, fingerprint);
 }
 
 impl CodeGraph {
@@ -144,7 +147,7 @@ impl CodeGraph {
                 .synthetic_edges
                 .insert((source_id.clone(), target_id.clone()));
         }
-        persist_synthetic_cache(&projection);
+        persist_synthetic_cache(&self.root, self.config_fingerprint, &projection);
         self.commit_projection(projection);
         Ok(edges.len())
     }
@@ -267,7 +270,7 @@ impl CodeGraph {
         }
         changed |= index_stale > 0;
         if changed {
-            persist_synthetic_cache(&projection);
+            persist_synthetic_cache(&self.root, self.config_fingerprint, &projection);
             self.commit_projection(projection);
         }
         Ok((uploaded, ghosts.len(), index_stale))
