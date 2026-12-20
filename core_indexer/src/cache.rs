@@ -362,6 +362,11 @@ pub fn load_from(
 /// corruption deletes the cache and returns `None` (never fails open).
 pub fn load(root: &Path) -> Option<CachePayload> {
     let fingerprint = config_fingerprint();
+    load_with_fingerprint(root, fingerprint)
+}
+
+/// Read `root`'s cache with an explicit configuration fingerprint.
+pub fn load_with_fingerprint(root: &Path, fingerprint: [u8; 32]) -> Option<CachePayload> {
     load_from(&cache_path(root), fingerprint, EXTRACTOR_VERSION)
 }
 
@@ -442,6 +447,15 @@ fn set_private_mode(_path: &Path) -> std::io::Result<()> {
 /// errors as non-fatal (cache never fails project open).
 pub fn write(root: &Path, payload: &CachePayload) -> Result<(), CacheError> {
     let fingerprint = config_fingerprint();
+    write_with_fingerprint(root, payload, fingerprint)
+}
+
+/// Atomically write `root`'s cache with an explicit configuration fingerprint.
+pub fn write_with_fingerprint(
+    root: &Path,
+    payload: &CachePayload,
+    fingerprint: [u8; 32],
+) -> Result<(), CacheError> {
     write_with_header(
         root,
         payload,

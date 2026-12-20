@@ -624,6 +624,104 @@ pub fn apply_config(value: &Value) -> Result<ActivationReport, String> {
     Ok(report)
 }
 
+/// A fully loaded, normalized configuration plus its report and fingerprint.
+///
+/// Loading is pure: nothing is published to `ACTIVE_CONFIG`. Callers that own
+/// an engine keep this value alongside the graph; legacy entry points publish
+/// it through [`activate_file`] / [`apply_config`].
+#[derive(Clone, Debug)]
+pub struct LoadedConfig {
+    /// The report mapped onto `GraphConfig`.
+    pub report: ActivationReport,
+    /// The JSON result the CLI/MCP/Python front ends expose.
+    pub report_json: Value,
+    /// The effective configuration in force for this load.
+    pub config: Arc<graph::GraphConfig>,
+    /// The normalized config JSON whose fingerprint identifies the cache.
+    pub effective_json: Value,
+    /// BLAKE3 fingerprint of [`effective_json`].
+    pub fingerprint: [u8; 32],
+    /// Whether the source file existed.
+    pub present: bool,
+    /// Config parse/type error reported in the result, when any.
+    pub error: Option<String>,
+    /// The file that was read, when the load came from one.
+    pub source: Option<std::path::PathBuf>,
+}
+
+/// Normalized JSON for an explicitly supplied configuration.
+pub fn json_for_config(config: &graph::GraphConfig) -> Value {
+    config_json(config)
+}
+
+/// Read and normalize one explicit TOML config file without publishing it.
+///
+/// A missing file applies defaults. A broken file applies defaults and
+/// records `error` instead of failing; a usable file with a type error keeps
+/// its diagnostic in `error` and falls back to defaults, matching
+/// [`activate_file`].
+///
+/// # Errors
+/// Only I/O/serialization errors that prevent producing a report.
+pub fn load_file_config(path: &Path) -> Result<LoadedConfig, String> {
+    let mut config_present = false;
+    let mut config_error: Option<String> = None;
+    let raw = if !path.exists() {
+        json!({})
+    } else {
+        config_present = true;
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<toml::Value>(&text) {
+                Ok(doc) => serde_json::to_value(doc)
+                    .map_err(|error| format!("config '{}': {error}", path.display()))?,
+                Err(error) => {
+                    config_error = Some(format!("{}: {error}", path.display()));
+                    json!({})
+                }
+            },
+            Err(error) => {
+                config_error = Some(format!("{}: {error}", path.display()));
+                json!({})
+            }
+        }
+    };
+    let filtered = match raw {
+        Value::Object(map) => Value::Object(filter_by_schema(&map, ROOT_SCHEMA)),
+        other => other,
+    };
+    let report = match parse_config(&filtered) {
+        Ok(report) => report,
+        Err(error) => {
+            if config_error.is_none() {
+                config_error = Some(error);
+            }
+            parse_config(&json!({}))?
+        }
+    };
+    let report_json = report_json(&report, config_present, config_error.as_deref());
+    let config = Arc::new(report.config.clone());
+    let effective_json = config_json(&report.config);
+    let fingerprint = crate::cache::config_fingerprint_for(&effective_json);
+    Ok(LoadedConfig {
+        report,
+        report_json,
+        config,
+        effective_json,
+        fingerprint,
+        present: config_present,
+        error: config_error,
+        source: Some(path.to_path_buf()),
+    })
+}
+
+/// Read and normalize `<root>/.coderadar.toml` without publishing it.
+///
+/// # Errors
+/// Returns I/O/serialization errors from [`load_file_config`].
+pub fn load_root_config(root: &Path) -> Result<LoadedConfig, String> {
+    load_file_config(&root.join(".coderadar.toml"))
+}
+
 fn leaf_paths(map: &Map<String, Value>, prefix: &str, out: &mut Vec<String>) {
     for (key, value) in map {
         let path = if prefix.is_empty() {
@@ -794,45 +892,9 @@ pub fn activate_root(root: &Path) -> Result<Value, String> {
 /// Activate one explicit TOML config file (same validation and fallback as
 /// [`activate_root`]). Used by `coderadar::api::ProjectConfig::config_file`.
 pub fn activate_file(path: &Path) -> Result<Value, String> {
-    let mut config_present = false;
-    let mut config_error: Option<String> = None;
-    let raw = if !path.exists() {
-        json!({})
-    } else {
-        config_present = true;
-        match std::fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<toml::Value>(&text) {
-                Ok(doc) => serde_json::to_value(doc)
-                    .map_err(|error| format!("config '{}': {error}", path.display()))?,
-                Err(error) => {
-                    config_error = Some(format!("{}: {error}", path.display()));
-                    json!({})
-                }
-            },
-            Err(error) => {
-                config_error = Some(format!("{}: {error}", path.display()));
-                json!({})
-            }
-        }
-    };
-    let filtered = match raw {
-        Value::Object(map) => Value::Object(filter_by_schema(&map, ROOT_SCHEMA)),
-        other => other,
-    };
-    let report = match apply_config(&filtered) {
-        Ok(report) => report,
-        Err(error) => {
-            if config_error.is_none() {
-                config_error = Some(error);
-            }
-            apply_config(&json!({}))?
-        }
-    };
-    Ok(report_json(
-        &report,
-        config_present,
-        config_error.as_deref(),
-    ))
+    let loaded = load_file_config(path)?;
+    *ACTIVE_CONFIG.write() = loaded.config;
+    Ok(loaded.report_json)
 }
 
 fn report_json(report: &ActivationReport, present: bool, error: Option<&str>) -> Value {
@@ -853,6 +915,7 @@ pub fn active_json() -> Value {
     config_json(&active_config())
 }
 
+/// Normalized JSON for an explicitly supplied configuration.
 fn config_json(config: &graph::GraphConfig) -> Value {
     let mut servers = Map::new();
     for (key, value) in &config.resolution.lsp.servers {
@@ -1024,6 +1087,51 @@ pub fn watch_settings() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_file_config_is_pure_and_fingerprints_the_effective_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("first.toml");
+        let second = dir.path().join("second.toml");
+        std::fs::write(
+            &first,
+            "[project]\nexclude = [\"vendor/\"]\n[watch]\ndebounce_ms = 111\n",
+        )
+        .expect("write first");
+        std::fs::write(
+            &second,
+            "[project]\nexclude = [\"vendor/\", \"generated/\"]\n[watch]\ndebounce_ms = 222\n",
+        )
+        .expect("write second");
+
+        let a = load_file_config(&first).expect("load first");
+        let b = load_file_config(&second).expect("load second");
+        assert_eq!(a.config.project.exclude, vec!["vendor/"]);
+        assert_eq!(b.config.project.exclude, vec!["vendor/", "generated/"]);
+        assert_eq!(a.config.watch.debounce_ms, 111);
+        assert_eq!(b.config.watch.debounce_ms, 222);
+        assert_ne!(a.fingerprint, b.fingerprint);
+        assert_eq!(
+            a.fingerprint,
+            crate::cache::config_fingerprint_for(&a.effective_json)
+        );
+        assert_eq!(a.report_json["config_present"], json!(true));
+        assert!(a.error.is_none());
+
+        let missing = load_file_config(&dir.path().join("missing.toml")).expect("missing");
+        assert_eq!(missing.config.project.exclude, Vec::<String>::new());
+        assert_eq!(missing.report_json["config_present"], json!(false));
+
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[project\n").expect("write broken");
+        let fallback = load_file_config(&broken).expect("broken falls back");
+        assert_eq!(fallback.report_json["config_present"], json!(true));
+        assert!(fallback.report_json["config_error"].is_string());
+        assert_eq!(
+            fallback.config.watch.debounce_ms,
+            graph::WatchConfig::default().debounce_ms
+        );
+    }
 
     #[test]
     fn applies_roots_mutation_and_watch_from_json() {
