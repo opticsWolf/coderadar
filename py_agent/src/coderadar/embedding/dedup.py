@@ -7,7 +7,6 @@ the stored vector from LadybugDB.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from ._blake3 import _derive_key_hex
@@ -64,7 +63,7 @@ def compute_content_hash(data: bytes) -> str:
     if _native_core is not None:
         try:
             return _native_core.content_hash(raw)
-        except Exception:  # noqa: BLE001 - pure-Python reference fallback
+        except Exception:  # noqa: BLE001, S110 - pure-Python reference fallback
             pass
     return _derive_key_hex(EMBED_BODY_DOMAIN, raw)
 
@@ -136,7 +135,7 @@ class EmbeddingDedup:
             entity = _native_core.lookup_entity(entity_id)
             if entity and entity.get("has_embedding"):
                 return entity.get("embedding_hash", "") == content_hash
-        except Exception:  # noqa: BLE001 - no loaded graph means no cache hit
+        except Exception:  # noqa: BLE001, S110 - no loaded graph means no cache hit
             pass
         return False
 

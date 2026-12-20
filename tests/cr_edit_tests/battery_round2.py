@@ -1,7 +1,7 @@
-"""Round-2 dogfood battery: exercise EVERY CodeRadar CLI command (22) and
-EVERY MCP tool (22) — happy paths, flags, and error paths — against the
-small `r2proj` fixture, plus new-surface checks (excludes, store-repair,
-synthetic edges, canonical ids, star exports) and the open items from
+"""Round-2 dogfood battery: exercise the CodeRadar CLI and MCP surface —
+happy paths, flags, and error paths — against the small `r2proj` fixture,
+plus new-surface checks (excludes, canonical ids, star exports, synthetic
+edges, cache-only snapshot loading) and the open items from
 docs/dogfood-review-2026-09.md §6/§9.
 
 Setup/teardown is self-contained: git repo + .coderadar.toml + store are
@@ -23,14 +23,20 @@ try:
 except Exception:  # noqa: BLE001, S110 - best-effort console setup for Windows pipes
     pass
 
+# The battery exercises the embedding lifecycle as a smoke check; the real
+# ONNX runtime is optional, so use the deterministic vectors when the caller
+# did not ask for the model.
+os.environ.setdefault("CODERADAR_DETERMINISTIC_EMBEDDINGS", "1")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.join(HERE, "r2proj")
 LOG = open(  # noqa: SIM115 - module-global run log, lives until process exit
     os.path.join(HERE, "battery_round2_output.txt"), "w", encoding="utf-8"
 )
 
-EXE = os.path.join(os.path.dirname(sys.executable),
-                   "coderadar.exe" if os.name == "nt" else "coderadar")
+EXE = os.environ.get("CODERADAR_BIN") or os.path.join(
+    os.path.dirname(sys.executable),
+    "coderadar.exe" if os.name == "nt" else "coderadar")
 if not os.path.exists(EXE):
     EXE = sys.executable + "| -m coderadar.cli"  # fallback (split later)
 
@@ -51,10 +57,18 @@ def cli(*args, cwd=FIX, input_text=None, timeout=120):
     try:
         p = subprocess.run(cmd, cwd=cwd, input=input_text, capture_output=True,
                            text=True, timeout=timeout, encoding="utf-8", errors="replace",
+                           env=_subprocess_env(),
                            check=False)  # returncode asserted by callers via check()
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired as e:
         return -99, f"TIMEOUT after {timeout}s: {(e.stdout or '')}{(e.stderr or '')}"[:500]
+
+def _subprocess_env():
+    """Inherit the environment, but make PYTHONPATH absolute for cwd changes."""
+    env = os.environ.copy()
+    parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in parts)
+    return env
 
 # ── fixture setup ─────────────────────────────────────────────────────────
 for junk in (".git", ".coderadar.toml", ".coderadar.toml.bak", ".gitignore",
@@ -91,6 +105,18 @@ git("commit", "-qm", "r2 fixture")
 
 import coderadar
 from coderadar._core import search_entities
+
+_PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(coderadar.__file__)))
+
+
+def _python_env():
+    env = _subprocess_env()
+    parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if _PACKAGE_PARENT not in parts:
+        parts.insert(0, _PACKAGE_PARENT)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
 
 # ════════════════ A. CLI SWEEP ════════════════
 SEC = "cli"
@@ -210,6 +236,7 @@ par3 = subprocess.run(
      "from coderadar._core import search_entities;"
      "print('EXCLUDED_HITS=' + str(len(search_entities('should_never_be_indexed', 5))))"],
     cwd=os.path.dirname(FIX), capture_output=True, text=True, timeout=300,
+    env=_python_env(),
     check=False)  # stdout parsed manually below
 import re as _re2
 
@@ -232,11 +259,6 @@ rc, out = cli("update-file", "main.py", "--content", _main_content)
 check(SEC, "update-file-noop-content", rc == 0, out[:200])
 rc, out = cli("update-file", "does/not/exist.py", "--content", "x = 1")
 check(SEC, "update-file-missing", rc != 0 or "error" in out.lower() or "not" in out.lower() or "no " in out.lower(), out[:200])
-
-rc, out = cli("store-repair")
-check(SEC, "store-repair", rc == 0, out[:300])
-rc, out = cli("store-repair", "--db", os.path.join(FIX, "no-such-store.db"))
-check(SEC, "store-repair-bad-db", "error" in out.lower() or "not" in out.lower() or "no " in out.lower() or "fail" in out.lower() or rc != 0, out[:200])
 
 rc, out = cli("git", "blame", "main.py")
 check(SEC, "git-blame", rc == 0 and ("r2" in out or "@" in out or "main.py" in out or "|" in out), out[:300])
@@ -330,10 +352,17 @@ try:
     names = []
     if tools_r and "result" in tools_r:
         names = [t.get("name", "") for t in tools_r["result"].get("tools", [])]
-    # 33 through P5d; P6b's aggregation added coderadar_open_items (34);
-    # P9's read-only ingest report added coderadar_ingest_status (35).
-    check(SEC, "mcp-tools-list-35", len(names) == 35, f"got {len(names)}: {names[:5]}")
-    ok22 = len(names) == 35
+    # The tool surface is the shared golden plus the Rust-only extras.
+    golden_dir = os.path.join(os.path.dirname(os.path.dirname(HERE)), "rust", "golden")
+    expected_tools = set()
+    for golden_name in ("mcp_tools.json", "mcp_extra_tools.json"):
+        with open(os.path.join(golden_dir, golden_name), encoding="utf-8") as _fh:
+            expected_tools.update(t["name"] for t in json.load(_fh).get("tools", []))
+    check(SEC, "mcp-tools-list", set(names) == expected_tools,
+          f"got {len(names)} expected {len(expected_tools)}; "
+          f"missing={sorted(expected_tools - set(names))[:5]} "
+          f"extra={sorted(set(names) - expected_tools)[:5]}")
+    ok22 = bool(names)
     if ok22:
         send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
               "params": {"name": "coderadar_search", "arguments": {"query": "combine", "top_k": 3}}})
@@ -343,19 +372,15 @@ try:
 except Exception as e:  # noqa: BLE001 - harness records failure, never dies mid-run
     check(SEC, "mcp-serve", False, f"harness error: {e}")
 
-# load-snapshot: need a store path — rebuild created one; discover it
-store_path = None
-for root_, _, files in os.walk(os.path.join(FIX, ".coderadar")):
-    for fn in files:
-        if fn.endswith(".db"):
-            store_path = os.path.join(root_, fn)
-if store_path:
-    rc, out = cli("load-snapshot", store_path, "--root", FIX)
+# load-snapshot: Phase 3 keeps only the disposable cache, not a store db.
+snapshot_path = os.path.join(FIX, ".coderadar", "cache", "graph.bin")
+if os.path.isfile(snapshot_path):
+    rc, out = cli("load-snapshot", snapshot_path, "--root", FIX)
     check(SEC, "load-snapshot", rc == 0 and ("loaded" in out.lower() or "snapshot" in out.lower()), out[:200])
-    rc, out = cli("load-snapshot", store_path, "--root", tempfile.gettempdir())
+    rc, out = cli("load-snapshot", snapshot_path, "--root", tempfile.gettempdir())
     check(SEC, "load-snapshot-wrong-root", "fail" in out.lower() or "error" in out.lower() or "mismatch" in out.lower() or "warn" in out.lower() or rc != 0 or "loaded" in out.lower(), out[:200])
 else:
-    check(SEC, "load-snapshot", False, "no store db found after rebuild")
+    check(SEC, "load-snapshot", False, "no cache graph found after rebuild")
 
 # ════════════════ B. MCP SWEEP (in-process) ════════════════
 SEC = "mcp"
@@ -534,28 +559,26 @@ par = subprocess.run(
      "g=coderadar.analyze(r'" + FIX.replace(chr(92), chr(92)*2) + "');"
      "print('ANALYZE_EDGES=' + str(g.stats().get('call_edges')))"],
     cwd=os.path.dirname(FIX), capture_output=True, text=True, timeout=300,
+    env=_python_env(),
     check=False)  # stdout parsed manually below
 par2 = subprocess.run(
     [sys.executable, "-c",
      "import coderadar;"
-     "g=coderadar.load(r'" + os.path.join(FIX, ".coderadar", "store", "coderadar.db").replace(chr(92), chr(92)*2) + "', r'" + FIX.replace(chr(92), chr(92)*2) + "');"
+     "g=coderadar.load(r'" + os.path.join(FIX, ".coderadar", "cache", "graph.bin").replace(chr(92), chr(92)*2) + "', r'" + FIX.replace(chr(92), chr(92)*2) + "');"
      "print('LOAD_EDGES=' + str(g.stats().get('call_edges')))"],
     cwd=os.path.dirname(FIX), capture_output=True, text=True, timeout=300,
+    env=_python_env(),
     check=False)  # stdout parsed manually below
 import re as _re
 
 n1 = _re.search(r"ANALYZE_EDGES=(\d+)", par.stdout or "")
 n2 = _re.search(r"LOAD_EDGES=(\d+)", par2.stdout or "")
 if n1 and n2:
-    # R2-2 (fixed v0.8.18): load == analyze + session synthetics. The
-    # ledger durably restores the ONE synthetic C4 registered (by design),
-    # but no synthetic pair may persist as CALLS anymore -- pre-fix this
-    # read 4 vs 5 with the duplicate structural row; healed it reads N+1.
-    # The C4 pair must stay novel vs real CALLS (see C4 note): post-Issue-9
-    # (RUN, COMB) collides with the real edge and the +1 vanishes.
+    # Phase 3 rebuilds load from the worktree + disposable cache, so the
+    # fresh-analyze and load paths must agree on structural call edges.
     _a, _b = int(n1.group(1)), int(n2.group(1))
-    check(SEC, "load-analyze-edge-parity", _b - _a == 1,
-          f"fresh-analyze={_a} ledger-load={_b} (want load-analyze==1)")
+    check(SEC, "load-analyze-edge-parity", _b == _a,
+          f"fresh-analyze={_a} cache-load={_b} (want load==analyze)")
 else:
     check(SEC, "load-analyze-edge-parity", False,
           f"probe failed: {par.stdout[-150:]!r} {par2.stdout[-150:]!r}")

@@ -22,8 +22,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "py_agent" / "src"))
 
 try:
-    from coderadar import _core
-    from coderadar import ops
+    from coderadar import _core, ops
 except ImportError:  # pragma: no cover
     _core = None
     ops = None

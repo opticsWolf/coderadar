@@ -33,8 +33,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
-import blake3_ref  # noqa: E402
-import build_history_fixtures as history_builder  # noqa: E402
+import blake3_ref
+import build_history_fixtures as history_builder
 
 FIXTURES = ROOT / "tests" / "fixtures" / "okf"
 OPEN_SENTINEL = "9999-12-31T23:59:59.999999Z"

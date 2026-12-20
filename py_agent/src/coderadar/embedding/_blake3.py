@@ -110,7 +110,7 @@ def _words_from_le_bytes(data: bytes) -> list[int]:
 
 
 class _Output:
-    __slots__ = ("input_cv", "block_words", "counter", "block_len", "flags")
+    __slots__ = ("block_len", "block_words", "counter", "flags", "input_cv")
 
     def __init__(
         self,
@@ -138,7 +138,7 @@ class _Output:
 
 
 class _ChunkState:
-    __slots__ = ("cv", "chunk_counter", "block", "block_len", "blocks_compressed", "flags")
+    __slots__ = ("block", "block_len", "blocks_compressed", "chunk_counter", "cv", "flags")
 
     def __init__(self, key_words: list[int], chunk_counter: int, flags: int) -> None:
         self.cv = list(key_words)
@@ -215,7 +215,7 @@ class _Hasher:
             total_chunks >>= 1
         self.cv_stack.append(new_cv)
 
-    def update(self, data: bytes) -> "_Hasher":
+    def update(self, data: bytes) -> _Hasher:
         pos = 0
         while pos < len(data):
             if self.chunk_state.length() == CHUNK_LEN:

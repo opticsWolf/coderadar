@@ -405,7 +405,11 @@ def main(argv: list[str] | None = None) -> int:
             if command in OFFLINE_OKF_PROBES and rust_run.returncode != 0:
                 # The fixture has no live OKFgraph owner: both front doors must
                 # refuse the same proxy operation, not crash differently.
-                def refusal(proc: subprocess.CompletedProcess[str]) -> str:
+                def refusal(
+                    proc: subprocess.CompletedProcess[str],
+                    rust_root: Path = rust_root,
+                    py_root: Path = py_root,
+                ) -> str:
                     for line in (proc.stderr or "").splitlines():
                         if "OKF_UNAVAILABLE" in line:
                             return line.split(str(rust_root), 1)[0].split(str(py_root), 1)[0].strip()

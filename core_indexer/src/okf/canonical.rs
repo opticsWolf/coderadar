@@ -159,6 +159,27 @@ pub fn canonical_root_id(root: &Path) -> String {
     text
 }
 
+/// Resolve an existing path as far as possible, re-appending a missing tail.
+/// Canonicalization returns verbatim Windows paths and expands 8.3 short
+/// names; normalizing both sides to this form keeps root and file prefixes
+/// comparable even when the caller passed a short or missing path.
+fn canonical_existing(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return crate::fs::strip_verbatim_prefix(resolved);
+    }
+    let Some(parent) = path.parent() else {
+        return crate::fs::strip_verbatim_prefix(path.to_path_buf());
+    };
+    if parent == path {
+        return crate::fs::strip_verbatim_prefix(path.to_path_buf());
+    }
+    let mut base = canonical_existing(parent);
+    if let Some(name) = path.file_name() {
+        base.push(name);
+    }
+    base
+}
+
 /// Convert an absolute or root-relative file path into a canonical
 /// repo-relative path for provenance `file_path` and target anchors.
 ///
@@ -170,11 +191,8 @@ pub fn project_relative(root: &Path, path: &Path) -> Result<String, CanonicalErr
     if !path.is_absolute() {
         return normalize_file_path(&raw);
     }
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canon_root = crate::fs::strip_verbatim_prefix(canon_root);
-    let stripped_path = crate::fs::strip_verbatim_prefix(path.to_path_buf());
-    let canon_path =
-        std::fs::canonicalize(&stripped_path).unwrap_or_else(|_| stripped_path.clone());
+    let canon_root = canonical_existing(root);
+    let canon_path = canonical_existing(path);
     if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
         if let Some(rel_text) = rel.to_str() {
             if !rel_text.is_empty() {
@@ -182,9 +200,10 @@ pub fn project_relative(root: &Path, path: &Path) -> Result<String, CanonicalErr
             }
         }
     }
-    // Lexical fallback for files that do not exist yet (create_entity).
+    // Lexical fallback for paths whose spelling differs from the canonical
+    // root (e.g. a Windows drive-letter case difference).
     let root_text = canon_root.to_string_lossy().replace('\\', "/");
-    let path_text = stripped_path.to_string_lossy().replace('\\', "/");
+    let path_text = canon_path.to_string_lossy().replace('\\', "/");
     let root_prefix = if root_text.ends_with('/') {
         root_text.clone()
     } else {

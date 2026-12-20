@@ -13,11 +13,10 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
-import time
 from pathlib import Path
 
-import pytest
 import coderadar
+import pytest
 from coderadar import _core, ops
 
 

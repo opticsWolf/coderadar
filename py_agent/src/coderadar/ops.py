@@ -65,8 +65,8 @@ __all__ = [
     'parse_names',
     'query',
     'read_source',
-    'reingest_merged_commits',
     'reindex',
+    'reingest_merged_commits',
     'rename',
     'render_entity_code',
     'replace_body',
@@ -854,6 +854,7 @@ class _NativeEmbeddingModel:
 
     def embed(self, texts):
         from coderadar._core import embed_query_text
+
         from .embedding import embedding_settings
 
         _configured, dimension = embedding_settings()
@@ -1881,7 +1882,6 @@ def sync_git(repo: str | Path, *, store_path: str | Path | None = None,
         raise InvalidRequest(
             "sync_git needs a store_path (or a graph carrying one): the "
             "commit-time store is where the marks and the observations go.")
-    import hashlib
     import json as _json
     from pathlib import Path as _Path
 
@@ -1964,7 +1964,9 @@ def sync_git(repo: str | Path, *, store_path: str | Path | None = None,
                 "served by the Git-backed history path"
             ),
         })
-        return None
+
+    trunk_tip = next(
+        (b["tip"] for b in branches if b["name"] == parent_ref), head["sha"])
 
     _ingest(str(parent_ref))
     # D-6 c: a branch with commits of its own is a lineage; local names win

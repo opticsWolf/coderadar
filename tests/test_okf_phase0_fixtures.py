@@ -24,10 +24,11 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "okf"
 sys.path.insert(0, str(ROOT / "scripts" / "okf"))
 
-import blake3_ref  # noqa: E402
-import build_history_fixtures  # noqa: E402
-import verify_okf_fixtures  # noqa: E402
-from tests._okf_live import configure_okf, live_okf  # noqa: E402,F401
+import blake3_ref
+import build_history_fixtures
+import verify_okf_fixtures
+
+from tests._okf_live import configure_okf
 
 try:
     from coderadar import _core

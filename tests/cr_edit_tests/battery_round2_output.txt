@@ -37,8 +37,6 @@
 [PASS] cli/exclude-add-back
 [PASS] cli/update-file-noop-content
 [PASS] cli/update-file-missing
-[PASS] cli/store-repair
-[PASS] cli/store-repair-bad-db
 [PASS] cli/git-blame
 [PASS] cli/git-blame-missing
 [PASS] cli/git-is-clean-when-clean
@@ -52,7 +50,7 @@
 [PASS] cli/shell-help-status-exit
 [PASS] cli/shell-query
 [PASS] cli/watch-reacts
-[PASS] cli/mcp-tools-list-34
+[PASS] cli/mcp-tools-list
 [PASS] cli/mcp-tools-call
 [PASS] cli/load-snapshot
 [PASS] cli/load-snapshot-wrong-root
@@ -122,5 +120,5 @@
 
 ======================================================================
 SUMMARY
-121/121 passed
+119/119 passed
 FAIL-LIST-END

@@ -14,8 +14,8 @@ import os
 import subprocess
 from pathlib import Path
 
-import pytest
 import coderadar
+import pytest
 from coderadar import ops
 
 V1 = b'def old_name():\n    return 1\n\n\ndef caller():\n    return old_name()\n'
@@ -155,7 +155,7 @@ def test_pre_history_reports_before_history(renamed):
         snap.find("mod.py::caller")
     assert c1 in str(exc.value)
     with pytest.raises(ops.InvalidRequest, match="BeforeHistory"):
-        snap.predates_recorded_history
+        _ = snap.predates_recorded_history
     with pytest.raises(ops.InvalidRequest, match="BeforeHistory"):
         ops.as_of(pre, symbols=["mod.py::caller"])
 

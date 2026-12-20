@@ -354,32 +354,61 @@ def uninstall(target: Path) -> int:
     removed = False
     problems = 0
     shim = shim_path(target)
-    if shim.exists():
-        if not _is_ours(shim):
-            print(
-                f"refusing to remove {shim}: it was not written by this helper",
-                file=sys.stderr,
-            )
-            problems += 1
-        else:
-            shim.unlink()
-            print(f"removed {shim}")
-            removed = True
     binary = binary_path(target)
-    if binary.exists() or binary_marker_path(target).exists():
-        if not _is_our_binary(target):
-            print(
-                f"refusing to remove {binary}: it was not installed by this helper",
-                file=sys.stderr,
-            )
-            problems += 1
-        else:
-            if binary.exists():
+    marker = binary_marker_path(target)
+    if shim == binary:
+        # POSIX: the launcher script and the copied binary share a path.
+        if binary.exists():
+            if _is_our_binary(target):
                 binary.unlink()
                 print(f"removed {binary}")
                 removed = True
-            binary_marker_path(target).unlink(missing_ok=True)
-            removed = True
+            elif _is_ours(shim):
+                shim.unlink()
+                print(f"removed {shim}")
+                removed = True
+            else:
+                print(
+                    f"refusing to remove {shim}: it was not written by this helper",
+                    file=sys.stderr,
+                )
+                problems += 1
+        if marker.exists():
+            if _is_our_binary(target):
+                marker.unlink(missing_ok=True)
+                removed = True
+            elif not binary.exists():
+                print(
+                    f"refusing to remove {binary}: it was not installed by this helper",
+                    file=sys.stderr,
+                )
+                problems += 1
+    else:
+        if shim.exists():
+            if not _is_ours(shim):
+                print(
+                    f"refusing to remove {shim}: it was not written by this helper",
+                    file=sys.stderr,
+                )
+                problems += 1
+            else:
+                shim.unlink()
+                print(f"removed {shim}")
+                removed = True
+        if binary.exists() or marker.exists():
+            if not _is_our_binary(target):
+                print(
+                    f"refusing to remove {binary}: it was not installed by this helper",
+                    file=sys.stderr,
+                )
+                problems += 1
+            else:
+                if binary.exists():
+                    binary.unlink()
+                    print(f"removed {binary}")
+                    removed = True
+                marker.unlink(missing_ok=True)
+                removed = True
     if os.name == "nt":
         backup = target / "coderadar.exe.pre-rust"
         if backup.exists():

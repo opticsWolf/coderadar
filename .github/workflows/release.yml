@@ -35,10 +35,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64
+            # OpenSSL >= 1.1 is required by the transitive openssl-sys build
+            # dependency (ureq/native-tls); manylinux2014 ships OpenSSL 1.0.2.
+            manylinux: "2_28"
           - os: macos-latest
             target: aarch64-apple-darwin
+            manylinux: auto
           - os: windows-latest
             target: x64
+            manylinux: auto
 
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +57,13 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           sccache: 'true'
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux }}
+          before-script-linux: |
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y openssl-devel pkgconfig
+            else
+              yum install -y openssl-devel pkgconfig
+            fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -129,7 +140,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build the product binary
-        run: cargo build --release --bin coderadar
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup -C link-arg=-Wl,-dead_strip"
+          fi
+          cargo build --release --bin coderadar
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ./target/release/coderadar --version
+          fi
 
       - name: Package
         shell: bash

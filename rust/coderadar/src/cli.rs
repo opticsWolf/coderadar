@@ -768,9 +768,26 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         },
         "git" => match tail.first().map(String::as_str) {
             Some("blame") => {
-                let file = tail.get(1).ok_or_else(|| "missing file".to_string())?;
+                let mut file: Option<String> = None;
+                let mut index = 1;
+                while index < tail.len() {
+                    let value = &tail[index];
+                    if value == "--repo" {
+                        index += 2;
+                        continue;
+                    }
+                    if value.starts_with('-') {
+                        index += 1;
+                        continue;
+                    }
+                    if file.is_none() {
+                        file = Some(value.clone());
+                    }
+                    index += 1;
+                }
+                let file = file.ok_or_else(|| "missing file".to_string())?;
                 let repo = external_flag("--repo").unwrap_or_else(|| ".".to_string());
-                let rows = core_indexer::api::git_blame(&repo, file)
+                let rows = core_indexer::api::git_blame(&repo, &file)
                     .map_err(|e| format!("Could not check the worktree: {e}"))?;
                 let array = rows.as_array().cloned().unwrap_or_default();
                 if array.is_empty() {
@@ -787,7 +804,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 }
             }
             Some("is-clean") => {
-                let repo = tail.get(1).cloned().unwrap_or_else(|| ".".to_string());
+                let repo = tail
+                    .iter()
+                    .skip(1)
+                    .find(|value| !value.starts_with('-'))
+                    .cloned()
+                    .unwrap_or_else(|| ".".to_string());
                 let clean = core_indexer::api::git_worktree_clean(&repo)
                     .map_err(|e| format!("Could not check the worktree: {e}"))?;
                 if clean {
@@ -797,7 +819,24 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 }
             }
             Some("diff") => {
-                let repo = tail.get(1).cloned().unwrap_or_else(|| ".".to_string());
+                let mut repo: Option<String> = None;
+                let mut index = 1;
+                while index < tail.len() {
+                    let value = &tail[index];
+                    if value == "--old" || value == "--new" {
+                        index += 2;
+                        continue;
+                    }
+                    if value.starts_with('-') {
+                        index += 1;
+                        continue;
+                    }
+                    if repo.is_none() {
+                        repo = Some(value.clone());
+                    }
+                    index += 1;
+                }
+                let repo = repo.unwrap_or_else(|| ".".to_string());
                 let old = external_flag("--old");
                 let new = external_flag("--new");
                 let files =
@@ -1440,15 +1479,7 @@ fn print_effective_excludes(root: &Path) {
 }
 
 fn find_root(start: &Path) -> PathBuf {
-    let mut dir = start.to_path_buf();
-    loop {
-        if dir.join(".coderadar").is_dir() || dir.join(".coderadar.toml").is_file() {
-            return dir;
-        }
-        if !dir.pop() {
-            return start.to_path_buf();
-        }
-    }
+    core_indexer::mcp_runtime::find_marker(start).unwrap_or_else(|| start.to_path_buf())
 }
 
 fn root(cli: &Cli) -> PathBuf {
@@ -2219,9 +2250,8 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
         Command::External(args) => run_external(args, &project)?,
         Command::Mcp { action } => match action {
             McpCommand::Serve { path } => {
-                let project = path.unwrap_or(project);
-                ensure_loaded(&project)?;
-                crate::mcp::serve()?;
+                let path_text = path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                crate::mcp::serve(path_text.as_deref())?;
             }
         },
     }

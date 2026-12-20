@@ -14,11 +14,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-import pytest
 import coderadar
+import pytest
 from coderadar import ops
-
-from tests._okf_live import live_okf, live_project  # noqa: F401
 
 try:
     from coderadar import _core

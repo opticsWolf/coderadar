@@ -1138,9 +1138,10 @@ fn dispatch(message: &Value) -> Option<Value> {
 ///
 /// # Errors
 /// Returns an I/O error only; protocol errors are replied to inline.
-pub fn serve() -> Result<(), String> {
+pub fn serve(path_flag: Option<&str>) -> Result<(), String> {
     let launch = std::env::current_dir().unwrap_or_default();
-    let path_flag = std::env::var("CODERADAR_MCP_PATH").ok();
+    let env_path = std::env::var("CODERADAR_MCP_PATH").ok();
+    let path_flag = path_flag.map(str::to_string).or(env_path);
     let session = McpSession::new(launch, path_flag.as_deref());
     eprintln!("{}", session.describe());
     let root = PathBuf::from(session.root()["path"].as_str().unwrap_or("."));

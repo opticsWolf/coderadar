@@ -151,7 +151,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
         if text.is_empty() {
             return None;
         }
-        return Some(crate::fs::strip_verbatim_prefix(PathBuf::from(text)));
+        let path = PathBuf::from(text);
+        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        return Some(crate::fs::strip_verbatim_prefix(resolved));
     }
     if uri.starts_with("file:") {
         return None;
@@ -204,7 +206,9 @@ pub fn state_file() -> Option<PathBuf> {
 
 fn key(directory: &Path) -> String {
     let resolved = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
-    let text = resolved.to_string_lossy().into_owned();
+    let text = crate::fs::strip_verbatim_prefix(resolved)
+        .to_string_lossy()
+        .into_owned();
     if cfg!(windows) {
         text.to_lowercase()
     } else {
@@ -656,6 +660,12 @@ fn parent_pid() -> Option<u32> {
 
 /// Is this process still running? (Windows: tasklist; Unix: `kill -0`.)
 pub fn process_alive(pid: u32) -> bool {
+    // Unix pids are signed positive integers; `kill -0 u32::MAX` wraps to -1
+    // and reports success for the whole process group. A pid that cannot
+    // exist is never alive.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     #[cfg(windows)]
     {
         let filter = format!("PID eq {pid}");

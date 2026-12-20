@@ -17,7 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 CUTOVER = ROOT / "rust" / "cutover.py"
 sys.path.insert(0, str(ROOT / "rust"))
-from binaries import debug_binary, release_binary  # noqa: E402
+from binaries import debug_binary, release_binary
 
 
 def real_binary() -> Path:

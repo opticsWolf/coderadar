@@ -11,15 +11,13 @@ notes from ``annotations_enrich``.
 
 from __future__ import annotations
 
-import pytest
 import coderadar
+import pytest
 from coderadar import ops
-
-from tests._okf_live import live_okf, live_project  # noqa: F401
 
 try:
     from coderadar import _core
-    _CORE = True
+    _CORE = _core is not None
 except ImportError:  # pragma: no cover
     _CORE = False
 
