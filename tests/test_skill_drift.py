@@ -19,6 +19,22 @@ from pathlib import Path
 import pytest
 
 SKILLS = Path(__file__).parent.parent / "py_agent" / "src" / "coderadar" / "skills"
+ROOT = Path(__file__).parent.parent
+
+#: Rust CLI/MCP-only additions (not in the Python reference surface).
+RUST_ONLY_COMMANDS = {"search-symbols", "migrate", "cycles", "coupling"}
+
+
+def _rust_only_tools() -> set[str]:
+    import json
+
+    extra = ROOT / "rust" / "golden" / "mcp_extra_tools.json"
+    if not extra.is_file():
+        return set()
+    return {
+        tool["name"]
+        for tool in json.loads(extra.read_text(encoding="utf-8")).get("tools", [])
+    }
 
 try:
     from coderadar.cli import main as _main
@@ -58,7 +74,7 @@ class TestMcpSkillDrift:
         # `ops.`-qualified API names are not MCP tools; the rest must be.
         taught_tools = {t for t in taught if not t.startswith("coderadar_ops")}
         assert taught_tools, "skill names no tools?"
-        missing = taught_tools - tools
+        missing = taught_tools - tools - _rust_only_tools()
         assert not missing, f"skill teaches phantom tools: {sorted(missing)}"
 
     def test_skill_names_the_recompute_flag(self):
@@ -113,7 +129,7 @@ class TestCliSkillDrift:
             # `migrate annotations` is handled by the Rust CLI's external
             # subcommand path (not a reference Click command), and
             # `search-symbols` is API-only; both are documented deliberately.
-            assert cmd in _main.commands or cmd in {"search-symbols", "migrate"}, (
+            assert cmd in _main.commands or cmd in RUST_ONLY_COMMANDS, (
                 f"skill teaches phantom command: {cmd}")
 
     def test_search_symbols_marked_api_only(self):

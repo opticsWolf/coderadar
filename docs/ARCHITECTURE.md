@@ -1,6 +1,6 @@
 # CodeRadar Architecture
 
-> **Living document.** Baseline: v0.17.0 (`dev_okf`), OKFgraph 0.19.0
+> **Living document.** Baseline: v0.17.1 (`dev_0.18`), OKFgraph 0.19.0
 > (`okf-ops/1`, schema v11), Rust workspace `core_indexer` + `coderadar`.
 > Update with feature commits the way `CHANGELOG.md` is updated — a section
 > that describes behavior the code no longer has is a bug. Historical
@@ -44,7 +44,7 @@ Six ideas explain the design:
 
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
-│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (43 tools)│
+│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (45 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -348,11 +348,11 @@ never returns present-tense data for a failed historical lookup.
   `find_scaffolding`, `replace_body`, `update_signature`, `rename`,
   `create_entity`, `reindex`, `update_file`, `status`, `set_project`,
   `callers`, `callees`, `diagnose`.
-- **MCP:** Rust server exposes the 33 shared tools plus 10 Rust-only helpers
+- **MCP:** Rust server exposes the 33 shared tools plus 12 Rust-only helpers
   (`blob_get`, `stale_files`, `read_source`, `history_of`, `branches`,
   `reingest_merged_commits`, `context`, `lsp_status`, `lsp_definition`,
-  `lsp_override`) = 43 tools. `coderadar_set_project` has no separate CLI
-  command; the CLI uses `-C/--project`.
+  `lsp_override`, `cycles`, `coupling`) = 45 tools. `coderadar_set_project` has
+  no separate CLI command; the CLI uses `-C/--project`.
 - **CLI:** generated Click facade commands delegate to the Rust binary; hidden
   pre-0.13 aliases are gone. Local-process commands include `init`,
   `visualize`, `shell`, `git`, `exclude`, `watch`, `mcp`, `docs`, `skills`,
@@ -362,6 +362,11 @@ never returns present-tense data for a failed historical lookup.
 - **Bundled assets:** `coderadar-{cli,mcp}/SKILL.md` and
   `docs/query-language.md` are packaged in the wheel and embedded in the Rust
   binary; drift tests require byte parity and complete command/tool coverage.
+- **JSON schema versioning:** report commands (`callers`, `callees`, `query`,
+  `get-smells`, `dead-code`, `find-clones`, `find-scaffolding`, `cycles`,
+  `coupling`) stamp `"schema_version": 1` on every row; `diagnose` carries it
+  on its result object. Row-level stamping preserves the 0.17.0 array shape;
+  see [`json-schemas.md`](json-schemas.md).
 - **Removed in 0.17:** `ingest_history`, `ingest_status`, `verify_history`,
   `backfill_commit_index`, `backfill_commit_messages`, `archive`,
   `store-repair`, `rebuild-store` (surface, bindings, docs, assets, tests).

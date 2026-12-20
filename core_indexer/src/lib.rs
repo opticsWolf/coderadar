@@ -1030,7 +1030,10 @@ fn query_graph(py: Python<'_>, query_str: &str) -> PyResult<PyObject> {
     with_graph(|_graph, snap| {
         let parsed = parse_query(query_str).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let rows = execute_query(snap, &parsed);
-        let results: Vec<PyObject> = rows.into_iter().map(|r| r.to_pyobject(py)).collect();
+        let results: Vec<PyObject> = rows
+            .into_iter()
+            .map(|r| stamp_py_row(py, r.to_pyobject(py)))
+            .collect::<PyResult<_>>()?;
         Ok(results.into_pyobject(py).unwrap().into_any().unbind())
     })
 }
@@ -2921,6 +2924,14 @@ fn search_entities(
     })
 }
 
+/// Stamp one Python dict row with the report schema version.
+fn stamp_py_row(py: Python<'_>, object: PyObject) -> PyResult<PyObject> {
+    if let Ok(dict) = object.bind(py).downcast::<PyDict>() {
+        dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
+    }
+    Ok(object)
+}
+
 /// Get callers of an entity from the reverse call index.
 #[pyfunction]
 fn callers_of(py: Python<'_>, entity_id: &str) -> PyResult<Vec<PyObject>> {
@@ -2936,10 +2947,11 @@ fn callers_of(py: Python<'_>, entity_id: &str) -> PyResult<Vec<PyObject>> {
         let mut results = Vec::with_capacity(caller_ids.len());
         for cid in &caller_ids {
             // R2-1: materialize non-concept callers instead of dropping them.
-            results.push(
+            results.push(stamp_py_row(
+                py,
                 entity_ref_to_dict(py, cid, snap)
                     .unwrap_or_else(|| unresolved_ref_to_dict(py, cid)),
-            );
+            )?);
         }
         Ok(results)
     })
@@ -2961,10 +2973,11 @@ fn callees_of(py: Python<'_>, entity_id: &str) -> PyResult<Vec<PyObject>> {
         for cid in &callee_ids {
             // R2-1: materialize non-concept callees (external:: / builtins /
             // symbolic targets) instead of dropping them.
-            results.push(
+            results.push(stamp_py_row(
+                py,
                 entity_ref_to_dict(py, cid, snap)
                     .unwrap_or_else(|| unresolved_ref_to_dict(py, cid)),
-            );
+            )?);
         }
         Ok(results)
     })
@@ -3524,6 +3537,7 @@ fn get_smells(
                 signals.set_item(k, *v)?;
             }
             dict.set_item("signals", signals)?;
+            dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
 
             results.push(dict.into());
         }
@@ -3581,6 +3595,7 @@ fn find_dead_code(
             dict.set_item("tier", f.tier.as_str())?;
             dict.set_item("score", f.score)?;
             dict.set_item("removable_lines", f.removable_lines)?;
+            dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
             // §2.6: reasons travel with the finding, so a 0.9 is checkable.
             dict.set_item("evidence", f.evidence.clone())?;
             if let Some(dist) = f.nearest_root_distance {
@@ -3678,6 +3693,7 @@ fn find_clones(
             dict.set_item("clone_type", g.clone_type.as_str())?;
             dict.set_item("similarity", g.similarity)?;
             dict.set_item("confidence_tier", g.confidence_tier.as_str())?;
+            dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
             // `reason` is null for ordinary clones; "literal-table" says the
             // shape matched but the bodies are key/value tables (§6.3).
             dict.set_item("reason", g.reason)?;
@@ -3790,6 +3806,7 @@ fn find_scaffolding(
             dict.set_item("line", f.line as u32)?;
             dict.set_item("label", &f.label)?;
             dict.set_item("snippet", &f.snippet)?;
+            dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
             results.push(dict.into());
         }
     }
@@ -3818,6 +3835,7 @@ fn find_scaffolding(
             ),
         )?;
         dict.set_item("snippet", "")?;
+        dict.set_item("schema_version", crate::api::JSON_SCHEMA_VERSION)?;
         results.push(dict.into());
     }
     Ok(results)
@@ -4361,6 +4379,7 @@ mod tests {
             refs: Vec::new(),
             resolved_refs: Vec::new(),
             resolved_decorators: vec![],
+            trait_impl: None,
             line: 1,
             exit_line: 2,
             docstring: None,

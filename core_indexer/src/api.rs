@@ -53,6 +53,14 @@ fn insert(map: &mut Map<String, Value>, key: &str, value: impl Into<Value>) {
     map.insert(key.to_string(), value.into());
 }
 
+/// Version of the JSON row contract emitted by report commands.
+pub const JSON_SCHEMA_VERSION: u32 = 1;
+
+/// Stamp one report row with the schema version.
+fn stamp_row(map: &mut Map<String, Value>) {
+    insert(map, "schema_version", JSON_SCHEMA_VERSION);
+}
+
 /// Activate `<root>/.coderadar.toml` for the rest of this process.
 ///
 /// The Rust CLI and MCP call this before any graph work. A missing or broken
@@ -732,7 +740,13 @@ pub fn search(
 
 fn ids_to_rows(snap: &ProjectedGraph, ids: impl IntoIterator<Item = String>) -> Vec<Value> {
     ids.into_iter()
-        .map(|id| entity_json(snap, &id).unwrap_or_else(|| unresolved_json(&id)))
+        .map(|id| {
+            let mut row = entity_json(snap, &id).unwrap_or_else(|| unresolved_json(&id));
+            if let Some(object) = row.as_object_mut() {
+                stamp_row(object);
+            }
+            row
+        })
         .collect()
 }
 
@@ -814,12 +828,13 @@ pub fn query(snap: &ProjectedGraph, text: &str) -> Result<Vec<Value>, String> {
     Ok(execute_query(snap, &parsed)
         .into_iter()
         .map(|row| {
-            Value::Object(
-                row.fields
-                    .into_iter()
-                    .map(|(k, v)| (k, query_value(v)))
-                    .collect(),
-            )
+            let mut map: Map<String, Value> = row
+                .fields
+                .into_iter()
+                .map(|(k, v)| (k, query_value(v)))
+                .collect();
+            stamp_row(&mut map);
+            Value::Object(map)
         })
         .collect())
 }
@@ -1077,6 +1092,7 @@ pub fn dead_code(
         };
         insert(&mut row, "file", file);
         insert(&mut row, "line", line);
+        stamp_row(&mut row);
         rows.push(Value::Object(row));
     }
     Ok(rows)
@@ -1116,9 +1132,31 @@ pub fn smells(
             insert(&mut signals, key, *value);
         }
         insert(&mut row, "signals", signals);
+        stamp_row(&mut row);
         rows.push(Value::Object(row));
     }
     Ok(rows)
+}
+
+/// Call-edge SCC cycles at file, function or type level.
+pub fn cycles(snap: &ProjectedGraph, level: &str, min_size: usize) -> Result<Vec<Value>, String> {
+    crate::graph::cycles::cycles(snap, level, min_size)
+}
+
+/// Per-function and per-type coupling metrics.
+pub fn coupling(
+    snap: &ProjectedGraph,
+    min_fanout: usize,
+    min_complexity: usize,
+    types: &str,
+) -> Vec<Value> {
+    let wanted: Vec<String> = types
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    crate::graph::cycles::coupling(snap, min_fanout, min_complexity, &wanted)
 }
 
 /// Clone groups, as JSON dicts in the Python binding's shape.
@@ -1179,6 +1217,7 @@ pub fn clones(
             instances.push(Value::Object(d));
         }
         insert(&mut row, "instances", instances);
+        stamp_row(&mut row);
         rows.push(Value::Object(row));
     }
     Ok(rows)
@@ -1222,6 +1261,7 @@ pub fn scaffolding(
             insert(&mut row, "line", finding.line as u32);
             insert(&mut row, "label", finding.label.clone());
             insert(&mut row, "snippet", finding.snippet.clone());
+            stamp_row(&mut row);
             rows.push(Value::Object(row));
         }
     }
@@ -1247,6 +1287,7 @@ pub fn scaffolding(
     // The binding carries an empty snippet on the stats row too; the
     // renderer and agent schemas read `snippet` unconditionally.
     insert(&mut stats_row, "snippet", "");
+    stamp_row(&mut stats_row);
     rows.push(Value::Object(stats_row));
     Ok(rows)
 }

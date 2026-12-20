@@ -1,4 +1,4 @@
-# CodeRadar v0.17.0
+# CodeRadar v0.17.1
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -73,7 +73,7 @@ features. Git history and committed bytes come from `.git` through `gix`.
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
 | **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
-| **Surfaces** | CLI · MCP 43 tools (33 shared + 10 Rust-only helpers) · Python shim `coderadar` |
+| **Surfaces** | CLI · MCP 45 tools (33 shared + 12 Rust-only helpers) · Python shim `coderadar` |
 | **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
@@ -104,6 +104,8 @@ coderadar query "functions where is_async == true"
 coderadar affected "src/services.py::UserService.create"
 coderadar traverse "src/auth.py::validate_user" --direction upstream
 coderadar get-smells --rule-id god-class
+coderadar cycles --level file            # file/function/type call-graph SCCs
+coderadar coupling --min-fanout 12      # function hubs + per-type metrics
 coderadar -C ../other-project status
 
 # Git history and bytes (no runtime database)
@@ -247,10 +249,10 @@ The server key is yours: `"cr"` works identically and keeps client configs
 short. Tool names keep the full `coderadar_` prefix either way — the key names
 the server, the prefix names the tools.
 
-The Rust MCP server exposes 43 tools: the 33 shared `coderadar_*` tools plus
-10 Rust-only helpers (`blob_get`, `stale_files`, `read_source`, `history_of`,
+The Rust MCP server exposes 45 tools: the 33 shared `coderadar_*` tools plus
+12 Rust-only helpers (`blob_get`, `stale_files`, `read_source`, `history_of`,
 `branches`, `reingest_merged_commits`, `context`, `lsp_status`,
-`lsp_definition`, `lsp_override`). Bundled resources `skills://coderadar-mcp`,
+`lsp_definition`, `lsp_override`, `cycles`, `coupling`). Bundled resources `skills://coderadar-mcp`,
 `skills://coderadar-cli` and `docs://query-language` ship in the wheel and the
 binary.
 
@@ -397,15 +399,20 @@ patterns to handler functions via `callers()` / `callees()`.
   `.coderadar/cache/vectors.bin`. Mismatched model/dimension/precision pins are
   refused; deterministic test vectors are opt-in.
 - **Analysis.** Smell rules with confidence tiers and strictness profiles;
-  deterministic token → MinHash → LSH → TED clone detection; entry-point-aware
-  dead code; CFG metrics; harmonic centrality; scaffolding/secrets scan.
+  cross-file type aggregation for class-scope smells; deterministic token →
+  MinHash → LSH → TED clone detection; entry-point-aware dead code (including
+  Rust field receivers, closures/async blocks and trait impls); CFG metrics;
+  harmonic centrality; native `cycles`/`coupling` reports; scaffolding/secrets
+  scan.
 - **Mutations.** Plan-then-apply with byte-span verification, stale-write
   rejection, parse verification, atomic write/restore, and six public outcomes
   (`Applied`, `RolledBack`, `RejectedStale`, `RejectedPolicy`,
   `ApplyIncomplete`, `RollbackIncomplete`).
 - **Surfaces.** 33 shared operations on MCP, CLI and Python, plus Rust-only
-  helper tools and local-process commands. Bundled skills and query reference
-  are drift-tested and packaged in both wheel and sdist.
+  helper tools (`cycles`, `coupling`, ...) and local-process commands. Bundled
+  skills and query reference are drift-tested and packaged in both wheel and
+  sdist. Report JSON rows carry `"schema_version": 1`; see
+  [`docs/json-schemas.md`](docs/json-schemas.md).
 
 ## Migration from v0.16
 

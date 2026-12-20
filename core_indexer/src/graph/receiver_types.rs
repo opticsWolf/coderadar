@@ -81,19 +81,90 @@ impl<'a> TypeCtx<'a> {
         self.projection.classes.contains_key(&id).then_some(id)
     }
 
-    /// `Foo`, `"Foo"`, `Optional[Foo]`, `type[Foo]`, `Foo | None`, `pkg.Foo`.
+    /// `Foo`, `"Foo"`, `Optional[Foo]`, `type[Foo]`, `Foo | None`, `pkg.Foo`,
+    /// plus Rust type syntax: `&mut Foo`, `Box<Foo>`, `Arc<Mutex<Foo>>`,
+    /// `Option<Foo>`, `crate::a::Foo`.
     pub fn class_of_annotation(&self, ann: &str, scope: &str) -> Option<EntityId> {
         let mut a = ann.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-        if let Some(inner) = a
-            .strip_prefix("Optional[")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            a = inner.trim();
-        }
-        if let Some(inner) = a.strip_prefix("type[").and_then(|s| s.strip_suffix(']')) {
-            a = inner.trim();
+        // Peel Rust references, lifetimes, mut and transparent wrappers until
+        // the underlying type name is exposed.
+        loop {
+            let before = a;
+            a = a.trim();
+            if let Some(rest) = a.strip_prefix("Optional[") {
+                if let Some(inner) = rest.strip_suffix(']') {
+                    a = inner.trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = a.strip_prefix("type[") {
+                if let Some(inner) = rest.strip_suffix(']') {
+                    a = inner.trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = a.strip_prefix('&') {
+                a = rest.trim_start();
+                if let Some(rest) = a.strip_prefix("mut") {
+                    if rest.starts_with(char::is_whitespace) || rest.starts_with('\'') {
+                        a = rest.trim_start();
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = a.strip_prefix("mut ") {
+                a = rest.trim_start();
+                continue;
+            }
+            if a.starts_with('\'') {
+                if let Some((_, rest)) = a.split_once(char::is_whitespace) {
+                    a = rest.trim_start();
+                    continue;
+                }
+            }
+            if let Some(open) = a.find('<') {
+                let base = a[..open].trim();
+                let leaf = base.rsplit("::").next().unwrap_or(base);
+                let wrapper = matches!(
+                    leaf,
+                    "Box"
+                        | "Rc"
+                        | "Arc"
+                        | "Mutex"
+                        | "RwLock"
+                        | "RefCell"
+                        | "Cell"
+                        | "OnceCell"
+                        | "Pin"
+                        | "Option"
+                        | "Result"
+                        | "Cow"
+                        | "Vec"
+                        | "Weak"
+                        | "ManuallyDrop"
+                        | "UnsafeCell"
+                        | "MaybeUninit"
+                );
+                if let Some(inner) = a[open + 1..].strip_suffix('>') {
+                    if wrapper {
+                        a = if leaf == "Cow" {
+                            inner.rsplit(',').next().unwrap_or(inner).trim()
+                        } else {
+                            inner.split(',').next().unwrap_or(inner).trim()
+                        };
+                        continue;
+                    }
+                    // Generic user type (`Foo<T>`): keep the base name.
+                    a = base;
+                    continue;
+                }
+            }
+            if a == before {
+                break;
+            }
         }
         let a = a.split('|').map(str::trim).find(|p| *p != "None")?;
+        let a = a.replace("::", ".");
         if a.is_empty()
             || !a
                 .chars()
@@ -101,11 +172,15 @@ impl<'a> TypeCtx<'a> {
         {
             return None;
         }
-        let (path, name) = split_dotted(a);
+        let (path, name) = split_dotted(&a);
         // `class_of_ref` reads definitions AND re-export chains
         // (`find_symbol_in_module` follows `from X import Name`), so
         // imported annotations resolve without a separate lookup.
-        self.class_of_ref(scope, &path, name)
+        self.class_of_ref(scope, &path, name).or_else(|| {
+            (!path.is_empty())
+                .then(|| self.class_in_scope(scope, name))
+                .flatten()
+        })
     }
 
     /// The class a binding's right-hand side (or annotation) evaluates to,
@@ -134,6 +209,14 @@ impl<'a> TypeCtx<'a> {
         }
         if let Some(c) = self.class_of_ref(&f.parent_module, path, name) {
             return Some(c);
+        }
+        // Rust associated constructor call: `Foo::new()` produces a `Foo`
+        // (the path's last segment names the class, not a module).
+        if !path.is_empty() {
+            let (mod_path, class_name) = path.split_at(path.len() - 1);
+            if let Some(c) = self.class_of_ref(&f.parent_module, mod_path, &class_name[0]) {
+                return Some(c);
+            }
         }
         // `make_desk(...)` where `make_desk` is an unannotated parameter: a
         // pytest fixture that hands back a callable.

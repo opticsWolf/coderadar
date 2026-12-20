@@ -131,6 +131,33 @@
     },
     "required": ["edges"]
    }
+  },
+  {
+   "name": "coderadar_cycles",
+   "description": "Report strongly connected components (cycles) in the call graph at file, function or type level.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_cyclesArguments",
+    "properties": {
+     "level": {"type": "string", "enum": ["file", "function", "type"], "default": "file", "title": "Level"},
+     "min_size": {"type": "integer", "default": 2, "title": "Min Size"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_coupling",
+   "description": "Report coupling metrics: function hubs (fan-in/fan-out, complexity) and per-type cross-file method counts, WMC and fan-in/fan-out.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_couplingArguments",
+    "properties": {
+     "min_fanout": {"type": "integer", "default": 12, "title": "Min Fanout"},
+     "min_complexity": {"type": "integer", "default": 8, "title": "Min Complexity"},
+     "types": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Types"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
   }
  ]
 }

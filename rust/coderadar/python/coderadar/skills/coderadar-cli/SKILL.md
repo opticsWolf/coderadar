@@ -38,7 +38,8 @@ copies both into `~/.claude/skills` and `~/.config/opencode/skills`
 Form: `coderadar [-C DIR] <command> [ARGS] [OPTIONS]`. `-C/--project`
 picks the root (nearest `.coderadar` marker otherwise). Most graph
 commands and all mutations take `--format json` for scripts; `query` also
-takes `table`. `callers`, `callees` and `diagnose` print text only.
+takes `table`. Report JSON rows carry `"schema_version": 1` (smells, dead
+code, clones, scaffolding, callers/callees, query, cycles, coupling).
 
 Entity ids are root-relative: `path/to/file.py::Class.method`,
 `path/to/file.py::module`. Absolute paths, backslashes and a leading `./`
@@ -95,6 +96,8 @@ coderadar get-smells [--entity-id ID] [--rule-id RULE] [--strictness strict|norm
 coderadar dead-code [--min-confidence 0.6] [--include-test-reachable] [--max-findings 100]
 coderadar find-clones [--min-lines 10] [--min-similarity 0.8] [--max-groups 100]
 coderadar find-scaffolding [--include-secrets] [--max-findings 100]
+coderadar cycles [--level file|function|type] [--min-size 2] [--format text|json]   # Rust CLI/MCP
+coderadar coupling [--min-fanout 12] [--min-complexity 8] [--types A,B] [--format text|json]   # Rust CLI/MCP
 coderadar search-similar 'error handling' [--top-k 10]   # needs embeddings
 coderadar search-hybrid 'error handling' [--top-k 10]    # RRF keyword+semantic, needs embeddings
 coderadar compute-embeddings [--model NAME] [--batch-size 32] [--recompute]

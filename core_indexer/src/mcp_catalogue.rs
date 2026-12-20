@@ -129,6 +129,8 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_dead_code"
         | "coderadar_find_clones"
         | "coderadar_find_scaffolding"
+        | "coderadar_cycles"
+        | "coderadar_coupling"
         | "coderadar_status" => (true, true, false),
         _ => return None,
     };
@@ -315,6 +317,11 @@ const ARG_ORDER: &[(&str, &[&str])] = &[
     ),
     ("coderadar_set_project", &["project_path", "confirm"]),
     ("coderadar_status", &["project_path"]),
+    ("coderadar_cycles", &["level", "min_size", "project_path"]),
+    (
+        "coderadar_coupling",
+        &["min_fanout", "min_complexity", "types", "project_path"],
+    ),
 ];
 
 fn arg_order_for(name: &str) -> Option<&'static [&'static str]> {
@@ -961,11 +968,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 43);
+        assert_eq!(specs.len(), 45);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 43);
+        assert_eq!(names.len(), 45);
     }
 
     #[test]

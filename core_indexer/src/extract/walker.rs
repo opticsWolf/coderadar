@@ -142,7 +142,7 @@ pub fn parse_import_statement(node: Node, source: &str) -> ImportKind {
 /// Flatten a Rust use-tree path (`scoped_identifier`, possibly nested over
 /// `super`/`crate`/`self` leaves) into its segments. `a::b::{c}` shapes are
 /// handled by the caller; this only reads plain `::` chains.
-fn rust_path_segments(node: Node, source: &str) -> Vec<String> {
+pub(crate) fn rust_path_segments(node: Node, source: &str) -> Vec<String> {
     let mut out = Vec::new();
     fn rec(n: Node, src: &str, acc: &mut Vec<String>) {
         match n.kind() {
@@ -946,7 +946,7 @@ pub(crate) fn receiver_segments(node: Option<Node>, source: &str) -> Vec<String>
     let Some(n) = node else { return vec![] };
     let text = |x: Node| x.utf8_text(source.as_bytes()).unwrap_or("").to_string();
     match n.kind() {
-        "identifier" => vec![text(n)],
+        "identifier" | "self" | "super" | "crate" => vec![text(n)],
         "attribute" => {
             let mut head = receiver_segments(n.child_by_field_name("object"), source);
             head.push(
@@ -956,13 +956,34 @@ pub(crate) fn receiver_segments(node: Option<Node>, source: &str) -> Vec<String>
             );
             head
         }
-        "call" => {
+        // Rust field chain: `self.state.snapshot` -> ["self", "state"];
+        // nested `self.style.inner.apply` recurses to ["self","style","inner"].
+        "field_expression" => {
+            let mut head = receiver_segments(n.child_by_field_name("value"), source);
+            if let Some(field) = n.child_by_field_name("field") {
+                head.push(text(field));
+            }
+            head
+        }
+        "call" | "call_expression" => {
             let callee = n
                 .child_by_field_name("function")
                 .map(text)
                 .unwrap_or_default();
-            vec![format!("<call:{callee}>")]
+            if callee.is_empty() {
+                vec![text(n)]
+            } else {
+                vec![format!("<call:{callee}>")]
+            }
         }
+        "await_expression" => n
+            .named_child(0)
+            .map(|c| receiver_segments(Some(c), source))
+            .unwrap_or_else(|| vec![text(n)]),
+        "parenthesized_expression" | "reference_expression" => n
+            .named_child(0)
+            .map(|c| receiver_segments(Some(c), source))
+            .unwrap_or_else(|| vec![text(n)]),
         _ => vec![text(n)],
     }
 }
@@ -1110,13 +1131,13 @@ pub fn emit_call_for_node(
                 .unwrap_or("")
                 .to_string();
             if !is_stoplisted(&method) {
-                let call_receiver =
-                    n.kind() == "attribute" && object_node.is_some_and(|c| c.kind() == "call");
+                let call_receiver = matches!(n.kind(), "attribute" | "field_expression")
+                    && object_node.is_some_and(|c| matches!(c.kind(), "call" | "call_expression"));
                 let path = if call_receiver {
                     receiver_segments(object_node, source)
                 } else if object.is_empty() {
                     vec![]
-                } else if n.kind() == "attribute" {
+                } else if matches!(n.kind(), "attribute" | "field_expression") {
                     receiver_segments(object_node, source)
                 } else {
                     vec![object]

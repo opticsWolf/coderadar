@@ -496,7 +496,7 @@ pub fn render_markdown() -> String {
             .collect::<Vec<_>>()
             .join(", "),
     );
-    out.push_str(", whatever `select` says.\n\n");
+    out.push_str(", whatever `select` says, plus `schema_version` (currently 1).\n\n");
 
     out.push_str("## Examples\n\n```\n");
     for example in EXAMPLES {

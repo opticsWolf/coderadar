@@ -4,6 +4,51 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.17.1 (2026-12-20) — Rust dead-code fixes, type aggregation, schema v1, cycles/coupling
+
+Addresses GitHub issue #2 with the Weave `spaghetti.py` audit as the spec for
+the cross-file reports. The Rust surface is additive; the 33 shared operations
+keep their names and payload shapes.
+
+- **Rust dead-code false positives.** Rust field receivers now resolve through
+  struct field types and chains (`self.style.inner.apply()`,
+  `self.state.snapshot()`), including references and smart pointers (`&T`,
+  `&mut T`, `Box<T>`, `Arc<Mutex<T>>`, `Option<T>`, ...). Calls inside closures
+  and `async` blocks attribute to the enclosing function; `let` bindings and
+  `Type::new()` constructors contribute receiver types. Trait impls record
+  their trait: standard/runtime traits (`Drop`, `Display`, `Iterator`,
+  `Future`, `From`, `Default`, ...) are production roots, while other trait
+  impl methods are capped at the weak-surface tier (≤0.45) instead of High.
+  Function-valued references (fn-pointer tables) stay on the weak-surface path.
+- **Cross-file type aggregation.** Rust `impl Type` blocks resolve to the
+  defining `struct`/`enum` across modules and `use` imports, so `god-class` and
+  `brain-method` aggregate methods/WMC/files per type. Findings gain
+  `type_methods` / `type_files` signals and a message note when methods span
+  files; unresolved impls keep their file-local identity instead of merging
+  same-named types.
+- **`else if` nesting depth.** Flat `if / else if / ...` chains count as one
+  nesting level (Rust and Python); genuine nesting inside `if`/`else` blocks
+  still increments. Cyclomatic complexity still counts every condition.
+- **JSON schema versioning.** Report rows (`callers`, `callees`, `query`,
+  `get-smells`, `dead-code`, `find-clones`, `find-scaffolding`, `cycles`,
+  `coupling`) carry `"schema_version": 1`; `diagnose` carries it on its result
+  object. Row-level stamping preserves the 0.17.0 JSON array shape. New
+  [`docs/json-schemas.md`](docs/json-schemas.md) documents every field, the
+  smell rule/signal vocabulary (uppercase `WMC`/`CBO`), and the compatibility
+  contract.
+- **Native `cycles` and `coupling` reports (Rust CLI + Rust MCP only).**
+  `coderadar cycles [--level file|function|type] [--min-size 2]` reports
+  call-edge SCCs (iterative Kosaraju, widest first); `coderadar coupling
+  [--min-fanout 12] [--min-complexity 8] [--types A,B]` reports function hubs
+  and per-type method/WMC/file/fan metrics. Both accept `--format text|json`
+  and are exposed as MCP tools `coderadar_cycles` / `coderadar_coupling`. They
+  are deliberately not added to the Python `ops.OPERATIONS` shared surface in
+  0.17.1; the MCP tool count is 45 (33 shared + 12 Rust-only helpers).
+- **Verification.** New Rust tests cover field/closures/trait impls, cross-file
+  god-class aggregation, `else if` nesting, and SCC/coupling; Python contract
+  tests port the `spaghetti.py` smell samples/drift cases. CLI parity, MCP
+  conformance, import surface and the full Rust/Python suites pass.
+
 ## 0.17.0 (2026-12-19) — Rust switchover and OKFgraph migration
 
 The 0.17.0 release completes the OKFgraph migration and the Rust surface

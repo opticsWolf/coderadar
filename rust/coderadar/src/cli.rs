@@ -231,6 +231,26 @@ enum Command {
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
+    /// Call cycles (strongly connected components) across files, functions or types
+    Cycles {
+        #[arg(long, default_value = "file", value_parser = ["file", "function", "type"])]
+        level: String,
+        #[arg(long, default_value_t = 2, allow_hyphen_values = true)]
+        min_size: i64,
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+    /// Coupling report: function hubs and per-type fan-in/fan-out
+    Coupling {
+        #[arg(long, default_value_t = 12, allow_hyphen_values = true)]
+        min_fanout: i64,
+        #[arg(long, default_value_t = 8, allow_hyphen_values = true)]
+        min_complexity: i64,
+        #[arg(long)]
+        types: Option<String>,
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
     /// Scaffolding debt and (optionally) secrets
     Scaffolding {
         #[arg(long)]
@@ -1447,6 +1467,60 @@ fn ensure_loaded(root: &Path) -> Result<(), String> {
 }
 
 /// Print one result as text or as pretty JSON.
+fn render_cycles(value: &Value) -> String {
+    let rows = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        return "No cycles found.".to_string();
+    }
+    let mut out = format!("Cycles ({} component(s)):\n", rows.len());
+    for row in rows {
+        let level = row.get("level").and_then(Value::as_str).unwrap_or("?");
+        let size = row.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let members: Vec<&str> = row
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push_str(&format!("  [{size}] ({level}) {}\n", members.join(" <-> ")));
+    }
+    out
+}
+
+fn render_coupling(value: &Value) -> String {
+    let rows = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        return "No coupling rows match the thresholds.".to_string();
+    }
+    let mut out = format!("Coupling ({} row(s)):\n", rows.len());
+    for row in rows {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("?");
+        let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
+        let fan_in = row.get("fan_in").and_then(Value::as_u64).unwrap_or(0);
+        let fan_out = row.get("fan_out").and_then(Value::as_u64).unwrap_or(0);
+        if kind == "type" {
+            let methods = row.get("method_count").and_then(Value::as_u64).unwrap_or(0);
+            let wmc = row.get("wmc").and_then(Value::as_u64).unwrap_or(0);
+            let files = row.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+            out.push_str(&format!(
+                "  type {name} methods={methods} WMC={wmc} files={files} fan_in={fan_in} fan_out={fan_out}\n"
+            ));
+        } else {
+            let complexity = row.get("complexity").and_then(Value::as_u64).unwrap_or(0);
+            let loc = row.get("line_count").and_then(Value::as_u64).unwrap_or(0);
+            let hub = if row.get("is_hub").and_then(Value::as_bool).unwrap_or(false) {
+                " HUB"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  fn {name} fan_in={fan_in} fan_out={fan_out} CC={complexity} LOC={loc}{hub} ({id})\n"
+            ));
+        }
+    }
+    out
+}
+
 fn emit(value: &Value, format: &str, text: impl FnOnce(&Value) -> String) -> Result<(), String> {
     if format == "json" {
         println!("{}", pretty(value)?);
@@ -1834,6 +1908,25 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             emit_result(&Value::Array(rows.clone()), &format, |_| {
                 crate::render_data::find_clones(&rows, min_lines, min_similarity)
             })?;
+        }
+        Command::Cycles {
+            level,
+            min_size,
+            format,
+        } => {
+            ensure_loaded(&project)?;
+            let rows = port::cycles(level, min_size)?;
+            emit(&Value::Array(rows), &format, render_cycles)?;
+        }
+        Command::Coupling {
+            min_fanout,
+            min_complexity,
+            types,
+            format,
+        } => {
+            ensure_loaded(&project)?;
+            let rows = port::coupling(min_fanout, min_complexity, types)?;
+            emit(&Value::Array(rows), &format, render_coupling)?;
         }
         Command::Scaffolding {
             include_secrets,

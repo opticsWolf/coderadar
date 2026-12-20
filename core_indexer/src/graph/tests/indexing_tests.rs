@@ -1004,3 +1004,253 @@ fn test_return_type_builtin_filtered() {
         "int return type should be filtered"
     );
 }
+
+#[test]
+fn rust_impl_blocks_attach_to_cross_file_type() {
+    let proj = snapshot_from(&[
+        ("pub mod model;\npub mod impls;\n", "src/lib.rs"),
+        ("pub struct Widget { pub n: i32 }\n", "src/model.rs"),
+        (
+            "use crate::model::Widget;\nimpl Widget {\n    pub fn a(&self) -> i32 { 1 }\n    pub fn b(&self) -> i32 { 2 }\n}\n",
+            "src/impls.rs",
+        ),
+    ]);
+    let a = proj.functions.get("src/impls.rs::Widget.a").expect("a");
+    assert_eq!(
+        a.parent_class.as_deref(),
+        Some("src/model.rs::Widget"),
+        "cross-file impl method should point at the defining struct"
+    );
+    let widget = proj.classes.get("src/model.rs::Widget").expect("Widget");
+    assert_eq!(
+        widget.methods.len(),
+        2,
+        "both impl methods attach to Widget"
+    );
+}
+
+#[test]
+fn rust_field_calls_closure_calls_and_trait_impls() {
+    let source = r#"
+pub struct State;
+impl State { pub fn snapshot(&self) {} }
+pub struct Inner;
+impl Inner { pub fn apply(&self) {} }
+pub struct Style { pub inner: Inner }
+pub struct Widget { pub style: Style, pub state: State }
+impl Widget {
+    pub fn run(&self) {
+        self.style.inner.apply();
+        self.state.snapshot();
+    }
+    pub fn spawn_closure(&self) {
+        let f = move || { self.state.snapshot(); };
+        f();
+    }
+}
+pub trait T { fn tick(&self); }
+impl T for Widget { fn tick(&self) {} }
+impl Drop for Widget { fn drop(&mut self) {} }
+"#;
+    let proj = snapshot_from(&[(source, "pkg/widget.rs")]);
+    let callees = |id: &str| -> Vec<String> {
+        proj.callees_by_caller
+            .get(id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    };
+    let run = callees("pkg/widget.rs::Widget.run");
+    assert!(
+        run.contains(&"pkg/widget.rs::Inner.apply".to_string()),
+        "{run:?}"
+    );
+    assert!(
+        run.contains(&"pkg/widget.rs::State.snapshot".to_string()),
+        "{run:?}"
+    );
+    let spawn = callees("pkg/widget.rs::Widget.spawn_closure");
+    assert!(
+        spawn.contains(&"pkg/widget.rs::State.snapshot".to_string()),
+        "closure call should be attributed to enclosing function: {spawn:?}"
+    );
+
+    let dead = crate::graph::deadcode::detect_dead(&proj, Default::default());
+    let drop_finding = dead.iter().find(|f| f.entity_id.ends_with(".drop"));
+    assert!(
+        drop_finding.is_none(),
+        "Drop::drop is a runtime entry point"
+    );
+    let tick = dead
+        .iter()
+        .find(|f| f.entity_id.ends_with(".tick"))
+        .expect("in-repo trait impl method stays visible");
+    assert!(
+        tick.score <= 0.45,
+        "in-repo trait impl method must be weak surface, got {}",
+        tick.score
+    );
+}
+
+#[test]
+fn rust_else_if_chain_is_not_deep_nesting() {
+    let proj = snapshot_from(&[(
+        "pub fn classify(n: i32) -> i32 {\n    if n == 0 { 0 } else if n == 1 { 1 } else if n == 2 { 2 } else { 3 }\n}\n",
+        "pkg/classify.rs",
+    )]);
+    let classify = proj
+        .functions
+        .get("pkg/classify.rs::classify")
+        .expect("classify");
+    assert_eq!(classify.metrics.nesting_depth, 1);
+    let findings = crate::smells::engine::SmellEngine::new().run(&proj);
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.rule_id == "deep-nesting" && f.entity_id.ends_with("classify")),
+        "flat else-if chain must not be deep-nesting"
+    );
+}
+
+#[test]
+fn cross_file_god_class_aggregates_by_type() {
+    let mut impls_a = String::from("use crate::model::Widget;\nimpl Widget {\n");
+    for i in 0..25 {
+        impls_a.push_str(&format!("    pub fn a{i}(&self) {{}}\n"));
+    }
+    impls_a.push_str("}\n");
+    let mut impls_b = String::from("use crate::model::Widget;\nimpl Widget {\n");
+    for i in 0..25 {
+        impls_b.push_str(&format!("    pub fn b{i}(&self) {{}}\n"));
+    }
+    impls_b.push_str("}\n");
+    let model = "pub struct A; pub struct B; pub struct C; pub struct D; pub struct E;\n\
+                 pub struct Widget { a: A, b: B, c: C, d: D, e: E }\n";
+    let proj = snapshot_from(&[
+        (
+            "pub mod model;\npub mod impls_a;\npub mod impls_b;\n",
+            "pkg/lib.rs",
+        ),
+        (model, "pkg/model.rs"),
+        (&impls_a, "pkg/impls_a.rs"),
+        (&impls_b, "pkg/impls_b.rs"),
+    ]);
+    let findings = crate::smells::engine::SmellEngine::new().run(&proj);
+    let god = findings
+        .iter()
+        .find(|f| f.rule_id == "god-class" && f.entity_id == "pkg/model.rs::Widget")
+        .expect("cross-file Widget should be a god-class");
+    assert_eq!(god.signals.get("type_methods"), Some(&50.0));
+    assert_eq!(god.signals.get("type_files"), Some(&2.0));
+    assert!(god.message.contains("across 2 files"), "{}", god.message);
+}
+
+#[test]
+fn rust_narrow_borrow_async_block_and_fn_table() {
+    let source = r#"
+pub struct Inner { pub n: i32 }
+impl Inner {
+    pub fn apply(&mut self) { self.n += 1; }
+    pub fn snapshot(&self) -> i32 { self.n }
+}
+pub struct Widget { pub inner: &'static mut Inner }
+impl Widget {
+    pub async fn spawn_async(&mut self) {
+        let fut = async { self.inner.snapshot(); };
+        let _ = fut.await;
+    }
+    pub fn touch(&mut self) { self.inner.apply(); }
+}
+fn handler_a() {}
+fn handler_b() {}
+pub static HANDLERS: [fn(); 2] = [handler_a, handler_b];
+pub fn dispatch(i: usize) { HANDLERS[i](); }
+"#;
+    let proj = snapshot_from(&[(source, "pkg/widget.rs")]);
+    let callees = |id: &str| -> Vec<String> {
+        proj.callees_by_caller
+            .get(id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    };
+    let touch = callees("pkg/widget.rs::Widget.touch");
+    assert!(
+        touch.contains(&"pkg/widget.rs::Inner.apply".to_string()),
+        "&mut field receiver should resolve: {touch:?}"
+    );
+    let spawn = callees("pkg/widget.rs::Widget.spawn_async");
+    assert!(
+        spawn.contains(&"pkg/widget.rs::Inner.snapshot".to_string()),
+        "call inside async block should attribute to enclosing fn: {spawn:?}"
+    );
+    let dead = crate::graph::deadcode::detect_dead(&proj, Default::default());
+    for name in ["handler_a", "handler_b"] {
+        if let Some(finding) = dead.iter().find(|f| f.entity_id.ends_with(name)) {
+            assert!(
+                finding.score < 0.6,
+                "fn-pointer table entry {name} must not be High/Medium dead, got {}",
+                finding.score
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_same_named_types_and_unresolved_impls_stay_separate() {
+    let proj = snapshot_from(&[
+        (
+            "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+            "pkg/lib.rs",
+        ),
+        ("pub struct Widget;\n", "pkg/a.rs"),
+        ("pub struct Widget;\n", "pkg/b.rs"),
+        (
+            "use crate::a::Widget;\nimpl Widget { pub fn from_a(&self) {} }\n",
+            "pkg/c.rs",
+        ),
+        ("impl Widget { pub fn orphan(&self) {} }\n", "pkg/d.rs"),
+    ]);
+    let from_a = proj.functions.get("pkg/c.rs::Widget.from_a").unwrap();
+    assert_eq!(from_a.parent_class.as_deref(), Some("pkg/a.rs::Widget"));
+    let orphan = proj.functions.get("pkg/d.rs::Widget.orphan").unwrap();
+    assert_eq!(
+        orphan.parent_class.as_deref(),
+        Some("pkg/d.rs::Widget"),
+        "unresolved impl with duplicate type names must not merge"
+    );
+    assert_ne!(orphan.parent_class.as_deref(), Some("pkg/a.rs::Widget"));
+    assert_ne!(orphan.parent_class.as_deref(), Some("pkg/b.rs::Widget"));
+}
+
+#[test]
+fn cross_file_brain_method_aggregates_by_type() {
+    let mut big = String::from(
+        "use crate::model::Widget;\nimpl Widget {\n    pub fn big(&self, n: i32) -> i32 {\n",
+    );
+    for i in 0..15 {
+        big.push_str(&format!("        if n == {i} {{ return {i}; }}\n"));
+    }
+    big.push_str("        0\n    }\n}\n");
+    let mut extra = String::from(
+        "use crate::model::Widget;\nimpl Widget {\n    pub fn extra(&self, n: i32) -> i32 {\n",
+    );
+    for i in 0..5 {
+        extra.push_str(&format!("        if n == {i} {{ return {i}; }}\n"));
+    }
+    extra.push_str("        0\n    }\n}\n");
+    let proj = snapshot_from(&[
+        (
+            "pub mod model;\npub mod big;\npub mod extra;\n",
+            "pkg/lib.rs",
+        ),
+        ("pub struct Widget { pub n: i32 }\n", "pkg/model.rs"),
+        (&big, "pkg/big.rs"),
+        (&extra, "pkg/extra.rs"),
+    ]);
+    let findings = crate::smells::engine::SmellEngine::new().run(&proj);
+    let brain = findings
+        .iter()
+        .find(|f| f.rule_id == "brain-method" && f.entity_id == "pkg/model.rs::Widget")
+        .expect("cross-file Widget should be a brain-method");
+    assert_eq!(brain.signals.get("type_methods"), Some(&2.0));
+    assert_eq!(brain.signals.get("type_files"), Some(&2.0));
+}

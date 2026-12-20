@@ -36,12 +36,12 @@ Expected counts for the OKFgraph/Rust switchover state:
 |---|---|
 | `import_surface.py --check` | 324/324 names (100%), 0 absent modules |
 | Shared operations (`ops.OPERATIONS`) | 33 names |
-| Rust MCP server tools | 43 (33 shared + 10 extra helpers) |
+| Rust MCP server tools | 45 (33 shared + 12 extra helpers) |
 | Facade Click commands | 60 paths/names |
 | Reference CLI parity commands | 54 vs Rust binary coverage |
 | Reference CLI definitions | 56 |
 | `cutover.py --verify` | 4/4 verified |
-| `mcp_conformance.py` | 43 tools, 3 resources |
+| `mcp_conformance.py` | 45 tools, 3 resources |
 | `embedding_parity.py --check` | deterministic BLAKE3 contract passes (no Python ML runtime) |
 | `scripts/verify_bundled_assets.py` | wheel and sdist carry skills + query reference |
 

@@ -269,12 +269,117 @@ fn resolve_rust_path(
     finish(id)
 }
 
+/// Resolve a Rust `impl Type`'s type name to its defining class entity using
+/// the implementing module's own definitions, `use` imports and the module
+/// tree. Falls back to a globally unique class name only when exactly one
+/// class in the projection has that name.
+fn resolve_rust_impl_type(
+    projection: &ProjectedGraph,
+    module_id: &str,
+    module: &crate::types::Module,
+    type_name: &str,
+) -> Option<EntityId> {
+    // 1. Defined in the same module (e.g. `struct Widget` in `model.rs`).
+    if let Some(id) = find_symbol_in_module(projection, module_id, type_name) {
+        if projection.classes.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    // 2. Imported by a `use` declaration in the implementing module.
+    for import_id in module.imports.iter().rev() {
+        let Some(import) = projection.imports.get(import_id) else {
+            continue;
+        };
+        let lookup = |src: &str, symbol: &str| -> Option<EntityId> {
+            let mid = find_rust_module(projection, src, &module.path, module_id)?;
+            let id = find_symbol_in_module(projection, &mid, symbol)?;
+            projection.classes.contains_key(&id).then_some(id)
+        };
+        match &import.kind {
+            ImportKind::FromImport { module: src, names }
+            | ImportKind::RelativeImport {
+                module: Some(src),
+                names,
+                ..
+            } => {
+                if let Some((original, _)) = names.iter().find(|(n, alias)| {
+                    alias.as_deref() == Some(type_name) || (alias.is_none() && n == type_name)
+                }) {
+                    if let Some(id) = lookup(src, original) {
+                        return Some(id);
+                    }
+                }
+            }
+            ImportKind::ModuleImport { module: src, .. }
+            | ImportKind::StarImport { module: src } => {
+                if let Some(id) = lookup(src, type_name) {
+                    return Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    // 3. Globally unique class name: safe (no same-named collision).
+    let mut hits: Vec<&EntityId> = projection
+        .classes
+        .iter()
+        .filter(|(_, c)| c.name == type_name)
+        .map(|(id, _)| id)
+        .collect();
+    if hits.len() == 1 {
+        return Some(hits.remove(0).clone());
+    }
+    None
+}
+
 impl CodeGraph {
     /// Run the resolution cascade on all functions, or scoped to a single file.
     /// When `scope_file` is Some, only clears and rebuilds edges for functions
     /// in that file — used by `update_file` for O(changed) instead of O(all).
     pub fn resolve_all_calls(&self, projection: &mut ProjectedGraph) {
         self.resolve_calls_scoped(projection, None);
+    }
+
+    /// Re-point Rust `impl` methods at the type's defining class entity.
+    ///
+    /// `impl Foo { ... }` in `impls.rs` extracts methods with
+    /// `parent_class = impls.rs::Foo`; the `struct Foo` may live in
+    /// `model.rs`. Resolve `Foo` through the module's own definitions, `use`
+    /// imports and the Rust module tree, then rewrite `parent_class` so
+    /// class-level metrics (god-class/brain-method), `Class.methods` and
+    /// `query functions.parent_class` see one type across files. Unresolved
+    /// impls keep their file-local id instead of merging same-named types.
+    pub fn resolve_rust_impl_parents(&self, projection: &mut ProjectedGraph) {
+        let mut updates: Vec<(EntityId, EntityId)> = Vec::new();
+        for (fid, f) in projection.functions.iter() {
+            let Some(pc) = f.parent_class.as_deref() else {
+                continue;
+            };
+            if projection.classes.contains_key(pc) {
+                continue;
+            }
+            let Some(module) = projection.modules.get(&f.parent_module) else {
+                continue;
+            };
+            if !matches!(module.language, Language::Rust) {
+                continue;
+            }
+            let type_name = pc.rsplit("::").next().unwrap_or(pc);
+            if let Some(cid) =
+                resolve_rust_impl_type(projection, &f.parent_module, module, type_name)
+            {
+                if cid != pc {
+                    updates.push((fid.clone(), cid));
+                }
+            }
+        }
+        for (fid, cid) in updates {
+            if let Some(f) = projection.functions.get(&fid) {
+                let mut nf = (**f).clone();
+                nf.parent_class = Some(cid);
+                projection.functions.insert(fid, std::sync::Arc::new(nf));
+            }
+        }
     }
 
     /// Build the `instantiated_by` reverse index from `resolved_calls`

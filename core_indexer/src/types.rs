@@ -997,6 +997,10 @@ pub struct Function {
     /// side: unique tier hits only, builtins/ambiguous/unresolvable
     /// leave no edge. Powers downstream `decorates` traversal.
     pub resolved_decorators: Vec<EntityId>,
+    /// Rust `impl Trait for Type` methods: the trait's path/name. Used by
+    /// dead-code entry-point rules (std/runtime traits and trait dispatch).
+    #[serde(default)]
+    pub trait_impl: Option<String>,
     pub setter_of: Option<EntityId>,
     pub line: usize,
     pub exit_line: usize,
@@ -1160,6 +1164,8 @@ pub struct ExtractedFunction {
     /// Function-valued references (callbacks, dispatch tables): `connect(self.f)`.
     pub refs: Vec<UnresolvedRef>,
     pub decorators: Vec<String>,
+    /// Rust `impl Trait for Type` methods: the trait's path/name.
+    pub trait_impl: Option<String>,
     pub docstring: Option<String>,
     pub kind: FunctionKind,
     pub is_async: bool,
@@ -1277,6 +1283,7 @@ impl Function {
             resolved_calls: vec![],
             decorators: f.decorators.clone(),
             resolved_decorators: vec![],
+            trait_impl: f.trait_impl.clone(),
             setter_of: None,
             line: f.line,
             exit_line: f.exit_line,

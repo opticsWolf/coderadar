@@ -89,6 +89,60 @@ pub const BRIDGE_DECORATORS: &[&str] = &["pyfunction", "pymethods", "pymodule"];
 /// Conventional program-entry names per language family (free functions).
 const MAIN_NAMES: &[&str] = &["main", "__main__", "_start"];
 
+/// Rust standard/runtime traits whose impl methods are invoked implicitly
+/// (by `Drop`, formatting, conversions, iteration, async runtimes, ...).
+/// Matched on the trait's final path segment so both `Drop` and
+/// `std::ops::Drop` hit.
+const RUST_STD_TRAITS: &[&str] = &[
+    "Drop",
+    "Display",
+    "Debug",
+    "Default",
+    "Clone",
+    "Copy",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Future",
+    "Deref",
+    "DerefMut",
+    "AsRef",
+    "AsMut",
+    "Borrow",
+    "BorrowMut",
+    "ToString",
+    "Error",
+    "Read",
+    "Write",
+    "BufRead",
+    "Serialize",
+    "Deserialize",
+    "Encode",
+    "Decode",
+    "Index",
+    "IndexMut",
+];
+
+/// Final segment of a trait path, with generic arguments removed.
+fn trait_leaf(trait_name: &str) -> &str {
+    let head = trait_name.split('<').next().unwrap_or(trait_name).trim();
+    head.rsplit("::").next().unwrap_or(head).trim()
+}
+
+fn is_rust_std_trait(trait_name: &str) -> bool {
+    RUST_STD_TRAITS.contains(&trait_leaf(trait_name))
+}
+
 /// Does the file look like test code? Only the file name and its immediate
 /// parent directory are considered — walking ALL ancestors would classify
 /// anything nested under a repo-level `tests/` tree as test code regardless
@@ -440,6 +494,21 @@ pub fn detect_entry_points(graph: &ProjectedGraph, root: Option<&Path>) -> Entry
             production.insert(id.clone());
             continue;
         }
+        // 2d. Rust trait impl methods: std/runtime traits are invoked
+        //     implicitly (Drop, Display, Iterator, Future, ...). Other trait
+        //     impls may be dispatched through `dyn Trait`/generics, so they
+        //     are at least weak surface (never High solely for no direct
+        //     caller).
+        if let Some(trait_name) = f.trait_impl.as_deref() {
+            if is_rust_std_trait(trait_name) {
+                production.insert(id.clone());
+                continue;
+            }
+            weak_surface.insert(
+                id.clone(),
+                "method of a trait impl (may be called through dyn/generic dispatch)",
+            );
+        }
         // 2a. Cross-language bridge (F7): PyO3 entry points are called
         // from Python, invisible to the Rust call graph.
         if decorator_matches(&f.decorators, BRIDGE_DECORATORS) {
@@ -575,10 +644,9 @@ pub fn detect_entry_points(graph: &ProjectedGraph, root: Option<&Path>) -> Entry
             //     itself proves instances exist, which is what separates this
             //     from the rta-dead case (never instantiated at all).
             if class_public && public_name && !under_test {
-                weak_surface.insert(
-                    id.clone(),
-                    "public method of an instantiated class (receiver unresolved)",
-                );
+                weak_surface
+                    .entry(id.clone())
+                    .or_insert("public method of an instantiated class (receiver unresolved)");
             }
         }
 
@@ -765,6 +833,8 @@ pub fn detect_entry_points(graph: &ProjectedGraph, root: Option<&Path>) -> Entry
             Some(cid) => {
                 *reason == "used as a value; may be called through that value"
                     || *reason == "named by an unresolved receiver call site"
+                    || *reason
+                        == "method of a trait impl (may be called through dyn/generic dispatch)"
                     || constructed.contains(cid)
             }
         }
