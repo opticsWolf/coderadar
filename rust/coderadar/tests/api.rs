@@ -907,6 +907,91 @@ fn project_lsp_methods_own_pool_and_shutdown_on_drop() {
 }
 
 #[test]
+fn project_lsp_discovers_sidecar_plugin_and_routes_its_definition() {
+    let root = fresh_root("project-lsp-sidecar");
+    std::fs::create_dir_all(root.join("lsp.d")).expect("lsp.d");
+    std::fs::create_dir_all(root.join("project/src")).expect("zig dirs");
+    write(&root.join("project/build.zig"), "pub fn build() {}\n");
+    write(
+        &root.join("project/src/main.zig"),
+        "pub fn main() void {}\n",
+    );
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core_indexer/tests/fixtures/fake_lsp.py");
+    let log = root.join("fake lsp log.jsonl");
+    let command = format!(
+        "{} {} --mode location --log {}",
+        test_python(),
+        shell_quote(&script.to_string_lossy()),
+        shell_quote(&log.to_string_lossy())
+    );
+    write(
+        &root.join(".coderadar.toml"),
+        "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 2000\n",
+    );
+    write(
+        &root.join("lsp.d/zig.toml"),
+        &format!(
+            "command = {}\nextensions = [\"zig\"]\nlanguage_id = \"zig\"\naliases = [\"z\"]\nroot_markers = [\"build.zig\"]\ninitialization_options = {{ enableBuild = true }}\n",
+            toml_string(&command)
+        ),
+    );
+    let project = Project::open(&root, ProjectConfig::default()).expect("open project");
+    let status = project
+        .lsp_status(LspStatusParams::default())
+        .expect("lsp status");
+    let zig = status["languages"]
+        .as_array()
+        .expect("languages")
+        .iter()
+        .find(|row| row["language"] == "zig")
+        .expect("zig plugin status");
+    assert_eq!(zig["origin"], "lsp.d", "{zig:?}");
+    assert_eq!(zig["extensions"], json!(["zig"]), "{zig:?}");
+    assert_eq!(zig["aliases"], json!(["z"]), "{zig:?}");
+    assert_eq!(zig["root_markers"], json!(["build.zig"]), "{zig:?}");
+    assert_eq!(status["diagnostics"], json!([]), "{status:?}");
+
+    let row = project
+        .lsp_definition(LspDefinitionParams {
+            language: "z".to_string(),
+            path: "project/src/main.zig".to_string(),
+            line: 0,
+            column: 0,
+        })
+        .expect("plugin definition");
+    assert_eq!(row["range"]["start"]["line"], 10, "{row:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let log_entry = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let initialize = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|entry| entry["method"] == "initialize");
+        if let Some(entry) = initialize {
+            break entry;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake LSP server did not log initialize"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(
+        log_entry["params"]["rootUri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("/project")),
+        "{log_entry:?}"
+    );
+    assert_eq!(
+        log_entry["params"]["initializationOptions"],
+        json!({"enableBuild": true})
+    );
+    drop(project);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn project_lsp_status_reports_resolved_compile_database() {
     let root = fresh_root("project-lsp-compile-db");
     std::fs::create_dir_all(root.join("build")).expect("build dir");

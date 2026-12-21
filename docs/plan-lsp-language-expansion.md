@@ -1,8 +1,7 @@
 # Plan — LSP language expansion (TypeScript, C/C++)
 
-Status: reviewed; decisions resolved. Phases 0–4 are implemented on branch
-`dev_lsp` (base v0.19.0 `88df2e7`); Phase 5 (declarative LSP plugin registry)
-is pending.
+Status: reviewed; decisions resolved. Phases 0–5 are implemented on branch
+`dev_lsp` (base v0.19.0 `88df2e7`).
 
 ## 1. What exists today
 
@@ -315,6 +314,19 @@ parity); updated `README.md`, `docs/ARCHITECTURE.md`, `docs/QUICKREF.md`,
    TypeScript and C/C++.
 
 ### Phase 5 — Declarative LSP plugin registry (languages beyond the defaults)
+
+Implemented: `LspRegistry` builds from `builtin_plugin_specs()` plus user
+overlays; config activation parses `[resolution.lsp.plugins.*]` and
+`lsp.d/*.toml` sidecars (lexicographic, inline wins per field) and includes
+plugins in normalized config JSON/fingerprints; `resolve_route`/definition/
+status/doctor read the registry; plugins support extension/alias routing,
+per-extension `language_ids`, `root_markers` root selection,
+`initialization_options`, `settings` for `workspace/configuration`, disabled
+state and duplicate extension/alias diagnostics. Covered by fake-server
+handshake/root-marker tests, sidecar precedence/fingerprint tests, Python
+config mirror tests and a typed `Project` sidecar-plugin definition test. No
+code loading or downloads; plugin authoring is documented in `INSTALL.md`
+and on-demand server install remains deferred.
 
 Goal: add Go, Java, C#, Ruby, PHP, Zig, Kotlin and other languages by
 configuration without recompiling CodeRadar, while keeping the built-in

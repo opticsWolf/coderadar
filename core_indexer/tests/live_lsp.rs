@@ -554,6 +554,7 @@ fn live_clangd_context_shutdown_cleans_up_process() {
         timeout_ms: 5000,
         override_threshold: 0.90,
         servers,
+        plugins: Default::default(),
     };
     let context = core_indexer::lsp::LspContext::new(&workspace, cfg);
     let (line, column) = position_in_file(&workspace, "main.c", "add(", 1);

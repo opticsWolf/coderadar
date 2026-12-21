@@ -43,6 +43,7 @@ struct ManagedServer {
     documents: HashMap<String, OpenDocument>,
     next_document_tick: u64,
     max_open_documents: usize,
+    settings: Option<Value>,
 }
 impl Drop for ManagedServer {
     fn drop(&mut self) {
@@ -110,7 +111,18 @@ fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Value, String> {
 }
 
 impl ManagedServer {
+    #[cfg(test)]
     fn spawn(command: &str, root: &std::path::Path, timeout: Duration) -> Result<Self, String> {
+        Self::spawn_with_options(command, root, timeout, None, None)
+    }
+
+    fn spawn_with_options(
+        command: &str,
+        root: &std::path::Path,
+        timeout: Duration,
+        initialization_options: Option<Value>,
+        settings: Option<Value>,
+    ) -> Result<Self, String> {
         let mut cmd = shell_command(command);
         cmd.current_dir(root)
             .stdin(Stdio::piped())
@@ -152,16 +164,17 @@ impl ManagedServer {
             documents: HashMap::new(),
             next_document_tick: 0,
             max_open_documents: MAX_OPEN_DOCUMENTS,
+            settings,
         };
-        if let Err(error) = server.request(
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": Some(file_uri(root)),
-                "capabilities": {},
-            }),
-            timeout,
-        ) {
+        let mut initialize = json!({
+            "processId": std::process::id(),
+            "rootUri": Some(file_uri(root)),
+            "capabilities": {},
+        });
+        if let Some(options) = initialization_options {
+            initialize["initializationOptions"] = options;
+        }
+        if let Err(error) = server.request("initialize", initialize, timeout) {
             server.terminate();
             return Err(error);
         }
@@ -331,8 +344,23 @@ impl ManagedServer {
                                 .get("params")
                                 .and_then(|params| params.get("items"))
                                 .and_then(Value::as_array)
-                                .map_or(0, Vec::len);
-                            Value::Array(vec![Value::Null; items])
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(settings) = &self.settings {
+                                let values = items
+                                    .iter()
+                                    .map(|item| {
+                                        let section = item
+                                            .get("section")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        configuration_value(settings, section)
+                                    })
+                                    .collect();
+                                Value::Array(values)
+                            } else {
+                                Value::Array(vec![Value::Null; items.len()])
+                            }
                         }
                         Some("workspace/applyEdit") => json!({
                             "applied": false,
@@ -356,6 +384,25 @@ impl ManagedServer {
             }
         }
     }
+}
+
+/// Answer a `workspace/configuration` item from a plugin's `settings` map.
+/// A flat key wins, otherwise dotted sections walk nested objects.
+fn configuration_value(settings: &Value, section: &str) -> Value {
+    if section.is_empty() {
+        return settings.clone();
+    }
+    if let Some(value) = settings.get(section) {
+        return value.clone();
+    }
+    let mut current = settings;
+    for part in section.split('.') {
+        match current.get(part) {
+            Some(value) => current = value,
+            None => return Value::Null,
+        }
+    }
+    current.clone()
 }
 
 /// One resolved language-server target for a document.
@@ -408,143 +455,524 @@ fn hint_token(hint: &str) -> Option<String> {
     Some(lower)
 }
 
-fn canonical_extension(canonical: &str) -> &'static str {
-    match canonical {
-        "python" => "py",
-        "rust" => "rs",
-        "typescript" => "ts",
-        "tsx" => "tsx",
-        "javascript" => "js",
-        "javascriptreact" => "jsx",
-        "c" => "c",
-        "cpp" => "cpp",
-        "header" => "h",
-        "go" => "go",
-        _ => "",
+fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::LspPluginConfig> {
+    use crate::graph::LspPluginConfig;
+    let mut specs = std::collections::BTreeMap::new();
+    let mut add = |id: &str,
+                   command: &str,
+                   extensions: &[&str],
+                   language_id: &str,
+                   aliases: &[&str],
+                   language_ids: &[(&str, &str)]| {
+        let mut map = std::collections::BTreeMap::new();
+        for (token, lang) in language_ids {
+            map.insert((*token).to_string(), (*lang).to_string());
+        }
+        specs.insert(
+            id.to_string(),
+            LspPluginConfig {
+                command: Some(command.to_string()),
+                extensions: Some(extensions.iter().map(|ext| (*ext).to_string()).collect()),
+                language_id: Some(language_id.to_string()),
+                language_ids: map,
+                aliases: Some(aliases.iter().map(|alias| (*alias).to_string()).collect()),
+                ..Default::default()
+            },
+        );
+    };
+    add(
+        "python",
+        "pyright-langserver --stdio",
+        &["py", "pyi"],
+        "python",
+        &["py", "pyi", "python3"],
+        &[],
+    );
+    add("rust", "rust-analyzer", &["rs"], "rust", &["rs"], &[]);
+    add(
+        "typescript",
+        "typescript-language-server --stdio",
+        &["ts", "tsx"],
+        "typescript",
+        &["ts", "tsx"],
+        &[
+            ("ts", "typescript"),
+            ("tsx", "typescriptreact"),
+            ("typescript", "typescript"),
+            ("typescriptreact", "typescriptreact"),
+            ("js", "javascript"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+            ("javascript", "javascript"),
+            ("jsx", "javascriptreact"),
+            ("javascriptreact", "javascriptreact"),
+        ],
+    );
+    add(
+        "javascript",
+        "typescript-language-server --stdio",
+        &["js", "mjs", "cjs", "jsx"],
+        "javascript",
+        &["js", "mjs", "cjs", "jsx"],
+        &[
+            ("js", "javascript"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+            ("javascript", "javascript"),
+            ("jsx", "javascriptreact"),
+            ("javascriptreact", "javascriptreact"),
+        ],
+    );
+    add("go", "gopls", &["go"], "go", &["golang"], &[]);
+    add("c", "clangd", &["c"], "c", &[], &[]);
+    add(
+        "cpp",
+        "clangd",
+        &["cpp", "cc", "cxx"],
+        "cpp",
+        &["c++", "cxx", "cc"],
+        &[],
+    );
+    // Optional built-in families (headers and JS fallback) keep their
+    // established routing rules in the resolver below.
+    specs
+}
+
+fn merge_plugin_config(
+    base: &mut crate::graph::LspPluginConfig,
+    overlay: &crate::graph::LspPluginConfig,
+) {
+    if overlay.command.is_some() {
+        base.command = overlay.command.clone();
+    }
+    if overlay.extensions.is_some() {
+        base.extensions = overlay.extensions.clone();
+    }
+    if overlay.language_id.is_some() {
+        base.language_id = overlay.language_id.clone();
+    }
+    for (key, value) in &overlay.language_ids {
+        base.language_ids.insert(key.clone(), value.clone());
+    }
+    if overlay.aliases.is_some() {
+        base.aliases = overlay.aliases.clone();
+    }
+    if overlay.root_markers.is_some() {
+        base.root_markers = overlay.root_markers.clone();
+    }
+    if overlay.initialization_options.is_some() {
+        base.initialization_options = overlay.initialization_options.clone();
+    }
+    if overlay.settings.is_some() {
+        base.settings = overlay.settings.clone();
+    }
+    if overlay.enabled.is_some() {
+        base.enabled = overlay.enabled;
+    }
+    if overlay.origin.is_some() {
+        base.origin = overlay.origin.clone();
     }
 }
 
-fn is_known_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "py" | "pyi"
-            | "rs"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "c"
-            | "cpp"
-            | "cc"
-            | "cxx"
-            | "h"
-            | "hh"
-            | "hpp"
-            | "hxx"
-            | "go"
-    )
+fn normalize_plugin_tokens(values: Option<&Vec<String>>) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for value in values.into_iter().flatten() {
+        let token = value.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !token.is_empty() && !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
 
-fn route_known_extension(
-    cfg: &crate::graph::LSPConfig,
-    extension: &str,
-    hint_canonical: Option<&str>,
-) -> Option<LspRoute> {
-    let (keys, fixed_language_id): (Vec<&'static str>, Option<&'static str>) = match extension {
-        "py" | "pyi" => (vec!["python"], Some("python")),
-        "rs" => (vec!["rust"], Some("rust")),
-        "ts" => (vec!["typescript"], Some("typescript")),
-        "tsx" => (vec!["typescript"], Some("typescriptreact")),
-        "js" | "mjs" | "cjs" => {
-            let keys = if hint_canonical == Some("typescript") {
-                vec!["typescript", "javascript"]
-            } else {
-                vec!["javascript", "typescript"]
-            };
-            (keys, Some("javascript"))
-        }
-        "jsx" => {
-            let keys = if hint_canonical == Some("typescript") {
-                vec!["typescript", "javascript"]
-            } else {
-                vec!["javascript", "typescript"]
-            };
-            (keys, Some("javascriptreact"))
-        }
-        "c" => (vec!["c"], Some("c")),
-        "cpp" | "cc" | "cxx" => (vec!["cpp"], Some("cpp")),
-        "h" | "hh" | "hpp" | "hxx" => {
-            let keys = if hint_canonical == Some("c") {
-                vec!["c", "cpp"]
-            } else {
-                vec!["cpp", "c"]
-            };
-            (keys, None)
-        }
-        "go" => (vec!["go"], Some("go")),
-        _ => return None,
-    };
-    let config_key = keys
-        .into_iter()
-        .find(|key| cfg.servers.contains_key(*key))?;
-    let command = cfg.servers.get(config_key)?.clone();
-    let language_id = fixed_language_id
-        .map(str::to_string)
-        .unwrap_or_else(|| config_key.to_string());
-    Some(LspRoute {
-        config_key: config_key.to_string(),
-        command,
-        language_id,
-    })
+#[derive(Clone, Debug)]
+struct RegisteredPlugin {
+    id: String,
+    command: String,
+    extensions: Vec<String>,
+    language_id: String,
+    language_ids: std::collections::BTreeMap<String, String>,
+    aliases: Vec<String>,
+    root_markers: Vec<String>,
+    initialization_options: Option<Value>,
+    settings: Option<Value>,
+    origin: String,
 }
 
-fn route_direct_key(cfg: &crate::graph::LSPConfig, key: &str) -> Option<LspRoute> {
-    let command = cfg.servers.get(key)?.clone();
-    Some(LspRoute {
-        config_key: key.to_string(),
-        command,
-        language_id: key.to_string(),
-    })
+#[derive(Clone, Debug, Default)]
+struct LspRegistry {
+    plugins: std::collections::BTreeMap<String, RegisteredPlugin>,
+    extension_owners: std::collections::BTreeMap<String, String>,
+    alias_owners: std::collections::BTreeMap<String, String>,
+    diagnostics: Vec<String>,
 }
 
-/// Shared routing table for graph resolution and every LSP front door.
-///
-/// Path extension determines the per-document `languageId` and default config
-/// key; the `language` hint accepts a config key, common aliases (`py`, `rs`,
-/// `ts`, `tsx`, `js`, `jsx`, `c++`, `cxx`) or a file path/extension. JavaScript
-/// and JSX fall back to `typescript` unless an explicit `javascript` key is
-/// configured; C/C++ headers share `clangd` with `cpp` as the fallback key
-/// and `c` only when explicitly hinted.
+fn is_header_extension(extension: &str) -> bool {
+    matches!(extension, "h" | "hh" | "hpp" | "hxx")
+}
+
+fn is_js_family_extension(extension: &str) -> bool {
+    matches!(extension, "js" | "mjs" | "cjs" | "jsx")
+}
+
+impl LspRegistry {
+    fn from_config(cfg: &crate::graph::LSPConfig) -> Self {
+        use crate::graph::LspPluginConfig;
+        let builtins = builtin_plugin_specs();
+        let mut raw: std::collections::BTreeMap<String, (LspPluginConfig, String, bool)> =
+            std::collections::BTreeMap::new();
+        let mut diagnostics = Vec::new();
+        for (id, builtin) in &builtins {
+            let server_command = cfg.servers.get(id);
+            let overlay = cfg.plugins.get(id);
+            let optional = id == "javascript";
+            let active = server_command.is_some()
+                || overlay.is_some_and(|plugin| {
+                    plugin.enabled != Some(false) && (!optional || plugin.command.is_some())
+                });
+            if !active && !optional {
+                continue;
+            }
+            if optional && server_command.is_none() && overlay.is_none() {
+                continue;
+            }
+            let mut spec = builtin.clone();
+            let mut origin = "built-in".to_string();
+            if let Some(command) = server_command {
+                if builtin.command.as_deref() != Some(command.as_str()) {
+                    origin = "servers".to_string();
+                }
+                spec.command = Some(command.clone());
+            }
+            if let Some(overlay) = overlay {
+                merge_plugin_config(&mut spec, overlay);
+                origin = overlay
+                    .origin
+                    .clone()
+                    .unwrap_or_else(|| "config".to_string());
+            }
+            let enabled = spec.enabled.unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            if spec
+                .command
+                .as_deref()
+                .is_none_or(|cmd| cmd.trim().is_empty())
+            {
+                diagnostics.push(format!("LSP plugin `{id}` has no command"));
+                continue;
+            }
+            raw.insert(id.clone(), (spec, origin, true));
+        }
+        for (id, command) in &cfg.servers {
+            if builtins.contains_key(id) {
+                continue;
+            }
+            let mut spec = LspPluginConfig {
+                command: Some(command.clone()),
+                extensions: Some(vec![id.clone()]),
+                language_id: Some(id.clone()),
+                ..Default::default()
+            };
+            let mut origin = "servers".to_string();
+            if let Some(overlay) = cfg.plugins.get(id) {
+                merge_plugin_config(&mut spec, overlay);
+                origin = overlay
+                    .origin
+                    .clone()
+                    .unwrap_or_else(|| "config".to_string());
+            }
+            if spec.enabled == Some(false) {
+                continue;
+            }
+            raw.insert(id.clone(), (spec, origin, false));
+        }
+        for (id, overlay) in &cfg.plugins {
+            if builtins.contains_key(id) || cfg.servers.contains_key(id) {
+                continue;
+            }
+            if overlay.enabled == Some(false) {
+                continue;
+            }
+            let spec = overlay.clone();
+            if spec
+                .command
+                .as_deref()
+                .is_none_or(|cmd| cmd.trim().is_empty())
+            {
+                diagnostics.push(format!("LSP plugin `{id}` has no command"));
+                continue;
+            }
+            let origin = overlay
+                .origin
+                .clone()
+                .unwrap_or_else(|| "config".to_string());
+            raw.insert(id.clone(), (spec, origin, false));
+        }
+
+        let mut registry = LspRegistry {
+            diagnostics,
+            ..Default::default()
+        };
+        for (id, (spec, origin, _)) in raw {
+            let extensions = normalize_plugin_tokens(spec.extensions.as_ref());
+            let aliases = normalize_plugin_tokens(spec.aliases.as_ref());
+            let language_id = spec
+                .language_id
+                .clone()
+                .filter(|lang| !lang.trim().is_empty())
+                .unwrap_or_else(|| id.clone());
+            let language_ids: std::collections::BTreeMap<String, String> = spec
+                .language_ids
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.trim().trim_start_matches('.').to_ascii_lowercase(),
+                        value,
+                    )
+                })
+                .collect();
+            let origin = if origin.starts_with("lsp.d/") {
+                "lsp.d".to_string()
+            } else {
+                origin
+            };
+            let plugin = RegisteredPlugin {
+                id: id.clone(),
+                command: spec.command.unwrap_or_default(),
+                extensions,
+                language_id,
+                language_ids,
+                aliases,
+                root_markers: spec.root_markers.unwrap_or_default(),
+                initialization_options: spec.initialization_options,
+                settings: spec.settings,
+                origin,
+            };
+            let lower_id = id.to_ascii_lowercase();
+            if let Some(existing) = registry.alias_owners.get(&lower_id) {
+                if existing != &id {
+                    registry.diagnostics.push(format!(
+                        "LSP plugins `{existing}` and `{id}` both claim alias `{lower_id}`"
+                    ));
+                }
+            } else {
+                registry.alias_owners.insert(lower_id.clone(), id.clone());
+            }
+            for extension in &plugin.extensions {
+                if let Some(existing) = registry.extension_owners.get(extension) {
+                    if existing != &id {
+                        registry.diagnostics.push(format!(
+                            "LSP plugins `{existing}` and `{id}` both claim extension `{extension}`"
+                        ));
+                    }
+                } else {
+                    registry
+                        .extension_owners
+                        .insert(extension.clone(), id.clone());
+                }
+            }
+            for alias in &plugin.aliases {
+                if alias == &lower_id {
+                    continue;
+                }
+                if let Some(existing) = registry.alias_owners.get(alias) {
+                    if existing != &id {
+                        registry.diagnostics.push(format!(
+                            "LSP plugins `{existing}` and `{id}` both claim alias `{alias}`"
+                        ));
+                    }
+                } else {
+                    registry.alias_owners.insert(alias.clone(), id.clone());
+                }
+            }
+            registry.plugins.insert(id, plugin);
+        }
+        registry
+    }
+
+    fn plugin_route(&self, id: &str, language_id: Option<String>) -> Option<LspRoute> {
+        let plugin = self.plugins.get(id)?;
+        Some(LspRoute {
+            config_key: id.to_string(),
+            command: plugin.command.clone(),
+            language_id: language_id.unwrap_or_else(|| plugin.language_id.clone()),
+        })
+    }
+
+    fn header_route(&self, hint_canonical: Option<&str>) -> Option<LspRoute> {
+        let order: [&str; 2] = if hint_canonical == Some("c") {
+            ["c", "cpp"]
+        } else {
+            ["cpp", "c"]
+        };
+        for id in order {
+            if let Some(plugin) = self.plugins.get(id) {
+                return self.plugin_route(id, Some(plugin.language_id.clone()));
+            }
+        }
+        None
+    }
+
+    fn script_route(
+        &self,
+        token: &str,
+        prefer_typescript: bool,
+        script_language: &str,
+    ) -> Option<LspRoute> {
+        let typescript = self.plugins.get("typescript");
+        let javascript = self.plugins.get("javascript");
+        let plugin = if prefer_typescript {
+            typescript.or(javascript)
+        } else {
+            javascript.or(typescript)
+        }?;
+        let language_id = plugin
+            .language_ids
+            .get(token)
+            .cloned()
+            .unwrap_or_else(|| script_language.to_string());
+        self.plugin_route(&plugin.id, Some(language_id))
+    }
+
+    fn route_extension(&self, extension: &str, hint_canonical: Option<&str>) -> Option<LspRoute> {
+        if is_header_extension(extension) {
+            if let Some(owner) = self.extension_owners.get(extension) {
+                if owner != "c" && owner != "cpp" {
+                    let plugin = self.plugins.get(owner)?;
+                    return self.plugin_route(
+                        owner,
+                        Some(
+                            plugin
+                                .language_ids
+                                .get(extension)
+                                .cloned()
+                                .unwrap_or_else(|| plugin.language_id.clone()),
+                        ),
+                    );
+                }
+            }
+            return self.header_route(hint_canonical);
+        }
+        if is_js_family_extension(extension) {
+            if let Some(owner) = self.extension_owners.get(extension) {
+                if owner != "javascript" && owner != "typescript" {
+                    let plugin = self.plugins.get(owner)?;
+                    return self.plugin_route(
+                        owner,
+                        Some(
+                            plugin
+                                .language_ids
+                                .get(extension)
+                                .cloned()
+                                .unwrap_or_else(|| plugin.language_id.clone()),
+                        ),
+                    );
+                }
+            }
+            let language = if extension == "jsx" {
+                "javascriptreact"
+            } else {
+                "javascript"
+            };
+            return self.script_route(extension, hint_canonical == Some("typescript"), language);
+        }
+        let owner = self.extension_owners.get(extension)?;
+        let plugin = self.plugins.get(owner)?;
+        let language_id = plugin
+            .language_ids
+            .get(extension)
+            .cloned()
+            .unwrap_or_else(|| plugin.language_id.clone());
+        self.plugin_route(owner, Some(language_id))
+    }
+
+    fn route_hint(&self, token: &str, hint_canonical: Option<&str>) -> Option<LspRoute> {
+        let canonical = hint_canonical.or_else(|| canonical_language(token));
+        match canonical {
+            Some("header") => return self.header_route(Some("header")),
+            Some("javascript") | Some("javascriptreact") => {
+                let language = if canonical == Some("javascriptreact") {
+                    "javascriptreact"
+                } else {
+                    "javascript"
+                };
+                if let Some(route) = self.script_route(token, false, language) {
+                    return Some(route);
+                }
+            }
+            Some("typescript") | Some("tsx") => {
+                let language = if canonical == Some("tsx") {
+                    "typescriptreact"
+                } else {
+                    "typescript"
+                };
+                if let Some(route) = self.script_route(token, true, language) {
+                    return Some(route);
+                }
+            }
+            Some("python") => return self.plugin_route("python", None),
+            Some("rust") => return self.plugin_route("rust", None),
+            Some("go") => return self.plugin_route("go", None),
+            Some("c") => return self.plugin_route("c", None),
+            Some("cpp") => return self.plugin_route("cpp", None),
+            _ => {}
+        }
+        if let Some(route) = self.plugin_route(token, None) {
+            return Some(route);
+        }
+        if let Some(owner) = self.alias_owners.get(token) {
+            if let Some(plugin) = self.plugins.get(owner) {
+                let language_id = plugin
+                    .language_ids
+                    .get(token)
+                    .cloned()
+                    .unwrap_or_else(|| plugin.language_id.clone());
+                return self.plugin_route(owner, Some(language_id));
+            }
+        }
+        if let Some(owner) = self.extension_owners.get(token) {
+            let plugin = self.plugins.get(owner)?;
+            let language_id = plugin
+                .language_ids
+                .get(token)
+                .cloned()
+                .unwrap_or_else(|| plugin.language_id.clone());
+            return self.plugin_route(owner, Some(language_id));
+        }
+        None
+    }
+
+    fn resolve(&self, language: &str, path: &Path) -> Option<LspRoute> {
+        let token = hint_token(language);
+        let hint_canonical = token.as_deref().and_then(canonical_language);
+        if let Some(extension) = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+        {
+            if let Some(route) = self.route_extension(&extension, hint_canonical) {
+                return Some(route);
+            }
+            if let Some(route) = self.plugin_route(&extension, None) {
+                return Some(route);
+            }
+        }
+        let token = token?;
+        self.route_hint(&token, hint_canonical)
+    }
+}
+
+/// Shared data-driven routing table for graph resolution and every LSP front
+/// door. Built-in defaults are preloaded plugin specs; user plugins overlay
+/// them via `[resolution.lsp.plugins.<id>]` / `lsp.d/<id>.toml`.
 pub fn resolve_route(
     cfg: &crate::graph::LSPConfig,
     language: &str,
     path: &Path,
 ) -> Option<LspRoute> {
-    let token = hint_token(language);
-    let hint_canonical = token.as_deref().and_then(canonical_language);
-    if let Some(extension) = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-    {
-        if is_known_extension(&extension) {
-            return route_known_extension(cfg, &extension, hint_canonical);
-        }
-        if let Some(route) = route_direct_key(cfg, &extension) {
-            return Some(route);
-        }
-    }
-    if let Some(canonical) = hint_canonical {
-        let extension = canonical_extension(canonical);
-        if is_known_extension(extension) {
-            if let Some(route) = route_known_extension(cfg, extension, hint_canonical) {
-                return Some(route);
-            }
-        }
-    }
-    token.as_deref().and_then(|key| route_direct_key(cfg, key))
+    LspRegistry::from_config(cfg).resolve(language, path)
 }
 
 /// Resolve a file path with no caller language hint.
@@ -704,7 +1132,10 @@ impl Pools {
         &self,
         command: &str,
         workspace: &Path,
+        root: &Path,
         timeout: Duration,
+        initialization_options: Option<Value>,
+        settings: Option<Value>,
     ) -> Result<Arc<ServerSlot>, String> {
         let workspace_key = crate::engine::root_key(workspace);
         let key = format!("{workspace_key}\n{command}");
@@ -715,7 +1146,13 @@ impl Pools {
                 return Ok(Arc::clone(slot));
             }
         }
-        let server = ManagedServer::spawn(command, workspace, timeout)?;
+        let server = ManagedServer::spawn_with_options(
+            command,
+            root,
+            timeout,
+            initialization_options,
+            settings,
+        )?;
         let slot = Arc::new(ServerSlot::new(server));
         let mut servers = lock_unpoisoned(&self.servers);
         if let Some(existing) = servers.get(&key) {
@@ -827,9 +1264,11 @@ impl Pools {
         if !cfg.enabled {
             return Ok(None);
         }
-        let Some(route) = resolve_route(cfg, language, path) else {
+        let registry = LspRegistry::from_config(cfg);
+        let Some(route) = registry.resolve(language, path) else {
             return Ok(None);
         };
+        let plugin = registry.plugins.get(&route.config_key);
         let command = effective_server_command(&route, workspace);
         // A zero timeout would make every request fail immediately rather than
         // block forever, so keep it at one millisecond.
@@ -861,9 +1300,22 @@ impl Pools {
             return Ok(Some(value));
         }
         let budget = Duration::from_millis(cfg.timeout_ms.saturating_mul(4).max(10_000));
+        let server_root = plugin
+            .map(|plugin| resolve_plugin_root(workspace, &absolute, &plugin.root_markers))
+            .unwrap_or_else(|| workspace.to_path_buf());
+        let initialization_options =
+            plugin.and_then(|plugin| plugin.initialization_options.clone());
+        let settings = plugin.and_then(|plugin| plugin.settings.clone());
         for attempt_index in 0..2 {
             self.evict_idle(Duration::from_secs(cfg.idle_timeout_s));
-            let slot = match self.server_for(&command, workspace, timeout) {
+            let slot = match self.server_for(
+                &command,
+                workspace,
+                &server_root,
+                timeout,
+                initialization_options.clone(),
+                settings.clone(),
+            ) {
                 Ok(slot) => slot,
                 Err(error) => {
                     self.record_error(&error);
@@ -1415,19 +1867,54 @@ fn is_provisional_script_definition(
     false
 }
 
+/// Nearest ancestor at/under `workspace` containing any plugin root marker;
+/// falls back to the workspace root when none matched.
+fn resolve_plugin_root(workspace: &Path, source: &Path, markers: &[String]) -> PathBuf {
+    if markers.is_empty() {
+        return workspace.to_path_buf();
+    }
+    let canonical = |path: &Path| {
+        crate::fs::strip_verbatim_prefix(
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        )
+    };
+    let workspace_root = canonical(workspace);
+    let source_dir = source
+        .parent()
+        .map(canonical)
+        .unwrap_or_else(|| workspace_root.clone());
+    for ancestor in source_dir.ancestors() {
+        if !ancestor.starts_with(&workspace_root) {
+            break;
+        }
+        if markers.iter().any(|marker| ancestor.join(marker).exists()) {
+            return ancestor.to_path_buf();
+        }
+    }
+    workspace.to_path_buf()
+}
+
 fn config() -> crate::graph::LSPConfig {
     crate::active_config().resolution.lsp.clone()
 }
 
 fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
-    let languages: Vec<Value> = cfg
-        .servers
+    let registry = LspRegistry::from_config(cfg);
+    let languages: Vec<Value> = registry
+        .plugins
         .iter()
-        .map(|(language, command)| {
+        .map(|(id, plugin)| {
             json!({
-                "language": language,
-                "command": command,
+                "language": id,
+                "id": id,
+                "command": plugin.command,
                 "enabled": cfg.enabled,
+                "origin": plugin.origin,
+                "extensions": plugin.extensions,
+                "aliases": plugin.aliases,
+                "language_id": plugin.language_id,
+                "language_ids": plugin.language_ids,
+                "root_markers": plugin.root_markers,
             })
         })
         .collect();
@@ -1438,10 +1925,12 @@ fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
         "timeout_ms": cfg.timeout_ms,
         "override_threshold": cfg.override_threshold,
         "languages": languages,
+        "diagnostics": registry.diagnostics,
     });
-    if let Some(command) = cfg
-        .servers
+    if let Some(command) = registry
+        .plugins
         .values()
+        .map(|plugin| plugin.command.as_str())
         .find(|command| is_clangd_command(command))
     {
         let compile_database = match find_compile_database(workspace, Some(command)) {
@@ -1522,11 +2011,12 @@ fn probe_server_version(program: &str) -> Option<String> {
 
 fn doctor_for(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) -> Value {
     let mut report = status_with_pools(cfg, workspace, pools);
-    let checks: Vec<Value> = cfg
-        .servers
+    let registry = LspRegistry::from_config(cfg);
+    let checks: Vec<Value> = registry
+        .plugins
         .iter()
-        .map(|(language, command)| {
-            let program = command_tokens(command).into_iter().next();
+        .map(|(id, plugin)| {
+            let program = command_tokens(&plugin.command).into_iter().next();
             let available = program.as_deref().is_some_and(executable_available);
             let version = if available {
                 program.as_deref().and_then(probe_server_version)
@@ -1534,8 +2024,13 @@ fn doctor_for(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) ->
                 None
             };
             json!({
-                "language": language,
-                "command": command,
+                "language": id,
+                "id": id,
+                "command": plugin.command,
+                "origin": plugin.origin,
+                "extensions": plugin.extensions,
+                "aliases": plugin.aliases,
+                "root_markers": plugin.root_markers,
                 "available": available,
                 "version": version,
             })
@@ -1857,6 +2352,7 @@ mod tests {
                 timeout_ms,
                 override_threshold: 0.90,
                 servers,
+                plugins: Default::default(),
             }
         }
     }
@@ -1989,6 +2485,7 @@ mod tests {
             timeout_ms: 5000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
         let pools = Pools::default();
         let report = doctor_for(&cfg, &workspace, &pools);
@@ -2139,6 +2636,7 @@ mod tests {
             timeout_ms: 5000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
 
         let status = status_for(&cfg, &workspace);
@@ -2645,6 +3143,7 @@ mod tests {
             timeout_ms: 5000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         }
     }
 
@@ -2926,6 +3425,7 @@ mod tests {
             timeout_ms: 2000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
         let pools = Pools::default();
         for file in ["app.ts", "app.tsx", "app.js", "app.jsx"] {
@@ -2978,6 +3478,7 @@ mod tests {
             timeout_ms: 2000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
         let pools = Pools::default();
         for (language, file) in [
@@ -3029,6 +3530,7 @@ mod tests {
             timeout_ms: 2000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
         let source_path = fixture.workspace.join("main.ts");
         let source =
@@ -3069,5 +3571,200 @@ mod tests {
             methods(entries, "textDocument/definition").len() == 2
         });
         assert_eq!(methods(&entries, "textDocument/definition").len(), 2);
+    }
+
+    #[test]
+    fn declarative_plugin_routes_alias_extension_initialization_settings_and_root_markers() {
+        let fixture = FakeFixture::new("handshake");
+        let project = fixture.workspace.join("project");
+        std::fs::create_dir_all(project.join("src")).expect("project dirs");
+        std::fs::write(project.join("build.zig"), "pub fn build() {}\n").expect("marker");
+        std::fs::write(project.join("src/main.zig"), "pub fn main() void {}\n")
+            .expect("zig source");
+        let mut plugins = std::collections::BTreeMap::new();
+        plugins.insert(
+            "zig".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some(fixture.command()),
+                extensions: Some(vec!["zig".to_string()]),
+                language_id: Some("zig".to_string()),
+                language_ids: std::collections::BTreeMap::new(),
+                aliases: Some(vec!["z".to_string()]),
+                root_markers: Some(vec!["build.zig".to_string()]),
+                initialization_options: Some(json!({"enableBuild": true})),
+                settings: Some(json!({"a": {"mode": "fast"}, "b": [1, 2]})),
+                enabled: None,
+                origin: Some("inline".to_string()),
+            },
+        );
+        let cfg = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 0,
+            idle_timeout_s: 60,
+            timeout_ms: 2000,
+            override_threshold: 0.90,
+            servers: std::collections::BTreeMap::new(),
+            plugins,
+        };
+
+        let status = status_for(&cfg, &fixture.workspace);
+        let row = status["languages"]
+            .as_array()
+            .expect("languages")
+            .iter()
+            .find(|row| row["language"] == "zig")
+            .expect("zig status row");
+        assert_eq!(row["origin"], "inline");
+        assert_eq!(row["extensions"], json!(["zig"]));
+        assert_eq!(row["aliases"], json!(["z"]));
+        assert_eq!(row["root_markers"], json!(["build.zig"]));
+
+        let alias_route = resolve_route(&cfg, "z", Path::new("README")).expect("alias route");
+        assert_eq!(alias_route.config_key, "zig");
+        assert_eq!(alias_route.language_id, "zig");
+        let extension_route =
+            resolve_route(&cfg, "", Path::new("project/src/main.zig")).expect("extension route");
+        assert_eq!(extension_route.config_key, "zig");
+
+        let pools = Pools::default();
+        let location = pools
+            .definition(
+                &cfg,
+                "z",
+                &fixture.workspace,
+                Path::new("project/src/main.zig"),
+                0,
+                0,
+            )
+            .expect("plugin definition")
+            .expect("plugin location");
+        assert_eq!(location["range"]["start"]["line"], 10);
+        pools.evict_all();
+
+        let entries = wait_for_log(&fixture.log, "plugin handshake and definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 1
+                && entries.iter().any(|entry| {
+                    entry.get("id") == Some(&json!(9001)) && entry.get("result").is_some()
+                })
+        });
+        let initialize = methods(&entries, "initialize")[0];
+        assert!(
+            initialize["params"]["rootUri"]
+                .as_str()
+                .is_some_and(|uri| uri.ends_with("/project")),
+            "plugin root markers should pick the nested root: {initialize}"
+        );
+        assert_eq!(
+            initialize["params"]["initializationOptions"],
+            json!({"enableBuild": true})
+        );
+        let did_open = methods(&entries, "textDocument/didOpen")[0];
+        assert_eq!(did_open["params"]["textDocument"]["languageId"], "zig");
+        let configuration = entries
+            .iter()
+            .find(|entry| entry.get("id") == Some(&json!(9001)))
+            .expect("configuration response");
+        assert_eq!(configuration["result"], json!([{"mode": "fast"}, [1, 2]]));
+    }
+
+    #[test]
+    fn plugin_registry_reports_duplicate_extension_and_alias_diagnostics() {
+        let mut cfg = crate::graph::LSPConfig::default();
+        let plugin =
+            |command: &str, extensions: &[&str], aliases: &[&str]| crate::graph::LspPluginConfig {
+                command: Some(command.to_string()),
+                extensions: Some(extensions.iter().map(|ext| (*ext).to_string()).collect()),
+                aliases: Some(aliases.iter().map(|alias| (*alias).to_string()).collect()),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            };
+        cfg.plugins.insert(
+            "zig".to_string(),
+            plugin("zls", &["zig", "rs"], &["z", "py"]),
+        );
+        cfg.plugins
+            .insert("zed".to_string(), plugin("zed-lsp", &["zig"], &["z"]));
+        let status = status_for(&cfg, Path::new("."));
+        let diagnostics = status["diagnostics"]
+            .as_array()
+            .expect("diagnostics array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        let joined = diagnostics.join("\n");
+        assert!(
+            joined.contains("`rust` and `zig` both claim extension `rs`"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("`python` and `zig` both claim alias `py`"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("`zed` and `zig` both claim extension `zig`"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("`zed` and `zig` both claim alias `z`"),
+            "{joined}"
+        );
+        let rust_route = resolve_route(&cfg, "", Path::new("a.rs")).expect("rust route");
+        assert_eq!(rust_route.config_key, "rust");
+        assert_eq!(rust_route.command, "rust-analyzer");
+    }
+
+    #[test]
+    fn disabled_plugins_are_not_listed_or_routed() {
+        let mut cfg = crate::graph::LSPConfig::default();
+        for id in ["python", "zig"] {
+            cfg.plugins.insert(
+                id.to_string(),
+                crate::graph::LspPluginConfig {
+                    command: Some("disabled-server".to_string()),
+                    extensions: Some(vec![if id == "zig" { "zig" } else { "py" }.to_string()]),
+                    enabled: Some(false),
+                    origin: Some("inline".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let status = status_for(&cfg, Path::new("."));
+        let ids = status["languages"]
+            .as_array()
+            .expect("languages")
+            .iter()
+            .filter_map(|row| row["language"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!ids.contains(&"python"), "{ids:?}");
+        assert!(!ids.contains(&"zig"), "{ids:?}");
+        assert!(resolve_route(&cfg, "python", Path::new("a.py")).is_none());
+        assert!(resolve_route(&cfg, "", Path::new("a.zig")).is_none());
+        assert!(resolve_route(&cfg, "", Path::new("a.rs")).is_some());
+    }
+
+    #[test]
+    fn plugin_origin_tracks_builtin_servers_and_inline_overlays() {
+        let mut cfg = crate::graph::LSPConfig::default();
+        cfg.servers
+            .insert("custom".to_string(), "custom-lsp".to_string());
+        cfg.plugins.insert(
+            "python".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some("basedpyright-langserver --stdio".to_string()),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        let status = status_for(&cfg, Path::new("."));
+        let languages = status["languages"].as_array().expect("languages");
+        let origin = |id: &str| {
+            languages
+                .iter()
+                .find(|row| row["language"] == id)
+                .and_then(|row| row["origin"].as_str())
+        };
+        assert_eq!(origin("rust"), Some("built-in"));
+        assert_eq!(origin("custom"), Some("servers"));
+        assert_eq!(origin("python"), Some("inline"));
     }
 }

@@ -86,7 +86,11 @@ and `lsp override` accept config keys, aliases (`py`, `rs`, `ts`, `tsx`, `js`,
 `jsx`, `c++`, `cxx`) or infer the language from the file extension when the
 language is blank; override rows use the row's `file` extension when
 `language` is omitted. Built-in server defaults cover Python, TypeScript/JS,
-Rust, Go, C and C++; see `INSTALL.md` for prerequisites.
+Rust, Go, C and C++; see `INSTALL.md` for prerequisites. Extra languages are
+declarative TOML plugins under `[resolution.lsp.plugins.<id>]` or
+`lsp.d/<id>.toml` (command, extensions, language ID(s), aliases, root markers,
+initialization options/settings); `lsp status` reports plugin origins and
+duplicate extension/alias diagnostics.
 
 ## Query language (essentials)
 

@@ -72,7 +72,8 @@ max_import_depth = 3
 include_same_package = true
 
 # Resolution settings. [resolution.lsp] is read by the optional LSP override
-# pass and its status/doctor/definition/override helpers.
+# pass and its status/doctor/definition/override helpers. Declarative plugins
+# can be added under [resolution.lsp.plugins.<id>] or lsp.d/<id>.toml.
 
 [resolution.lsp]
 enabled = true

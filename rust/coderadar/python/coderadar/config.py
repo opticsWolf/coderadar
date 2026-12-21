@@ -35,6 +35,7 @@ class LSPConfig:
     timeout_ms: int = 5000
     override_threshold: float = 0.9
     servers: dict[str, str] = field(default_factory=dict)
+    plugins: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -151,6 +152,7 @@ def _build(raw: dict[str, Any]) -> CodeRadarConfig:
                 timeout_ms=int(lsp.get("timeout_ms", 5000)),
                 override_threshold=float(lsp.get("override_threshold", 0.9)),
                 servers=dict(lsp.get("servers") or {}),
+                plugins=dict(lsp.get("plugins") or {}),
             )
         ),
         embedding=EmbeddingConfig(**(raw.get("embedding") or {})),

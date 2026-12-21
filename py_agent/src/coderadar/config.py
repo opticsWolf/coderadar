@@ -50,12 +50,21 @@ class SignatureConfig(BaseModel):
     ambiguous_name_ceiling: int = 500  # v3.6: O(K²) guard from CodeGraph's name-matcher.ts
 
 
-class LSPConfig(BaseModel):
-    """Carried, not read on any live path — see `CodeRadarConfig`.
+class LspPluginConfig(BaseModel):
+    """One declarative LSP plugin spec or overlay (Phase 5)."""
+    command: str | None = None
+    extensions: list[str] | None = None
+    language_id: str | None = None
+    language_ids: dict[str, str] = Field(default_factory=dict)
+    aliases: list[str] | None = None
+    root_markers: list[str] | None = None
+    initialization_options: Any = None
+    settings: Any = None
+    enabled: bool | None = None
 
-    `lsp/pool.py` defines the pool these settings describe, and nothing
-    constructs it.
-    """
+
+class LSPConfig(BaseModel):
+    """Read by the Rust LSP pool and its status/doctor/definition helpers."""
     enabled: bool = False
     result_ttl_s: int = 300
     idle_timeout_s: int = 600
@@ -69,6 +78,7 @@ class LSPConfig(BaseModel):
         "c": "clangd",
         "cpp": "clangd",
     })
+    plugins: dict[str, LspPluginConfig] = Field(default_factory=dict)
 
 
 class ResolutionConfig(BaseModel):

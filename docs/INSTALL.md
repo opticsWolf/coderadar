@@ -150,6 +150,42 @@ is blank; override rows fall back to the row's `file` extension. A crashed
 server is respawned once on transport failure; idle eviction and typed
 `Project` shutdown terminate the whole process tree.
 
+### Declarative language plugins
+
+Languages beyond the built-ins can be added without recompiling by
+configuration only. A plugin is TOML data (no dynamic libraries, WASM or
+code loading):
+
+```toml
+[resolution.lsp.plugins.zig]
+command = "zls"
+extensions = ["zig"]
+language_id = "zig"
+aliases = ["z"]                  # CLI/MCP/API aliases
+root_markers = ["build.zig"]     # nearest ancestor root, else project root
+initialization_options = { enableBuild = true }
+settings = { zig = { enable_build_on_save = true } }
+# language_ids = { zig = "zig" } # optional per-extension languageId
+# enabled = false                # disable a built-in or plugin
+```
+
+The same fields may live in `lsp.d/<plugin-id>.toml` under the project root
+(the filename stem is the plugin id); `lsp.d/*.toml` files load in
+lexicographic order. Overlay precedence, per field for the same id, is:
+built-in default specs → legacy `[resolution.lsp].servers` (command only;
+unknown keys create minimal command plugins) → `lsp.d/*.toml` → inline
+`[resolution.lsp.plugins.<id>]`. Reusing a built-in id such as `python`
+overrides it; a new id adds a language. `lsp status` lists each active plugin
+with its `origin` (`built-in`, `servers`, `lsp.d` or `inline`), command,
+extensions, aliases, language IDs and root markers, plus a `diagnostics` array
+when two ids claim the same extension or normalized alias. Disabled plugins
+are omitted from status and routing. `initialization_options` are sent in
+`initialize`; `settings` answer matching `workspace/configuration` sections.
+Declarative fields cover commands and routing; built-in Rust hooks (such as
+clangd compile-database discovery) remain internal. An on-demand server
+installer (`coderadar lsp install`) is intentionally deferred — CodeRadar
+performs no automatic downloads.
+
 ### TypeScript / JavaScript prerequisites
 
 `typescript-language-server` 6.1.0 requires Node.js 22.22.2 or newer and a
@@ -169,9 +205,9 @@ TypeScript projects normally also have `typescript` in their local
 to the globally installed one. The fixture covers `.ts`, `.tsx`, `.js` and
 `.jsx` definitions, mixed JS/TS projects and low-confidence call-edge
 overrides. JavaScript and JSX files use the built-in `typescript` server by
-default; add an explicit `javascript = "..."` entry under
-`[resolution.lsp].servers` (or a plugin in Phase 5) to route them to a
-different server. The server resolves per-file `tsconfig.json` settings under
+default; an explicit `javascript = "..."` entry under
+`[resolution.lsp].servers` (or an explicit `javascript` plugin spec) routes
+them to a different server. The server resolves per-file `tsconfig.json` settings under
 the workspace root; for monorepos open the root that owns the relevant
 `tsconfig`/project references, or open a package directory separately if it
 needs its own server root.
@@ -221,12 +257,13 @@ On Windows commands are run through `cmd.exe /D /S /C` because Rust's
 `Command` cannot execute npm's `.cmd` shims directly. A hung server is killed
 with its process tree (`taskkill /T /F`), bounded by
 `[resolution.lsp].timeout_ms`. Other servers configured with commands under
-`[resolution.lsp].servers` work when they speak standard LSP over stdio;
-declarative user-defined language plugins are planned in Phase 5. The
-TypeScript live test passes with `typescript-language-server` 6.1.0's
-initialization and notification traffic without extra project settings; the
-minimal handler answers server-to-client requests with null configuration
-items and `{applied: false}` for `workspace/applyEdit` (also covered by the
+`[resolution.lsp].servers` or a declarative plugin/`lsp.d/*.toml` work when
+they speak standard LSP over stdio; no control flow is hard-coded per user
+plugin. The TypeScript live test passes with `typescript-language-server`
+6.1.0's initialization and notification traffic without extra project
+settings; the minimal handler answers server-to-client requests with null
+configuration items (or configured plugin `settings` sections) and
+`{applied: false}` for `workspace/applyEdit` (also covered by the
 deterministic fake-server handshake test).
 
 ## Configuration

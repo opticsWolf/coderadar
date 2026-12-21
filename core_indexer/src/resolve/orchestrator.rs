@@ -940,6 +940,7 @@ mod tests {
             timeout_ms: 2000,
             override_threshold: 0.90,
             servers,
+            plugins: Default::default(),
         };
         let config = crate::graph::GraphConfig {
             resolution: crate::graph::ResolutionConfig {

@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 // ── Graph Config (§15) ──────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +122,27 @@ pub struct LSPConfig {
     pub timeout_ms: u64,
     pub override_threshold: f32,
     pub servers: std::collections::BTreeMap<String, String>,
+    /// Declarative user plugins, already overlaid from `lsp.d/*.toml` and
+    /// `[resolution.lsp.plugins.<id>]`.
+    pub plugins: std::collections::BTreeMap<String, LspPluginConfig>,
+}
+
+/// One declarative LSP plugin definition / overlay.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspPluginConfig {
+    pub command: Option<String>,
+    pub extensions: Option<Vec<String>>,
+    pub language_id: Option<String>,
+    pub language_ids: std::collections::BTreeMap<String, String>,
+    pub aliases: Option<Vec<String>>,
+    pub root_markers: Option<Vec<String>>,
+    pub initialization_options: Option<serde_json::Value>,
+    pub settings: Option<serde_json::Value>,
+    pub enabled: Option<bool>,
+    /// Internal origin marker (`lsp.d/foo.toml`); never serialized back.
+    #[serde(rename = "__origin", skip_serializing)]
+    pub origin: Option<String>,
 }
 impl Default for LSPConfig {
     fn default() -> Self {
@@ -140,6 +163,7 @@ impl Default for LSPConfig {
             timeout_ms: 5000,
             override_threshold: 0.90,
             servers,
+            plugins: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -263,6 +263,18 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
                 config.resolution.lsp.servers,
                 BTreeMap<String, String>
             );
+            take!(
+                lsp,
+                "plugins",
+                "resolution.lsp.plugins",
+                config.resolution.lsp.plugins,
+                BTreeMap<String, graph::LspPluginConfig>
+            );
+            for plugin in config.resolution.lsp.plugins.values_mut() {
+                if plugin.origin.is_none() {
+                    plugin.origin = Some("inline".to_string());
+                }
+            }
         }
     }
 
@@ -654,6 +666,116 @@ pub fn json_for_config(config: &graph::GraphConfig) -> Value {
     config_json(config)
 }
 
+fn load_sidecar_plugins(root: &Path) -> (BTreeMap<String, Value>, Vec<String>) {
+    let mut plugins = BTreeMap::new();
+    let mut errors = Vec::new();
+    let directory = root.join("lsp.d");
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return (plugins, errors);
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .map(str::to_string)
+        else {
+            errors.push(format!("{}: missing plugin id", path.display()));
+            continue;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        let document = match toml::from_str::<toml::Value>(&text) {
+            Ok(document) => document,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        let value = match serde_json::to_value(document) {
+            Ok(Value::Object(fields)) => {
+                Value::Object(filter_by_schema(&fields, LSP_PLUGIN_SCHEMA))
+            }
+            Ok(_) => {
+                errors.push(format!("{}: plugin must be a table", path.display()));
+                continue;
+            }
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        let mut value = value;
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert(
+                "__origin".to_string(),
+                Value::String(format!(
+                    "lsp.d/{}",
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("plugin.toml")
+                )),
+            );
+        }
+        plugins.insert(id, value);
+    }
+    (plugins, errors)
+}
+
+fn merge_sidecar_plugins(raw: &mut Value, sidecars: BTreeMap<String, Value>) {
+    if sidecars.is_empty() {
+        return;
+    }
+    let Some(root) = raw.as_object_mut() else {
+        return;
+    };
+    let resolution = root
+        .entry("resolution".to_string())
+        .or_insert_with(|| json!({}));
+    let Some(resolution) = resolution.as_object_mut() else {
+        return;
+    };
+    let lsp = resolution
+        .entry("lsp".to_string())
+        .or_insert_with(|| json!({}));
+    let Some(lsp) = lsp.as_object_mut() else {
+        return;
+    };
+    let plugins = lsp
+        .entry("plugins".to_string())
+        .or_insert_with(|| json!({}));
+    let Some(plugins) = plugins.as_object_mut() else {
+        return;
+    };
+    for (id, sidecar) in sidecars {
+        let mut merged = sidecar.as_object().cloned().unwrap_or_default();
+        if let Some(inline) = plugins.get(&id).and_then(Value::as_object) {
+            for (key, value) in inline {
+                merged.insert(key.clone(), value.clone());
+            }
+            merged.insert("__origin".to_string(), Value::String("inline".to_string()));
+        }
+        plugins.insert(id, Value::Object(merged));
+    }
+}
+
 /// Read and normalize one explicit TOML config file without publishing it.
 ///
 /// A missing file applies defaults. A broken file applies defaults and
@@ -666,7 +788,7 @@ pub fn json_for_config(config: &graph::GraphConfig) -> Value {
 pub fn load_file_config(path: &Path) -> Result<LoadedConfig, String> {
     let mut config_present = false;
     let mut config_error: Option<String> = None;
-    let raw = if !path.exists() {
+    let mut raw = if !path.exists() {
         json!({})
     } else {
         config_present = true;
@@ -685,6 +807,19 @@ pub fn load_file_config(path: &Path) -> Result<LoadedConfig, String> {
             }
         }
     };
+    let sidecar_root = path.parent().unwrap_or_else(|| Path::new("."));
+    let (sidecars, sidecar_errors) = load_sidecar_plugins(sidecar_root);
+    if !sidecars.is_empty() {
+        config_present = true;
+        merge_sidecar_plugins(&mut raw, sidecars);
+    }
+    if !sidecar_errors.is_empty() {
+        let message = sidecar_errors.join("; ");
+        config_error = Some(match config_error {
+            Some(existing) => format!("{existing}; {message}"),
+            None => message,
+        });
+    }
     let filtered = match raw {
         Value::Object(map) => Value::Object(filter_by_schema(&map, ROOT_SCHEMA)),
         other => other,
@@ -744,6 +879,7 @@ fn leaf_paths(map: &Map<String, Value>, prefix: &str, out: &mut Vec<String>) {
 enum Schema {
     Leaf,
     Table(&'static [(&'static str, Schema)]),
+    Map(&'static [(&'static str, Schema)]),
 }
 
 const IMPORT_GRAPH_SCHEMA: &[(&str, Schema)] = &[
@@ -758,6 +894,18 @@ const SIGNATURE_SCHEMA: &[(&str, Schema)] = &[
     ("proximity_weight", Schema::Leaf),
     ("ambiguous_name_ceiling", Schema::Leaf),
 ];
+const LSP_PLUGIN_SCHEMA: &[(&str, Schema)] = &[
+    ("command", Schema::Leaf),
+    ("extensions", Schema::Leaf),
+    ("language_id", Schema::Leaf),
+    ("language_ids", Schema::Leaf),
+    ("aliases", Schema::Leaf),
+    ("root_markers", Schema::Leaf),
+    ("initialization_options", Schema::Leaf),
+    ("settings", Schema::Leaf),
+    ("enabled", Schema::Leaf),
+    ("__origin", Schema::Leaf),
+];
 const LSP_SCHEMA: &[(&str, Schema)] = &[
     ("enabled", Schema::Leaf),
     ("result_ttl_s", Schema::Leaf),
@@ -765,6 +913,7 @@ const LSP_SCHEMA: &[(&str, Schema)] = &[
     ("timeout_ms", Schema::Leaf),
     ("override_threshold", Schema::Leaf),
     ("servers", Schema::Leaf),
+    ("plugins", Schema::Map(LSP_PLUGIN_SCHEMA)),
 ];
 const RESOLUTION_SCHEMA: &[(&str, Schema)] = &[
     ("min_confidence", Schema::Leaf),
@@ -867,7 +1016,23 @@ fn filter_by_schema(src: &Map<String, Value>, schema: &[(&str, Schema)]) -> Map<
                     Value::Object(filter_by_schema(map, sub)),
                 );
             }
-            (Schema::Table(_), _) => {
+            (Schema::Map(sub), Value::Object(map)) => {
+                let mut filtered = Map::new();
+                for (id, value) in map {
+                    match value {
+                        Value::Object(fields) => {
+                            filtered
+                                .insert(id.clone(), Value::Object(filter_by_schema(fields, sub)));
+                        }
+                        _ => {
+                            // Keep bad values so `apply_config` reports the id.
+                            filtered.insert(id.clone(), value.clone());
+                        }
+                    }
+                }
+                out.insert((*key).to_string(), Value::Object(filtered));
+            }
+            (Schema::Table(_) | Schema::Map(_), _) => {
                 // Keep the bad value so `apply_config` reports the named path.
                 out.insert((*key).to_string(), value.clone());
             }
@@ -952,6 +1117,8 @@ fn config_json(config: &graph::GraphConfig) -> Value {
                 "timeout_ms": config.resolution.lsp.timeout_ms,
                 "override_threshold": config.resolution.lsp.override_threshold,
                 "servers": Value::Object(servers),
+                "plugins": serde_json::to_value(&config.resolution.lsp.plugins)
+                    .unwrap_or_else(|_| Value::Object(Map::new())),
             },
         },
         "embedding": {
@@ -1265,6 +1432,132 @@ mod tests {
         assert_eq!(report.config.okfgraph.embedding.device, "cuda");
         assert_eq!(report.config.okfgraph.embedding.preprocess_version, 3);
         assert_eq!(report.config.okfgraph.embedding.store, "local");
+    }
+
+    #[test]
+    fn lsp_plugins_overlay_sidecars_and_inline_with_fingerprint_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let sidecars = root.join("lsp.d");
+        std::fs::create_dir_all(&sidecars).expect("lsp.d");
+        std::fs::write(
+            root.join(".coderadar.toml"),
+            r#"
+[resolution.lsp]
+servers = { python = "legacy-python", zig = "legacy-zls" }
+
+[resolution.lsp.plugins.zig]
+command = "inline-zls"
+aliases = ["zz"]
+
+[resolution.lsp.plugins.python]
+language_id = "py-inline"
+"#,
+        )
+        .expect("main config");
+        std::fs::write(
+            sidecars.join("zig.toml"),
+            r#"
+command = "sidecar-zls"
+extensions = ["zig"]
+language_id = "zig"
+root_markers = ["build.zig"]
+initialization_options = { enableBuild = true }
+settings = { zig = { a = 1 } }
+"#,
+        )
+        .expect("zig sidecar");
+        std::fs::write(
+            sidecars.join("python.toml"),
+            r#"
+command = "sidecar-python"
+aliases = ["py3"]
+"#,
+        )
+        .expect("python sidecar");
+
+        let loaded = load_root_config(root).expect("load root");
+        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        let lsp = &loaded.config.resolution.lsp;
+        assert_eq!(
+            lsp.servers.get("zig").map(String::as_str),
+            Some("legacy-zls")
+        );
+        assert_eq!(
+            lsp.servers.get("python").map(String::as_str),
+            Some("legacy-python")
+        );
+        let zig = lsp.plugins.get("zig").expect("zig plugin");
+        assert_eq!(zig.command.as_deref(), Some("inline-zls"));
+        assert_eq!(zig.extensions, Some(vec!["zig".to_string()]));
+        assert_eq!(zig.language_id.as_deref(), Some("zig"));
+        assert_eq!(zig.aliases, Some(vec!["zz".to_string()]));
+        assert_eq!(zig.root_markers, Some(vec!["build.zig".to_string()]));
+        assert_eq!(
+            zig.initialization_options,
+            Some(json!({"enableBuild": true}))
+        );
+        assert_eq!(zig.settings, Some(json!({"zig": {"a": 1}})));
+        assert_eq!(zig.origin.as_deref(), Some("inline"));
+        let python = lsp.plugins.get("python").expect("python plugin");
+        assert_eq!(python.command.as_deref(), Some("sidecar-python"));
+        assert_eq!(python.language_id.as_deref(), Some("py-inline"));
+        assert_eq!(python.aliases, Some(vec!["py3".to_string()]));
+        assert_eq!(python.origin.as_deref(), Some("inline"));
+
+        let python_route =
+            crate::lsp::resolve_route(lsp, "", Path::new("main.py")).expect("python route");
+        assert_eq!(python_route.config_key, "python");
+        assert_eq!(python_route.command, "sidecar-python");
+        assert_eq!(python_route.language_id, "py-inline");
+        let zig_route =
+            crate::lsp::resolve_route(lsp, "", Path::new("src/main.zig")).expect("zig route");
+        assert_eq!(zig_route.config_key, "zig");
+        assert_eq!(zig_route.command, "inline-zls");
+        assert_eq!(zig_route.language_id, "zig");
+
+        assert_eq!(
+            loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["command"],
+            json!("inline-zls")
+        );
+        assert!(loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]
+            .get("__origin")
+            .is_none());
+        let first_fingerprint = loaded.fingerprint;
+
+        std::fs::write(
+            sidecars.join("zig.toml"),
+            "command = \"changed-sidecar-zls\"\nextensions = [\"zig\"]\nroot_markers = [\"other.zig\"]\n",
+        )
+        .expect("update sidecar");
+        let changed = load_root_config(root).expect("reload root");
+        assert_ne!(changed.fingerprint, first_fingerprint);
+        assert_eq!(
+            changed.effective_json["resolution"]["lsp"]["plugins"]["zig"]["root_markers"],
+            json!(["other.zig"])
+        );
+        assert_eq!(
+            changed.effective_json["resolution"]["lsp"]["plugins"]["zig"]["command"],
+            json!("inline-zls")
+        );
+    }
+
+    #[test]
+    fn broken_lsp_sidecar_is_reported_as_config_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sidecars = dir.path().join("lsp.d");
+        std::fs::create_dir_all(&sidecars).expect("lsp.d");
+        std::fs::write(
+            dir.path().join(".coderadar.toml"),
+            "[watch]\ndebounce_ms = 123\n",
+        )
+        .expect("main config");
+        std::fs::write(sidecars.join("bad.toml"), "command = [\n").expect("bad sidecar");
+        let loaded = load_root_config(dir.path()).expect("load root");
+        let error = loaded.error.as_deref().unwrap_or_default();
+        assert!(error.contains("bad.toml"), "{error}");
+        assert_eq!(loaded.report_json["config_error"].as_str(), Some(error));
+        assert_eq!(loaded.config.watch.debounce_ms, 123);
     }
 
     #[test]

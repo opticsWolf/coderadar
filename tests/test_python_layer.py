@@ -101,6 +101,21 @@ class TestConfigLoading:
         assert cfg.servers["rust"] == "rust-analyzer"
         assert cfg.servers["c"] == "clangd"
         assert cfg.servers["cpp"] == "clangd"
+        assert cfg.plugins == {}
+        parsed = LSPConfig(plugins={
+            "zig": {
+                "command": "zls",
+                "extensions": ["zig"],
+                "aliases": ["z"],
+                "root_markers": ["build.zig"],
+                "initialization_options": {"enableBuild": True},
+            }
+        })
+        assert parsed.plugins["zig"].command == "zls"
+        assert parsed.plugins["zig"].extensions == ["zig"]
+        assert parsed.plugins["zig"].aliases == ["z"]
+        assert parsed.plugins["zig"].root_markers == ["build.zig"]
+        assert parsed.plugins["zig"].initialization_options == {"enableBuild": True}
 
     def test_embedding_config_dimensions(self):
         """Embedding config pins Gemma-2 512d, the one model both paths load.
