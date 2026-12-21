@@ -78,19 +78,22 @@ operations (`ingest-history`, `ingest-status`, `verify-history`, `archive`,
 
 ## Optional LSP
 
-`coderadar lsp status` is pure (never spawns a server): it lists configured
-servers, `active_servers`, `last_error`, and for clangd the resolved
-`compile_database` path/source or warning. `coderadar lsp doctor` additionally
-probes each configured binary for availability and version. `lsp definition`
+`coderadar lsp status` never spawns a server: it probes binaries on `PATH` and
+prints human-readable availability with install hints under missing servers
+(`--format json` for the full payload), `active_servers`, `last_error`, and
+for clangd the resolved `compile_database` path/source or warning plus the
+CMake/Meson hint. `coderadar lsp doctor` also probes versions. `lsp definition`
 and `lsp override` accept config keys, aliases (`py`, `rs`, `ts`, `tsx`, `js`,
 `jsx`, `c++`, `cxx`) or infer the language from the file extension when the
 language is blank; override rows use the row's `file` extension when
 `language` is omitted. Built-in server defaults cover Python, TypeScript/JS,
-Rust, Go, C and C++; see `INSTALL.md` for prerequisites. Extra languages are
-declarative TOML plugins under `[resolution.lsp.plugins.<id>]` or
-`lsp.d/<id>.toml` (command, extensions, language ID(s), aliases, root markers,
-initialization options/settings); `lsp status` reports plugin origins and
-duplicate extension/alias diagnostics.
+Rust, Go, C and C++; see `INSTALL.md` for prerequisites and verified versions.
+Extra languages are declarative TOML plugins under
+`[resolution.lsp.plugins.<id>]` or `lsp.d/<id>.toml` (command, extensions,
+language ID(s), aliases, root markers, initialization options/settings,
+`install_hint`, per-plugin `timeout_ms`, and `{workspace_root}` /
+`{workspace_cache_dir}` command placeholders); `lsp status` reports plugin
+origins and duplicate extension/alias diagnostics.
 
 ## Query language (essentials)
 

@@ -60,6 +60,8 @@ class LspPluginConfig(BaseModel):
     root_markers: list[str] | None = None
     initialization_options: Any = None
     settings: Any = None
+    install_hint: str | dict[str, str] | None = None
+    timeout_ms: int | None = None
     enabled: bool | None = None
 
 

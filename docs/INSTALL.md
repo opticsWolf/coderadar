@@ -130,7 +130,7 @@ tested matrix (`core_indexer/src/lsp.rs`, `core_indexer/tests/live_lsp.rs`):
 | rust-analyzer | 1.100.0 | `rust` → `rust-analyzer` |
 | TypeScript Language Server + TypeScript | 6.1.0 + 6.0.3 | `typescript` → `typescript-language-server --stdio` |
 | `clangd` | 22.1.1 | `c` / `cpp` → `clangd` |
-| `gopls` | built-in default, not in the live matrix | `go` → `gopls` |
+| `gopls` | 0.25.0 (Go 1.27.5) | `go` → `gopls` |
 
 `servers = { ... }` in `.coderadar.toml` replaces the built-in default map, so
 `coderadar lsp status` shows only the configured keys when a project config
@@ -139,15 +139,19 @@ sets `servers`. With no project override, `coderadar lsp status` lists
 
 ### LSP status, doctor and aliases
 
-`coderadar lsp status` never starts a server. It reports the configured
-servers, `active_servers`, `last_error`, and (when clangd is configured) the
-resolved `compile_database` or its warning. `coderadar lsp doctor` probes every
-configured command for availability and version (`servers` array) in addition
-to the status fields; use it to diagnose missing binaries. `lsp definition`
-and `lsp override` accept config keys or aliases (`py`, `rs`, `ts`, `tsx`,
-`js`, `jsx`, `c++`, `cxx`) and infer from the file extension when `language`
-is blank; override rows fall back to the row's `file` extension. A crashed
-server is respawned once on transport failure; idle eviction and typed
+`coderadar lsp status` never starts a server. It probes each configured
+command on `PATH` and reports availability, `install_hint` when missing,
+`active_servers`, `last_error`, and (when clangd is configured) the resolved
+`compile_database` or its warning and build hint. `coderadar lsp status` and
+`coderadar lsp doctor` print human-readable text by default (install hints
+appear directly beneath missing servers); pass `--format json` for the full
+payload. `lsp doctor` additionally probes versions for available binaries. The
+same structured payload (including `available` and `install_hint`) is exposed
+through MCP `coderadar_lsp_status` and Python `coderadar.lsp_status()`.
+`lsp definition` and `lsp override` accept config keys or aliases (`py`, `rs`,
+`ts`, `tsx`, `js`, `jsx`, `c++`, `cxx`) and infer from the file extension when
+`language` is blank; override rows fall back to the row's `file` extension. A
+crashed server is respawned once on transport failure; idle eviction and typed
 `Project` shutdown terminate the whole process tree.
 
 ### Declarative language plugins
@@ -165,6 +169,9 @@ aliases = ["z"]                  # CLI/MCP/API aliases
 root_markers = ["build.zig"]     # nearest ancestor root, else project root
 initialization_options = { enableBuild = true }
 settings = { zig = { enable_build_on_save = true } }
+install_hint = "install zls"     # string or OS table: windows/macos/linux/default
+timeout_ms = 20000               # optional per-plugin request/warming override
+# command = "zls --data {workspace_cache_dir} --root {workspace_root}"
 # language_ids = { zig = "zig" } # optional per-extension languageId
 # enabled = false                # disable a built-in or plugin
 ```
@@ -177,14 +184,47 @@ unknown keys create minimal command plugins) → `lsp.d/*.toml` → inline
 `[resolution.lsp.plugins.<id>]`. Reusing a built-in id such as `python`
 overrides it; a new id adds a language. `lsp status` lists each active plugin
 with its `origin` (`built-in`, `servers`, `lsp.d` or `inline`), command,
-extensions, aliases, language IDs and root markers, plus a `diagnostics` array
-when two ids claim the same extension or normalized alias. Disabled plugins
-are omitted from status and routing. `initialization_options` are sent in
-`initialize`; `settings` answer matching `workspace/configuration` sections.
+extensions, aliases, language IDs, root markers, effective `timeout_ms`,
+`available`, missing-only `install_hint`, plus a `diagnostics` array when two
+ids claim the same extension or normalized alias. Disabled plugins are omitted
+from status and routing. `initialization_options` are sent in `initialize`;
+`settings` answer matching `workspace/configuration` sections.
+`install_hint` may be a string or a table keyed by `windows`, `macos`, `linux`
+and `default`; built-ins ship install commands for Python, Rust,
+TypeScript/JS, Go and C/C++.
+
+Active plugin commands expand `{workspace_root}` (the canonical project root)
+and `{workspace_cache_dir}` (a deterministic writable directory under the OS
+cache root keyed by a hash of the canonical workspace path, outside the
+repository; created before spawn when referenced). Use these for servers such
+as `jdtls` that need per-workspace metadata (`jdtls -data
+{workspace_cache_dir}`) without a Rust-side hook. Per-plugin `timeout_ms`
+overrides the global `[resolution.lsp].timeout_ms` for both per-request
+timeouts and the derived warming budget (`max(timeout_ms * 4, 10_000 ms)`),
+letting slow-starting servers load without slowing fast ones.
+
 Declarative fields cover commands and routing; built-in Rust hooks (such as
 clangd compile-database discovery) remain internal. An on-demand server
 installer (`coderadar lsp install`) is intentionally deferred — CodeRadar
 performs no automatic downloads.
+
+### Go prerequisites
+
+`go` defaults to `gopls`. The live fixture (`go.mod`, two packages, function
+and interface-method calls) was verified with `gopls` 0.25.0 and Go 1.27.5:
+
+```bash
+go version
+go install golang.org/x/tools/gopls@latest
+gopls version
+coderadar lsp status --format json
+```
+
+Ensure `$(go env GOPATH)/bin` is on `PATH`. The live test covers cross-package
+and interface-method definitions plus a low-confidence call-edge override.
+`gopls` uses `gopls version` rather than `--version`, which `lsp doctor`
+handles. `GOFLAGS`, `GOWORK` and per-module toolchain settings may affect
+cold load time; use the per-plugin `timeout_ms` override for large modules.
 
 ### TypeScript / JavaScript prerequisites
 
@@ -240,7 +280,10 @@ command as `--compile-commands-dir=<dir>` so `build/`, `out/` and
 `cmake-build-*` databases are actually used. `lsp status` includes a
 `compile_database` object with `path`, `directory`, `source`
 (`explicit`/`workspace`/`build`/`out`/`cmake-build`) or a `warning` when none
-is found. Without a compile database, `clangd` still reads a nearby
+is found; the warning carries a `hint` with
+`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build` (or `meson setup build`)
+and the text CLI prints it under the warning. Without a compile database,
+`clangd` still reads a nearby
 `compile_flags.txt` (for example `-std=c11`, `-I.`, or `-x` / `c` to force C
 headers) or falls back to its defaults.
 

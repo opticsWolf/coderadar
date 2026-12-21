@@ -139,10 +139,37 @@ pub struct LspPluginConfig {
     pub root_markers: Option<Vec<String>>,
     pub initialization_options: Option<serde_json::Value>,
     pub settings: Option<serde_json::Value>,
+    /// Optional install guidance: one string or an OS-keyed table
+    /// (`windows`, `macos`, `linux`, `default`).
+    pub install_hint: Option<LspInstallHint>,
+    /// Optional per-plugin request timeout; also scales the warming budget.
+    pub timeout_ms: Option<u64>,
     pub enabled: Option<bool>,
     /// Internal origin marker (`lsp.d/foo.toml`); never serialized back.
     #[serde(rename = "__origin", skip_serializing)]
     pub origin: Option<String>,
+}
+
+/// `install_hint` accepts either a single command string or OS-keyed entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LspInstallHint {
+    Text(String),
+    Os(LspInstallHintMap),
+}
+
+/// OS-keyed install hints. `default` applies when the current OS has no entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspInstallHintMap {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux: Option<String>,
+    #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
+    pub default_hint: Option<String>,
 }
 impl Default for LSPConfig {
     fn default() -> Self {

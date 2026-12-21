@@ -83,6 +83,8 @@ def main():
             msg_id = message.get("id")
 
             if method == "initialize":
+                if mode == "hang-initialize":
+                    continue
                 if mode == "crash-on-initialize":
                     os._exit(4)
                 if mode == "handshake":

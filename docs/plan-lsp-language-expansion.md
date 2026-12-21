@@ -1,6 +1,6 @@
 # Plan — LSP language expansion (TypeScript, C/C++)
 
-Status: reviewed; decisions resolved. Phases 0–5 are implemented on branch
+Status: reviewed; decisions resolved. Phases 0–6 are implemented on branch
 `dev_lsp` (base v0.19.0 `88df2e7`).
 
 ## 1. What exists today
@@ -409,6 +409,65 @@ hardcoded `match` arms.
 
 ---
 
+### Phase 6 — Go verification, plugin ergonomics and install guidance
+
+Implemented: `install_hint` (string or OS-keyed map) on built-in and custom
+plugins with status/doctor rows carrying `available` and a missing-only
+`install_hint`; plugin `timeout_ms` overrides the global timeout/warming
+budget; plugin commands expand `{workspace_root}` and `{workspace_cache_dir}`
+(deterministic OS-cache path keyed by workspace hash); CLI text output prints
+install hints under missing servers, compile-database `hint`
+(`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build` / `meson setup build`),
+and Go (`gopls` 0.25.0 / Go 1.27.5) fixture, live test and CI install; docs
+record prerequisites and verified versions.
+
+Goal: close the Go verification loop and make third-party / heavy language
+servers declarative without adding language-specific Rust code.
+
+1. **Go (`gopls`) verification and CI.**
+   - Add a minimal Go fixture (`go.mod`, two packages, function and interface
+     method calls) under `core_indexer/tests/fixtures/lsp_live/go/`.
+   - Add an opt-in live test (`CODERADAR_LIVE_LSP_GO_COMMAND`) covering
+     `definition` and low-confidence edge override, using the existing cold-load
+     warming budget.
+   - Install Go + `gopls` (`go install golang.org/x/tools/gopls@latest`) in the
+     scheduled/pre-release live workflow on Linux and Windows, log
+     `gopls version`, and update the documented verified matrix and
+     prerequisites (`docs/INSTALL.md`).
+2. **Declarative plugin seams for heavy servers (for example `jdtls`).**
+   - Expand `{workspace_root}` and `{workspace_cache_dir}` placeholders in
+     plugin commands/args. `{workspace_cache_dir}` is a deterministic writable
+     directory under the OS cache root keyed by a hash of the canonical
+     workspace path, created before spawn when referenced; never inside the
+     repository.
+   - Add optional per-plugin `timeout_ms` overriding the global
+     `[resolution.lsp].timeout_ms` for both request timeout and the derived
+     warming/transient budget (`max(timeout_ms * 4, 10_000 ms)`). Built-ins keep
+     inheriting the global value when unset.
+   - Keep these generic/declarative; no `jdtls`-specific hook or live
+     `language/status` handling in this phase.
+3. **Install hints and lightweight diagnostics.**
+   - Add optional `install_hint` to the plugin schema as either a string or an
+     OS-keyed table (`windows`, `macos`, `linux`, `default`), with hints on all
+     built-in defaults (Python, Rust, TypeScript/JS, C/C++, Go) and overridable
+     by inline/sidecar plugins.
+   - Resolve OS hints with `cfg!(target_os = ...)` (no network or automatic
+     downloads). Keep binary availability probing PATH-only and side-effect
+     free.
+   - Include `available` and `install_hint` (populated only when unavailable)
+     in structured `lsp status`/`lsp doctor` rows so CLI, MCP and Python
+     callers receive the same payload. Human-readable CLI status/doctor output
+     prints the hint directly under each missing server; `--format json`
+     remains the full JSON.
+   - When `clangd` is configured but no compile database is discovered, add
+     and print a compile-database hint (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+     -B build` / `meson setup build`) alongside the existing warning.
+   - Update Python/Rust config mirrors, tests (OS-hint selection, missing vs
+     available hints, timeout override, placeholder expansion, CLI text) and
+     docs (`INSTALL.md`, `QUICKREF.md`, `README.md`, plan).
+
+---
+
 ## 4. Acceptance / verification matrix
 
 | Language | Tool pin | Fixture check | Edge override | PR CI | Live CI |
@@ -416,7 +475,7 @@ hardcoded `match` arms.
 | Python | Pyright 1.1.414 | CLI/MCP `lsp definition` on pair | low-confidence call → LSP target | fake-server tests | nightly + pre-release |
 | Rust | rust-analyzer 1.100.0 | Cargo fixture definition | low-confidence call → LSP target | fake-server tests | nightly + pre-release |
 | TypeScript | `typescript-language-server` 6.1.0 + TypeScript 6.0.3 (Node.js 22.22.2+) | `.ts`, `.tsx`, `.js`, `.jsx` definitions, mixed JS/TS and explicit `javascript` override | low-confidence call → LSP target | fake-server tests (incl. provisional import retry) | nightly + pre-release |
-| Go | `gopls` (built-in default only; not live-verified) | status lists `go` unless project `servers` overrides; routing unit test | — | routing/status tests | not scheduled |
+| Go | `gopls` 0.25.0 (Go 1.27.5) | `go` status + routing, `go.mod` fixture with cross-package and interface-method calls | call → definition | fake-server + routing/status tests | nightly + pre-release |
 | C | clangd 22.1.1 | `compile_commands.json` C fixture + override | call → definition | fake-server tests | nightly + pre-release |
 | C++ | clangd 22.1.1 (shared with C) | class method + `compile_flags.txt` fixture | call → definition | fake-server tests | nightly + pre-release |
 | Shared `.h` | clangd 22.1.1 | compile DB / compile flags / no-DB branch selection; no-DB route fallback in fake tests | — | routing/languageId tests | nightly + pre-release |
@@ -475,10 +534,10 @@ Exit criteria:
    hooks stay only for built-in servers with workspace quirks (starting with
    clangd compile-DB discovery). No `.so`/`.dll`/WASM or plugin code loading;
    an on-demand server installer is a deferred optional layer.
-7. **Go status:** `go = "gopls"` is already a built-in default and routes
-   `.go` files; `lsp status` reports it when no project `servers` override
-   replaces the defaults. It is not part of the live-verified matrix yet
-   (`gopls`/`go` are absent on the local machine).
+7. **Go status:** `go = "gopls"` is a built-in default and routes `.go`
+   files; `lsp status` reports it when no project `servers` override replaces
+   the defaults. Phase 6 adds the live fixture/test and CI `gopls` install
+   (verified locally with `gopls` 0.25.0 / Go 1.27.5).
 
 ## 6. Adopted scope adjustments
 

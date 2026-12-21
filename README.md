@@ -359,10 +359,14 @@ not assume the cwd is the project:
 > after the L1–L4 cascade; a definition hit overwrites the edge with LSP
 > provenance/confidence, while a missing server or failed lookup keeps the
 > original edge. Helper surfaces (`lsp status`, `lsp doctor`, `lsp definition`,
-> `lsp override`) share the same registry-driven routing table. Extra languages
-> can be added declaratively under `[resolution.lsp.plugins.<id>]` or
-> `lsp.d/<id>.toml` (TOML data only — no dynamic libraries or code loading;
-> built-in defaults stay preloaded specs).
+> `lsp override`) share the same registry-driven routing table; `lsp status`
+> reports `available` and missing-only `install_hint` (OS-specific hints for
+> built-ins) and human CLI output prints them under missing servers. Extra
+> languages can be added declaratively under
+> `[resolution.lsp.plugins.<id>]` or `lsp.d/<id>.toml` (TOML data only — no
+> dynamic libraries or code loading; built-in defaults stay preloaded specs),
+> with per-plugin `timeout_ms`, `install_hint`, and `{workspace_root}` /
+> `{workspace_cache_dir}` command placeholders.
 
 > **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1.** Compiler-grade
 > scope disambiguation is not required for MCP agent use cases.

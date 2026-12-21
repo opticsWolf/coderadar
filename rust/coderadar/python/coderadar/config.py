@@ -30,12 +30,27 @@ class SignatureConfig:
 
 
 @dataclass
+class LspPluginConfig:
+    command: str | None = None
+    extensions: list[str] | None = None
+    language_id: str | None = None
+    language_ids: dict[str, str] = field(default_factory=dict)
+    aliases: list[str] | None = None
+    root_markers: list[str] | None = None
+    initialization_options: Any = None
+    settings: Any = None
+    install_hint: str | dict[str, str] | None = None
+    timeout_ms: int | None = None
+    enabled: bool | None = None
+
+
+@dataclass
 class LSPConfig:
     enabled: bool = False
     timeout_ms: int = 5000
     override_threshold: float = 0.9
     servers: dict[str, str] = field(default_factory=dict)
-    plugins: dict[str, Any] = field(default_factory=dict)
+    plugins: dict[str, LspPluginConfig] = field(default_factory=dict)
 
 
 @dataclass
@@ -139,6 +154,11 @@ def _dump(value: Any) -> Any:
     return value
 
 
+def _lsp_plugin(raw: dict[str, Any]) -> LspPluginConfig:
+    fields = LspPluginConfig.__dataclass_fields__
+    return LspPluginConfig(**{key: value for key, value in raw.items() if key in fields})
+
+
 def _build(raw: dict[str, Any]) -> CodeRadarConfig:
     resolution = raw.get("resolution") or {}
     lsp = resolution.get("lsp") or {}
@@ -152,7 +172,10 @@ def _build(raw: dict[str, Any]) -> CodeRadarConfig:
                 timeout_ms=int(lsp.get("timeout_ms", 5000)),
                 override_threshold=float(lsp.get("override_threshold", 0.9)),
                 servers=dict(lsp.get("servers") or {}),
-                plugins=dict(lsp.get("plugins") or {}),
+                plugins={
+                    str(key): _lsp_plugin(dict(value or {}))
+                    for key, value in (lsp.get("plugins") or {}).items()
+                },
             )
         ),
         embedding=EmbeddingConfig(**(raw.get("embedding") or {})),
@@ -190,7 +213,7 @@ def activate_config(project_root: str = ".") -> ActivatedConfig:
 
 __all__ = [
     "ActivatedConfig", "CodeRadarConfig", "DatabaseConfig", "EmbeddingConfig",
-    "ImportGraphConfig", "LSPConfig", "MutationConfig", "ProjectConfig",
+    "ImportGraphConfig", "LSPConfig", "LspPluginConfig", "MutationConfig", "ProjectConfig",
     "QueryConfig", "ResolutionConfig", "RetentionConfig", "SignatureConfig",
     "WatchConfig", "activate_config", "load_config",
 ]

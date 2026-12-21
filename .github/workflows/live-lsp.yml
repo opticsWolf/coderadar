@@ -35,6 +35,12 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
       - name: Install language servers (ubuntu)
         if: runner.os == 'Linux'
         shell: bash
@@ -43,6 +49,8 @@ jobs:
           echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
           rustup component add rust-analyzer
+          go install golang.org/x/tools/gopls@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Install language servers (windows)
         if: runner.os == 'Windows'
@@ -52,6 +60,8 @@ jobs:
           echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
           rustup component add rust-analyzer
+          go install golang.org/x/tools/gopls@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Report installed language server versions
         shell: bash
@@ -61,6 +71,8 @@ jobs:
           typescript-language-server --version || true
           tsc --version || true
           clangd --version || true
+          go version || true
+          gopls version || true
 
       - name: Build live LSP test
         run: cargo test -p core_indexer --test live_lsp --no-run

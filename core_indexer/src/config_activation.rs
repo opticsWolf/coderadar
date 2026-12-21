@@ -903,6 +903,8 @@ const LSP_PLUGIN_SCHEMA: &[(&str, Schema)] = &[
     ("root_markers", Schema::Leaf),
     ("initialization_options", Schema::Leaf),
     ("settings", Schema::Leaf),
+    ("install_hint", Schema::Leaf),
+    ("timeout_ms", Schema::Leaf),
     ("enabled", Schema::Leaf),
     ("__origin", Schema::Leaf),
 ];
@@ -1464,6 +1466,8 @@ language_id = "zig"
 root_markers = ["build.zig"]
 initialization_options = { enableBuild = true }
 settings = { zig = { a = 1 } }
+install_hint = { windows = "winget install zig", default = "install zls" }
+timeout_ms = 20000
 "#,
         )
         .expect("zig sidecar");
@@ -1498,6 +1502,16 @@ aliases = ["py3"]
             Some(json!({"enableBuild": true}))
         );
         assert_eq!(zig.settings, Some(json!({"zig": {"a": 1}})));
+        assert_eq!(
+            zig.install_hint,
+            Some(graph::LspInstallHint::Os(graph::LspInstallHintMap {
+                windows: Some("winget install zig".to_string()),
+                macos: None,
+                linux: None,
+                default_hint: Some("install zls".to_string()),
+            }))
+        );
+        assert_eq!(zig.timeout_ms, Some(20000));
         assert_eq!(zig.origin.as_deref(), Some("inline"));
         let python = lsp.plugins.get("python").expect("python plugin");
         assert_eq!(python.command.as_deref(), Some("sidecar-python"));
@@ -1519,6 +1533,23 @@ aliases = ["py3"]
         assert_eq!(
             loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["command"],
             json!("inline-zls")
+        );
+        assert_eq!(
+            loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["install_hint"]["windows"],
+            json!("winget install zig")
+        );
+        assert_eq!(
+            loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["install_hint"]["default"],
+            json!("install zls")
+        );
+        assert!(
+            loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["install_hint"]
+                .get("macos")
+                .is_none()
+        );
+        assert_eq!(
+            loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]["timeout_ms"],
+            json!(20000)
         );
         assert!(loaded.effective_json["resolution"]["lsp"]["plugins"]["zig"]
             .get("__origin")

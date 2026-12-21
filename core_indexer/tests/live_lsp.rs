@@ -7,6 +7,7 @@
 //!
 //! - `CODERADAR_LIVE_LSP_PYTHON_COMMAND`
 //! - `CODERADAR_LIVE_LSP_RUST_COMMAND`
+//! - `CODERADAR_LIVE_LSP_GO_COMMAND`
 //! - `CODERADAR_LIVE_LSP_TYPESCRIPT_COMMAND`
 //! - `CODERADAR_LIVE_LSP_C_COMMAND`
 //! - `CODERADAR_LIVE_LSP_CPP_COMMAND`
@@ -366,6 +367,33 @@ fn live_rust_definition() {
     let (_dir, workspace) = temp_fixture("rust");
     let location = definition("rust", &workspace, "src/main.rs", "greet(");
     assert_targets(&location, &["lib.rs"], "rust");
+}
+
+#[test]
+fn live_go_definition_and_edge_override() {
+    let Some(_guard) = live_guard() else {
+        return;
+    };
+    let Some(command) = server_command("CODERADAR_LIVE_LSP_GO_COMMAND", "gopls") else {
+        eprintln!("SKIP live Go LSP: gopls is not on PATH");
+        return;
+    };
+    report_version("go", "gopls", &["version"]);
+    eprintln!("LIVE LSP go command: {command}");
+    configure(json!({"go": command}));
+    let (_dir, workspace) = temp_fixture("go");
+
+    let location = definition("go", &workspace, "main.go", "Add(1, 2)");
+    assert_targets(&location, &["math/math.go"], "go cross-package");
+    let method = definition("go", &workspace, "main.go", "Add(3, 4)");
+    assert_targets(&method, &["math/math.go"], "go interface method");
+    assert_edge_override(
+        &workspace,
+        "go",
+        "main.go",
+        "Add(1, 2)",
+        &["/math/math.go#"],
+    );
 }
 
 #[test]

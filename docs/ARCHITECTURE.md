@@ -435,7 +435,9 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   configuration sections as described in `docs/INSTALL.md`. `[resolution.lsp]`
   is read by the optional LSP override pass and its status/doctor/definition
   helpers; its declarative `plugins` table (plus `lsp.d/*.toml` sidecars) feeds
-  one registry shared with built-in server specs. `retention` archive actions
+  one registry shared with built-in server specs, including OS-keyed
+  `install_hint`, per-plugin `timeout_ms` and workspace-root/cache command
+  placeholders. `retention` archive actions
   no longer have a runtime effect after the 0.17 store removal.
 
 Environment knobs and install/build matrix are documented in

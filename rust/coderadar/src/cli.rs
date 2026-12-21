@@ -718,7 +718,13 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
         }
         "lsp" => {
             let value = core_indexer::api::lsp_cli(tail, &project.to_string_lossy())?;
-            println!("{}", pretty(&value)?);
+            let format = external_format(tail)?;
+            let subcommand = tail.first().map(String::as_str).unwrap_or("");
+            if format == "text" && matches!(subcommand, "status" | "doctor") {
+                print!("{}", core_indexer::lsp::render_cli_text(subcommand, &value));
+            } else {
+                println!("{}", pretty(&value)?);
+            }
         }
         "context" => {
             ensure_loaded(project)?;

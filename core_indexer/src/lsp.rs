@@ -455,6 +455,43 @@ fn hint_token(hint: &str) -> Option<String> {
     Some(lower)
 }
 
+fn install_hint_text(text: &str) -> crate::graph::LspInstallHint {
+    crate::graph::LspInstallHint::Text(text.to_string())
+}
+
+fn install_hint_os(
+    windows: &str,
+    macos: &str,
+    linux: &str,
+    default: &str,
+) -> crate::graph::LspInstallHint {
+    crate::graph::LspInstallHint::Os(crate::graph::LspInstallHintMap {
+        windows: Some(windows.to_string()),
+        macos: Some(macos.to_string()),
+        linux: Some(linux.to_string()),
+        default_hint: Some(default.to_string()),
+    })
+}
+
+fn resolve_install_hint(hint: &crate::graph::LspInstallHint) -> Option<String> {
+    use crate::graph::LspInstallHint;
+    let selected = match hint {
+        LspInstallHint::Text(text) => Some(text.clone()),
+        LspInstallHint::Os(map) => {
+            let platform = if cfg!(target_os = "windows") {
+                map.windows.as_ref()
+            } else if cfg!(target_os = "macos") {
+                map.macos.as_ref()
+            } else {
+                map.linux.as_ref()
+            };
+            platform.or(map.default_hint.as_ref()).cloned()
+        }
+    }?;
+    let trimmed = selected.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::LspPluginConfig> {
     use crate::graph::LspPluginConfig;
     let mut specs = std::collections::BTreeMap::new();
@@ -463,7 +500,8 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
                    extensions: &[&str],
                    language_id: &str,
                    aliases: &[&str],
-                   language_ids: &[(&str, &str)]| {
+                   language_ids: &[(&str, &str)],
+                   install_hint: crate::graph::LspInstallHint| {
         let mut map = std::collections::BTreeMap::new();
         for (token, lang) in language_ids {
             map.insert((*token).to_string(), (*lang).to_string());
@@ -476,6 +514,7 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
                 language_id: Some(language_id.to_string()),
                 language_ids: map,
                 aliases: Some(aliases.iter().map(|alias| (*alias).to_string()).collect()),
+                install_hint: Some(install_hint),
                 ..Default::default()
             },
         );
@@ -487,8 +526,17 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
         "python",
         &["py", "pyi", "python3"],
         &[],
+        install_hint_text("npm install -g pyright (or: python -m pip install pyright)"),
     );
-    add("rust", "rust-analyzer", &["rs"], "rust", &["rs"], &[]);
+    add(
+        "rust",
+        "rust-analyzer",
+        &["rs"],
+        "rust",
+        &["rs"],
+        &[],
+        install_hint_text("rustup component add rust-analyzer"),
+    );
     add(
         "typescript",
         "typescript-language-server --stdio",
@@ -507,6 +555,7 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
             ("jsx", "javascriptreact"),
             ("javascriptreact", "javascriptreact"),
         ],
+        install_hint_text("npm install -g typescript typescript-language-server"),
     );
     add(
         "javascript",
@@ -522,9 +571,24 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
             ("jsx", "javascriptreact"),
             ("javascriptreact", "javascriptreact"),
         ],
+        install_hint_text("npm install -g typescript typescript-language-server"),
     );
-    add("go", "gopls", &["go"], "go", &["golang"], &[]);
-    add("c", "clangd", &["c"], "c", &[], &[]);
+    add(
+        "go",
+        "gopls",
+        &["go"],
+        "go",
+        &["golang"],
+        &[],
+        install_hint_text("go install golang.org/x/tools/gopls@latest"),
+    );
+    let clangd_hint = install_hint_os(
+        "winget install LLVM.LLVM",
+        "brew install llvm",
+        "sudo apt install clangd",
+        "install clangd (LLVM)",
+    );
+    add("c", "clangd", &["c"], "c", &[], &[], clangd_hint.clone());
     add(
         "cpp",
         "clangd",
@@ -532,6 +596,7 @@ fn builtin_plugin_specs() -> std::collections::BTreeMap<String, crate::graph::Ls
         "cpp",
         &["c++", "cxx", "cc"],
         &[],
+        clangd_hint,
     );
     // Optional built-in families (headers and JS fallback) keep their
     // established routing rules in the resolver below.
@@ -566,6 +631,12 @@ fn merge_plugin_config(
     if overlay.settings.is_some() {
         base.settings = overlay.settings.clone();
     }
+    if overlay.install_hint.is_some() {
+        base.install_hint = overlay.install_hint.clone();
+    }
+    if overlay.timeout_ms.is_some() {
+        base.timeout_ms = overlay.timeout_ms;
+    }
     if overlay.enabled.is_some() {
         base.enabled = overlay.enabled;
     }
@@ -596,6 +667,8 @@ struct RegisteredPlugin {
     root_markers: Vec<String>,
     initialization_options: Option<Value>,
     settings: Option<Value>,
+    install_hint: Option<String>,
+    timeout_ms: Option<u64>,
     origin: String,
 }
 
@@ -738,6 +811,8 @@ impl LspRegistry {
             } else {
                 origin
             };
+            let install_hint = spec.install_hint.as_ref().and_then(resolve_install_hint);
+            let timeout_ms = spec.timeout_ms;
             let plugin = RegisteredPlugin {
                 id: id.clone(),
                 command: spec.command.unwrap_or_default(),
@@ -748,6 +823,8 @@ impl LspRegistry {
                 root_markers: spec.root_markers.unwrap_or_default(),
                 initialization_options: spec.initialization_options,
                 settings: spec.settings,
+                install_hint,
+                timeout_ms,
                 origin,
             };
             let lower_id = id.to_ascii_lowercase();
@@ -1269,10 +1346,14 @@ impl Pools {
             return Ok(None);
         };
         let plugin = registry.plugins.get(&route.config_key);
-        let command = effective_server_command(&route, workspace);
+        let command = resolved_server_command(&route, workspace, true);
+        let timeout_ms = plugin
+            .and_then(|plugin| plugin.timeout_ms)
+            .unwrap_or(cfg.timeout_ms)
+            .max(1);
         // A zero timeout would make every request fail immediately rather than
         // block forever, so keep it at one millisecond.
-        let timeout = Duration::from_millis(cfg.timeout_ms.max(1));
+        let timeout = Duration::from_millis(timeout_ms);
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -1299,7 +1380,7 @@ impl Pools {
         if let Some(value) = self.cache_get(&cache_key, cfg.result_ttl_s, now) {
             return Ok(Some(value));
         }
-        let budget = Duration::from_millis(cfg.timeout_ms.saturating_mul(4).max(10_000));
+        let budget = Duration::from_millis(timeout_ms.saturating_mul(4).max(10_000));
         let server_root = plugin
             .map(|plugin| resolve_plugin_root(workspace, &absolute, &plugin.root_markers))
             .unwrap_or_else(|| workspace.to_path_buf());
@@ -1371,7 +1452,7 @@ impl Pools {
         let Some(route) = resolve_route(cfg, "", path) else {
             return;
         };
-        let command = effective_server_command(&route, workspace);
+        let command = resolved_server_command(&route, workspace, false);
         let workspace_key = crate::engine::root_key(workspace);
         let key = format!("{workspace_key}\n{command}");
         let slot = {
@@ -1755,6 +1836,84 @@ fn find_compile_database(
     )
 }
 
+const COMPILE_DATABASE_HINT: &str =
+    "cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build (or `meson setup build`)";
+
+fn canonical_workspace_path(workspace: &Path) -> PathBuf {
+    crate::fs::strip_verbatim_prefix(
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+    )
+}
+
+/// Deterministic writable cache directory outside the repository, keyed by a
+/// hash of the canonical workspace path.
+fn workspace_cache_dir(workspace: &Path) -> PathBuf {
+    let root = canonical_workspace_path(workspace);
+    let hash = crate::git_graph::blake3_hex(root.to_string_lossy().as_bytes());
+    let leaf = format!("lsp-{}", &hash[..16]);
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library").join("Caches"))
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .unwrap_or_else(std::env::temp_dir)
+    };
+    base.join("coderadar").join("lsp").join(leaf)
+}
+
+/// Expand `{workspace_root}` and `{workspace_cache_dir}` placeholders. Pure
+/// unless `create_cache` is requested for a spawn.
+fn expand_plugin_command(command: &str, workspace: &Path, create_cache: bool) -> String {
+    let has_root = command.contains("{workspace_root}");
+    let has_cache = command.contains("{workspace_cache_dir}");
+    if !has_root && !has_cache {
+        return command.to_string();
+    }
+    let mut expanded = command.to_string();
+    if has_root {
+        expanded = expanded.replace(
+            "{workspace_root}",
+            &canonical_workspace_path(workspace).to_string_lossy(),
+        );
+    }
+    if has_cache {
+        let cache = workspace_cache_dir(workspace);
+        if create_cache {
+            let _ = std::fs::create_dir_all(&cache);
+        }
+        expanded = expanded.replace("{workspace_cache_dir}", &cache.to_string_lossy());
+    }
+    expanded
+}
+
+fn resolved_server_command(route: &LspRoute, workspace: &Path, create_cache: bool) -> String {
+    let command = expand_plugin_command(&route.command, workspace, create_cache);
+    let expanded_route = LspRoute {
+        command,
+        ..route.clone()
+    };
+    effective_server_command(&expanded_route, workspace)
+}
+
+fn plugin_program(plugin: &RegisteredPlugin, workspace: &Path) -> Option<String> {
+    let command = expand_plugin_command(&plugin.command, workspace, false);
+    command_tokens(&command).into_iter().next()
+}
+
+fn plugin_availability(plugin: &RegisteredPlugin, workspace: &Path) -> (Option<String>, bool) {
+    let program = plugin_program(plugin, workspace);
+    let available = program.as_deref().is_some_and(executable_available);
+    (program, available)
+}
+
 #[cfg(windows)]
 fn quote_command_argument(value: &str) -> String {
     format!("\"{value}\"")
@@ -1904,6 +2063,16 @@ fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
         .plugins
         .iter()
         .map(|(id, plugin)| {
+            let (_, available) = plugin_availability(plugin, workspace);
+            let install_hint = if available {
+                Value::Null
+            } else {
+                plugin
+                    .install_hint
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            };
             json!({
                 "language": id,
                 "id": id,
@@ -1915,6 +2084,9 @@ fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
                 "language_id": plugin.language_id,
                 "language_ids": plugin.language_ids,
                 "root_markers": plugin.root_markers,
+                "timeout_ms": plugin.timeout_ms.unwrap_or(cfg.timeout_ms),
+                "available": available,
+                "install_hint": install_hint,
             })
         })
         .collect();
@@ -1944,6 +2116,7 @@ fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
                 "directory": Value::Null,
                 "source": Value::Null,
                 "warning": warning,
+                "hint": COMPILE_DATABASE_HINT,
             }),
         };
         status["compile_database"] = compile_database;
@@ -2016,12 +2189,20 @@ fn doctor_for(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) ->
         .plugins
         .iter()
         .map(|(id, plugin)| {
-            let program = command_tokens(&plugin.command).into_iter().next();
-            let available = program.as_deref().is_some_and(executable_available);
+            let (program, available) = plugin_availability(plugin, workspace);
             let version = if available {
                 program.as_deref().and_then(probe_server_version)
             } else {
                 None
+            };
+            let install_hint = if available {
+                Value::Null
+            } else {
+                plugin
+                    .install_hint
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
             };
             json!({
                 "language": id,
@@ -2031,7 +2212,9 @@ fn doctor_for(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) ->
                 "extensions": plugin.extensions,
                 "aliases": plugin.aliases,
                 "root_markers": plugin.root_markers,
+                "timeout_ms": plugin.timeout_ms.unwrap_or(cfg.timeout_ms),
                 "available": available,
+                "install_hint": install_hint,
                 "version": version,
             })
         })
@@ -2232,6 +2415,85 @@ pub fn cli(args: &[String], workspace: &std::path::Path) -> Result<Value, String
                 .to_string(),
         ),
     }
+}
+
+/// Human-readable text for `coderadar lsp status` / `coderadar lsp doctor`.
+pub fn render_cli_text(_command: &str, value: &Value) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "LSP enabled: {}\n",
+        value
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    ));
+    if let Some(active) = value.get("active_servers").and_then(Value::as_u64) {
+        out.push_str(&format!("Active servers: {active}\n"));
+    }
+    if let Some(error) = value.get("last_error").and_then(Value::as_str) {
+        out.push_str(&format!("Last error: {error}\n"));
+    }
+    let rows = value
+        .get("languages")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("servers").and_then(Value::as_array));
+    if let Some(rows) = rows {
+        out.push_str("Servers:\n");
+        for row in rows {
+            let id = row
+                .get("id")
+                .or_else(|| row.get("language"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let origin = row.get("origin").and_then(Value::as_str).unwrap_or("?");
+            let available = row
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = if available { "available" } else { "missing" };
+            let command_line = row.get("command").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!("  {id} [{state}] ({origin}) {command_line}\n"));
+            if !available {
+                if let Some(hint) = row.get("install_hint").and_then(Value::as_str) {
+                    out.push_str(&format!("    install: {hint}\n"));
+                }
+            }
+            if let Some(version) = row.get("version").and_then(Value::as_str) {
+                out.push_str(&format!("    version: {version}\n"));
+            }
+            if let Some(timeout) = row.get("timeout_ms").and_then(Value::as_u64) {
+                out.push_str(&format!("    timeout_ms: {timeout}\n"));
+            }
+        }
+    }
+    if let Some(database) = value.get("compile_database") {
+        if let Some(path) = database.get("path").and_then(Value::as_str) {
+            let source = database
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            out.push_str(&format!("Compile database: {path} (source: {source})\n"));
+        }
+        if let Some(warning) = database.get("warning").and_then(Value::as_str) {
+            out.push_str(&format!("Compile database warning: {warning}\n"));
+            if let Some(hint) = database.get("hint").and_then(Value::as_str) {
+                out.push_str(&format!("  hint: {hint}\n"));
+            }
+        }
+    }
+    if let Some(diagnostics) = value
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty())
+    {
+        out.push_str("Diagnostics:\n");
+        for row in diagnostics {
+            if let Some(text) = row.as_str() {
+                out.push_str(&format!("  - {text}\n"));
+            }
+        }
+    }
+    out
 }
 
 /// Parse the MCP `coderadar_lsp_definition` arguments.
@@ -2439,7 +2701,9 @@ mod tests {
 
     #[test]
     fn status_reports_defaults_without_spawning() {
-        let value = status();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pools = Pools::default();
+        let value = status_with_pools(&crate::graph::LSPConfig::default(), dir.path(), &pools);
         assert_eq!(value["enabled"], false);
         let languages = value["languages"]
             .as_array()
@@ -2657,6 +2921,15 @@ mod tests {
         assert!(warning["compile_database"]["warning"]
             .as_str()
             .is_some_and(|text| text.contains("no compile_commands.json")));
+        assert_eq!(
+            warning["compile_database"]["hint"],
+            json!(COMPILE_DATABASE_HINT)
+        );
+        assert!(
+            warning["compile_database"]["hint"].as_str().is_some_and(
+                |text| text.contains("cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build")
+            )
+        );
 
         std::fs::create_dir_all(workspace.join("out")).expect("out dir");
         std::fs::write(workspace.join("out/compile_commands.json"), "[]").expect("out database");
@@ -3593,6 +3866,8 @@ mod tests {
                 root_markers: Some(vec!["build.zig".to_string()]),
                 initialization_options: Some(json!({"enableBuild": true})),
                 settings: Some(json!({"a": {"mode": "fast"}, "b": [1, 2]})),
+                install_hint: None,
+                timeout_ms: None,
                 enabled: None,
                 origin: Some("inline".to_string()),
             },
@@ -3766,5 +4041,291 @@ mod tests {
         assert_eq!(origin("rust"), Some("built-in"));
         assert_eq!(origin("custom"), Some("servers"));
         assert_eq!(origin("python"), Some("inline"));
+    }
+
+    #[test]
+    fn builtin_install_hints_are_os_specific_and_resolved() {
+        let specs = builtin_plugin_specs();
+        let go = specs
+            .get("go")
+            .and_then(|plugin| plugin.install_hint.as_ref())
+            .expect("go install hint");
+        assert_eq!(
+            resolve_install_hint(go).as_deref(),
+            Some("go install golang.org/x/tools/gopls@latest")
+        );
+        let c = specs
+            .get("c")
+            .and_then(|plugin| plugin.install_hint.as_ref())
+            .expect("c install hint");
+        let expected = if cfg!(target_os = "windows") {
+            "winget install LLVM.LLVM"
+        } else if cfg!(target_os = "macos") {
+            "brew install llvm"
+        } else {
+            "sudo apt install clangd"
+        };
+        assert_eq!(resolve_install_hint(c).as_deref(), Some(expected));
+        let default_only = crate::graph::LspInstallHint::Os(crate::graph::LspInstallHintMap {
+            windows: None,
+            macos: None,
+            linux: None,
+            default_hint: Some("install server".to_string()),
+        });
+        assert_eq!(
+            resolve_install_hint(&default_only).as_deref(),
+            Some("install server")
+        );
+    }
+
+    #[test]
+    fn plugin_install_hints_attach_only_to_missing_servers() {
+        let mut plugins = std::collections::BTreeMap::new();
+        plugins.insert(
+            "missing_text".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some("definitely-missing-coderadar-zls".to_string()),
+                extensions: Some(vec!["zig".to_string()]),
+                language_id: Some("zig".to_string()),
+                install_hint: Some(crate::graph::LspInstallHint::Text(
+                    "install zls".to_string(),
+                )),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        plugins.insert(
+            "missing_os".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some("definitely-missing-coderadar-zed".to_string()),
+                extensions: Some(vec!["zed".to_string()]),
+                language_id: Some("zed".to_string()),
+                install_hint: Some(crate::graph::LspInstallHint::Os(
+                    crate::graph::LspInstallHintMap {
+                        windows: Some("win install".to_string()),
+                        macos: Some("mac install".to_string()),
+                        linux: Some("linux install".to_string()),
+                        default_hint: Some("default install".to_string()),
+                    },
+                )),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        plugins.insert(
+            "available".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some(python_executable().to_string()),
+                extensions: Some(vec!["avail".to_string()]),
+                language_id: Some("avail".to_string()),
+                install_hint: Some(crate::graph::LspInstallHint::Text(
+                    "should not appear".to_string(),
+                )),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        let cfg = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 300,
+            idle_timeout_s: 600,
+            timeout_ms: 5000,
+            override_threshold: 0.90,
+            servers: std::collections::BTreeMap::new(),
+            plugins,
+        };
+        let expected_os = if cfg!(target_os = "windows") {
+            "win install"
+        } else if cfg!(target_os = "macos") {
+            "mac install"
+        } else {
+            "linux install"
+        };
+        let status = status_for(&cfg, Path::new("."));
+        let row = |rows: &Value, id: &str| {
+            rows.as_array()
+                .expect("rows")
+                .iter()
+                .find(|row| row["language"] == id)
+                .unwrap_or_else(|| panic!("missing row {id}"))
+                .clone()
+        };
+        let missing_text = row(&status["languages"], "missing_text");
+        assert_eq!(missing_text["available"], false, "{missing_text}");
+        assert_eq!(
+            missing_text["install_hint"], "install zls",
+            "{missing_text}"
+        );
+        let missing_os = row(&status["languages"], "missing_os");
+        assert_eq!(missing_os["available"], false, "{missing_os}");
+        assert_eq!(missing_os["install_hint"], expected_os, "{missing_os}");
+        let available = row(&status["languages"], "available");
+        assert_eq!(available["available"], true, "{available}");
+        assert_eq!(available["install_hint"], Value::Null, "{available}");
+
+        let report = doctor_for(&cfg, Path::new("."), &Pools::default());
+        let doctor_missing = row(&report["servers"], "missing_text");
+        assert_eq!(doctor_missing["install_hint"], "install zls");
+        let doctor_available = row(&report["servers"], "available");
+        assert_eq!(doctor_available["install_hint"], Value::Null);
+    }
+
+    #[test]
+    fn plugin_timeout_override_applies_to_initialization_and_warming_budget() {
+        let fixture = FakeFixture::new("hang-initialize");
+        let mut cfg = fixture.config(300, 60, 5000);
+        cfg.plugins.insert(
+            "python".to_string(),
+            crate::graph::LspPluginConfig {
+                timeout_ms: Some(80),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        let status = status_for(&cfg, &fixture.workspace);
+        let python = status["languages"]
+            .as_array()
+            .expect("languages")
+            .iter()
+            .find(|row| row["language"] == "python")
+            .expect("python row");
+        assert_eq!(python["timeout_ms"], 80, "{python}");
+
+        let pools = Pools::default();
+        let started = Instant::now();
+        let error = pools
+            .definition(
+                &cfg,
+                "python",
+                &fixture.workspace,
+                Path::new("main.py"),
+                0,
+                0,
+            )
+            .expect_err("hanging initialize must time out");
+        assert!(error.contains("timed out after 80ms"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "plugin timeout should fail fast, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pools.active_servers(), 0);
+    }
+
+    #[test]
+    fn plugin_command_placeholders_expand_and_create_workspace_cache_dir() {
+        let fixture = FakeFixture::new("location");
+        let workspace = fixture.workspace.clone();
+        let cache = workspace_cache_dir(&workspace);
+        let expanded = expand_plugin_command(
+            "server --root={workspace_root} --data={workspace_cache_dir}",
+            &workspace,
+            false,
+        );
+        assert!(expanded.contains(
+            &canonical_workspace_path(&workspace)
+                .to_string_lossy()
+                .to_string()
+        ));
+        assert!(expanded.contains(&cache.to_string_lossy().to_string()));
+
+        let template = format!(
+            "{} {} --mode location --log \"{{workspace_cache_dir}}/plugin-log.jsonl\"",
+            python_executable(),
+            shell_quote(&fake_server_script().to_string_lossy())
+        );
+        let mut plugins = std::collections::BTreeMap::new();
+        plugins.insert(
+            "zig".to_string(),
+            crate::graph::LspPluginConfig {
+                command: Some(template),
+                extensions: Some(vec!["zig".to_string()]),
+                language_id: Some("zig".to_string()),
+                origin: Some("inline".to_string()),
+                ..Default::default()
+            },
+        );
+        let cfg = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 0,
+            idle_timeout_s: 60,
+            timeout_ms: 2000,
+            override_threshold: 0.90,
+            servers: std::collections::BTreeMap::new(),
+            plugins,
+        };
+        let pools = Pools::default();
+        let location = pools
+            .definition(&cfg, "zig", &workspace, Path::new("main.py"), 0, 0)
+            .expect("placeholder plugin definition")
+            .expect("location");
+        assert_eq!(location["range"]["start"]["line"], 10);
+        pools.evict_all();
+        assert!(
+            cache.is_dir(),
+            "workspace_cache_dir should be created before spawn: {}",
+            cache.display()
+        );
+        let log = cache.join("plugin-log.jsonl");
+        let entries = wait_for_log(&log, "placeholder plugin definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 1
+        });
+        assert_eq!(methods(&entries, "textDocument/definition").len(), 1);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn cli_text_prints_install_hint_under_missing_server_and_compile_db_hint() {
+        let value = json!({
+            "enabled": true,
+            "languages": [
+                {
+                    "id": "go",
+                    "language": "go",
+                    "origin": "built-in",
+                    "command": "gopls",
+                    "available": false,
+                    "install_hint": "go install golang.org/x/tools/gopls@latest",
+                    "timeout_ms": 5000,
+                },
+                {
+                    "id": "python",
+                    "language": "python",
+                    "origin": "built-in",
+                    "command": "pyright-langserver --stdio",
+                    "available": true,
+                    "install_hint": null,
+                    "timeout_ms": 5000,
+                }
+            ],
+            "compile_database": {
+                "path": null,
+                "directory": null,
+                "source": null,
+                "warning": "no compile_commands.json found",
+                "hint": COMPILE_DATABASE_HINT,
+            },
+            "diagnostics": ["LSP plugins `a` and `b` both claim extension `x`"],
+        });
+        let text = render_cli_text("status", &value);
+        let lines: Vec<&str> = text.lines().collect();
+        let go_line = lines
+            .iter()
+            .position(|line| line.contains("go [missing]"))
+            .expect("go line");
+        assert!(
+            lines[go_line + 1].contains("install: go install golang.org/x/tools/gopls@latest"),
+            "{text}"
+        );
+        let python_line = lines
+            .iter()
+            .position(|line| line.contains("python [available]"))
+            .expect("python line");
+        assert!(!lines[python_line + 1].contains("install:"), "{text}");
+        assert!(
+            text.contains("cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build"),
+            "{text}"
+        );
+        assert!(text.contains("both claim extension `x`"), "{text}");
     }
 }

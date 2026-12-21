@@ -109,6 +109,8 @@ class TestConfigLoading:
                 "aliases": ["z"],
                 "root_markers": ["build.zig"],
                 "initialization_options": {"enableBuild": True},
+                "install_hint": {"windows": "winget install zig", "default": "install zls"},
+                "timeout_ms": 20000,
             }
         })
         assert parsed.plugins["zig"].command == "zls"
@@ -116,6 +118,11 @@ class TestConfigLoading:
         assert parsed.plugins["zig"].aliases == ["z"]
         assert parsed.plugins["zig"].root_markers == ["build.zig"]
         assert parsed.plugins["zig"].initialization_options == {"enableBuild": True}
+        assert parsed.plugins["zig"].install_hint == {
+            "windows": "winget install zig",
+            "default": "install zls",
+        }
+        assert parsed.plugins["zig"].timeout_ms == 20000
 
     def test_embedding_config_dimensions(self):
         """Embedding config pins Gemma-2 512d, the one model both paths load.
