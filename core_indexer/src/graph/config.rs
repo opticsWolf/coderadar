@@ -112,7 +112,7 @@ impl Default for ResolutionConfig {
 
 /// `[resolution.lsp]`. Read by the pure-Rust LSP client and the low-confidence
 /// edge-override seam.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LSPConfig {
     pub enabled: bool,
     pub result_ttl_s: u64,

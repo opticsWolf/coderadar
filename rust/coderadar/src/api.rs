@@ -12,7 +12,7 @@
 //! under a per-root write permit.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use core_indexer::engine::{Engine, Generation};
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,13 @@ enum Captured {
 pub struct Project {
     target: RwLock<Target>,
     config: ProjectConfig,
+    lsp: Mutex<
+        Option<(
+            PathBuf,
+            core_indexer::graph::LSPConfig,
+            Arc<core_indexer::lsp::LspContext>,
+        )>,
+    >,
 }
 
 impl Project {
@@ -176,6 +183,7 @@ impl Project {
         Ok(Project {
             target: RwLock::new(Target::Owned(engine)),
             config,
+            lsp: Mutex::new(None),
         })
     }
 
@@ -194,6 +202,7 @@ impl Project {
                 config_file: None,
                 ensure_index: false,
             },
+            lsp: Mutex::new(None),
         }
     }
 
@@ -218,6 +227,57 @@ impl Project {
             Target::Owned(engine) => Some(Arc::clone(engine)),
             Target::Attached(_) => None,
         }
+    }
+
+    fn lsp_target(&self) -> (PathBuf, core_indexer::graph::LSPConfig) {
+        match &*self
+            .target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Target::Owned(engine) => (
+                engine.root().to_path_buf(),
+                engine.config().resolution.lsp.clone(),
+            ),
+            Target::Attached(root) => (
+                root.clone(),
+                core_indexer::api::active_config_arc()
+                    .resolution
+                    .lsp
+                    .clone(),
+            ),
+        }
+    }
+
+    /// The project-owned LSP context for its current root/config snapshot.
+    ///
+    /// Switching projects or dropping the handle closes the context's server
+    /// pool; in-flight calls keep their own `Arc` until they finish.
+    fn lsp_context(&self) -> Arc<core_indexer::lsp::LspContext> {
+        let (root, config) = self.lsp_target();
+        let mut guard = self
+            .lsp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_root, cached_config, context)) = guard.as_ref()
+            && cached_root == &root
+            && cached_config == &config
+        {
+            return Arc::clone(context);
+        }
+        let context = Arc::new(core_indexer::lsp::LspContext::new(
+            root.clone(),
+            config.clone(),
+        ));
+        *guard = Some((root, config, Arc::clone(&context)));
+        context
+    }
+
+    fn clear_lsp_context(&self) {
+        self.lsp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     fn capture(&self) -> Result<Captured, String> {
@@ -727,6 +787,7 @@ impl Project {
                     .target
                     .write()
                     .map_err(|_| lock_error("project target"))? = Target::Attached(new_root);
+                self.clear_lsp_context();
                 let _ = current;
                 Ok(Row(opened))
             }
@@ -769,6 +830,7 @@ impl Project {
                     .target
                     .write()
                     .map_err(|_| lock_error("project target"))? = Target::Owned(new_engine);
+                self.clear_lsp_context();
                 Ok(Row(json!({
                     "root": selected.path.to_string_lossy(),
                     "marker": marker,
@@ -791,6 +853,23 @@ impl Project {
                 Ok(Row(crate::state::status_value(&root)))
             }
         }
+    }
+
+    /// Report this project's configured LSP surface without starting a server.
+    pub fn lsp_status(&self, _params: LspStatusParams) -> Result<Row, String> {
+        Ok(Row(self.lsp_context().status()))
+    }
+
+    /// Ask this project's configured language server for a definition.
+    pub fn lsp_definition(&self, params: LspDefinitionParams) -> Result<Row, String> {
+        self.lsp_context()
+            .definition(
+                &params.language,
+                Path::new(&params.path),
+                params.line,
+                params.column,
+            )
+            .map(|value| Row(value.unwrap_or(Value::Null)))
     }
 
     // ── Additional structural reports ────────────────────────────────────
@@ -1310,6 +1389,19 @@ pub struct SetProjectParams {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatusParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspStatusParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspDefinitionParams {
+    pub language: String,
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

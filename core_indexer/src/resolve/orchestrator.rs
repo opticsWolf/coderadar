@@ -209,7 +209,7 @@ impl ResolutionOrchestrator {
         }
         let workspace = self.root.clone().unwrap_or_else(crate::indexed_root);
         for edge in edges.iter_mut() {
-            if !crate::lsp::should_override(edge.confidence) {
+            if !crate::lsp::should_override_with(&cfg, edge.confidence) {
                 continue;
             }
             let Some(reference) = references.iter().find(|reference| {
@@ -219,16 +219,9 @@ impl ResolutionOrchestrator {
                 continue;
             };
             let path = std::path::Path::new(&reference.file_path);
-            let language = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if language.is_empty() || !cfg.servers.contains_key(&language) {
-                continue;
-            }
-            match crate::lsp::override_edge(
-                &language,
+            match crate::lsp::override_edge_with(
+                &cfg,
+                "",
                 &workspace,
                 path,
                 reference.line,
@@ -901,6 +894,92 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.target_kind, TargetKind::External(_))),
             "External edges must always survive"
+        );
+    }
+
+    #[test]
+    fn lsp_override_routes_by_extension_with_explicit_config_and_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+        std::fs::write(root.join("main.py"), "print('hi')\n").expect("fixture");
+        let script =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.py");
+        let log = dir.path().join("fake lsp log.jsonl");
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|candidate| {
+                std::process::Command::new(candidate)
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            })
+            .expect("python for fake LSP fixture");
+        let quote = |path: &std::path::Path| {
+            let text = path.to_string_lossy();
+            if cfg!(windows) {
+                format!("\"{text}\"")
+            } else {
+                format!("'{}'", text.replace('\'', "'\\''"))
+            }
+        };
+        let command = format!(
+            "{python} {} --mode location --log {}",
+            quote(&script),
+            quote(&log)
+        );
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert("python".to_string(), command);
+        let lsp = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 300,
+            idle_timeout_s: 60,
+            timeout_ms: 2000,
+            override_threshold: 0.90,
+            servers,
+        };
+        let config = crate::graph::GraphConfig {
+            resolution: crate::graph::ResolutionConfig {
+                lsp,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let orchestrator = ResolutionOrchestrator::with_engine_config(&config, &root);
+        let mut edges = vec![ResolvedEdge {
+            source_id: "main.py::callee".into(),
+            target_id: "main.py::old".into(),
+            confidence: 0.50,
+            method: ResolutionMethod::SignatureMatch,
+            provenance: EdgeProvenance::SignatureMatch,
+            kind: ReferenceKind::Call,
+            line: 1,
+            call_site_span: ByteSpan { start: 0, end: 0 },
+            args_span: None,
+            target_kind: TargetKind::Internal,
+        }];
+        let references = vec![ParsedReference {
+            name: "callee".into(),
+            file_path: "main.py".into(),
+            line: 1,
+            column: 0,
+            kind: ReferenceKind::Call,
+        }];
+        orchestrator.apply_lsp_overrides(&mut edges, &references);
+        assert!(
+            matches!(edges[0].method, ResolutionMethod::Lsp),
+            "{:?}",
+            edges[0].method
+        );
+        assert!(matches!(edges[0].provenance, EdgeProvenance::Lsp));
+        assert_eq!(edges[0].confidence, 1.0);
+        assert!(
+            edges[0].target_id.ends_with("main.py#11:5"),
+            "{}",
+            edges[0].target_id
         );
     }
 }

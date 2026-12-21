@@ -1,0 +1,68 @@
+name: Live LSP
+
+# Real language servers drift independently of CodeRadar. Keep PR CI on the
+# deterministic fake stdio server (`core_indexer/src/lsp.rs`) and run this
+# opt-in matrix nightly and for release tags instead of blocking pull requests.
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+jobs:
+  live-lsp:
+    name: Live LSP fixtures (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install language servers (ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clangd
+          npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
+          rustup component add rust-analyzer
+
+      - name: Install language servers (windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install llvm --no-progress -y
+          npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
+          rustup component add rust-analyzer
+
+      - name: Report installed language server versions
+        shell: bash
+        run: |
+          pyright --version || true
+          rust-analyzer --version || true
+          typescript-language-server --version || true
+          tsc --version || true
+          clangd --version || true
+
+      - name: Build live LSP test
+        run: cargo test -p core_indexer --test live_lsp --no-run
+
+      - name: Run live LSP fixtures
+        env:
+          CODERADAR_LIVE_LSP_TESTS: "1"
+        run: cargo test -p core_indexer --test live_lsp -- --nocapture

@@ -149,6 +149,7 @@ fn record_lsp_override(
 #[allow(clippy::too_many_arguments)]
 fn apply_lsp_overrides(
     projection: &ProjectedGraph,
+    cfg: &crate::graph::LSPConfig,
     root: &std::path::Path,
     func_id: &str,
     calls: &[UnresolvedRef],
@@ -162,7 +163,7 @@ fn apply_lsp_overrides(
         .enumerate()
         .filter_map(|(index, _)| {
             let confidence = resolved.get(index).and_then(lsp_candidate_confidence)?;
-            crate::lsp::should_override(confidence).then_some((index, confidence))
+            crate::lsp::should_override_with(cfg, confidence).then_some((index, confidence))
         })
         .collect();
     if candidates.is_empty() {
@@ -174,7 +175,6 @@ fn apply_lsp_overrides(
     let Some(module) = projection.modules.get(&function.parent_module) else {
         return;
     };
-    let language = format!("{:?}", module.language).to_ascii_lowercase();
     let workspace = root.to_path_buf();
     let source_path = if module.path.is_absolute() {
         module.path.clone()
@@ -187,8 +187,9 @@ fn apply_lsp_overrides(
     for (index, confidence) in candidates {
         let call = &calls[index];
         let (line, column) = lsp_position(&source, call);
-        match crate::lsp::override_edge(
-            &language,
+        match crate::lsp::override_edge_with(
+            cfg,
+            "",
             &workspace,
             &module.path,
             line,
@@ -549,6 +550,7 @@ impl CodeGraph {
     fn resolve_one_function(
         func_id: &str,
         root: &std::path::Path,
+        lsp: &crate::graph::LSPConfig,
         calls: &[crate::types::UnresolvedRef],
         sibling_funcs: &std::collections::HashMap<String, String>,
         import_targets: &std::collections::HashMap<String, (String, String)>,
@@ -878,6 +880,7 @@ impl CodeGraph {
 
         apply_lsp_overrides(
             projection,
+            lsp,
             root,
             func_id,
             calls,
@@ -1260,6 +1263,7 @@ impl CodeGraph {
             let methods_ref: &MethodsByClass = &methods_by_class;
 
             let graph_config: &crate::graph::GraphConfig = &self.config;
+            let lsp_config: &crate::graph::LSPConfig = &self.config.resolution.lsp;
             let root_ref: &std::path::Path = &self.root;
 
             std::thread::scope(|s| {
@@ -1278,6 +1282,7 @@ impl CodeGraph {
                             let (rc, ep, ev, cf) = Self::resolve_one_function(
                                 fid,
                                 root_ref,
+                                lsp_config,
                                 calls,
                                 &lkp.0,
                                 &lkp.1,
@@ -1301,6 +1306,7 @@ impl CodeGraph {
                 let (rc, ep, ev, cf) = Self::resolve_one_function(
                     fid,
                     &self.root,
+                    &self.config.resolution.lsp,
                     calls,
                     &lkp.0,
                     &lkp.1,

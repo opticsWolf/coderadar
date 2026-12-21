@@ -1,11 +1,12 @@
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use coderadar::api::{
-    CallersParams, ExploreParams, Project, ProjectConfig, QueryParams, ReindexParams, SearchParams,
-    SetProjectParams, StatusParams, UpdateFileParams,
+    CallersParams, ExploreParams, LspDefinitionParams, LspStatusParams, Project, ProjectConfig,
+    QueryParams, ReindexParams, SearchParams, SetProjectParams, StatusParams, UpdateFileParams,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn write(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).expect("write fixture");
@@ -744,4 +745,163 @@ fn temporary_roots_keep_same_ids_sources_and_edges_local() {
     assert!(!names_b.contains(&"only_a"), "{names_b:?}");
     let _ = std::fs::remove_dir_all(a);
     let _ = std::fs::remove_dir_all(b);
+}
+
+// ── Typed Project LSP methods (Phase 1) ───────────────────────────────────
+
+fn test_python() -> &'static str {
+    static PYTHON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    PYTHON.get_or_init(|| {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        for candidate in candidates {
+            let works = Command::new(candidate)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if works {
+                return *candidate;
+            }
+        }
+        panic!("python is required for the fake LSP server test");
+    })
+}
+
+fn shell_quote(arg: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("\"{arg}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn toml_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .expect("tasklist");
+        let pid = pid.to_string();
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .map(|cell| cell.trim().trim_matches('"') == pid)
+                .unwrap_or(false)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+}
+
+fn assert_process_gone(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("fake LSP server process {pid} is still alive");
+}
+
+fn started_pid(log: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(log).ok()?;
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry.get("event").and_then(Value::as_str) == Some("started"))
+        .and_then(|entry| entry.get("pid").and_then(Value::as_u64))
+        .map(|pid| pid as u32)
+}
+
+#[test]
+fn project_lsp_methods_own_pool_and_shutdown_on_drop() {
+    let root = fresh_root("project-lsp");
+    write(&root.join("main.py"), "# café\nprint('hello')\n");
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core_indexer/tests/fixtures/fake_lsp.py");
+    let log = root.join("fake lsp log.jsonl");
+    let command = format!(
+        "{} {} --mode location --log {}",
+        test_python(),
+        shell_quote(&script.to_string_lossy()),
+        shell_quote(&log.to_string_lossy())
+    );
+    write(
+        &root.join(".coderadar.toml"),
+        &format!(
+            "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 2000\nservers = {{ python = {} }}\n",
+            toml_string(&command)
+        ),
+    );
+
+    let project = Project::open(&root, ProjectConfig::default()).expect("open project");
+    let status = project
+        .lsp_status(LspStatusParams::default())
+        .expect("lsp status");
+    assert_eq!(status["enabled"], true, "{status:?}");
+    let languages = status["languages"]
+        .as_array()
+        .expect("status languages array");
+    assert!(
+        languages
+            .iter()
+            .any(|row| row["language"] == "python" && row["command"] == command),
+        "{status:?}"
+    );
+
+    let params = LspDefinitionParams {
+        language: "py".to_string(),
+        path: "main.py".to_string(),
+        line: 0,
+        column: 0,
+    };
+    let params_json = serde_json::to_value(&params).expect("serialize LSP params");
+    let round_trip: LspDefinitionParams =
+        serde_json::from_value(params_json).expect("deserialize LSP params");
+    assert_eq!(round_trip.language, "py");
+    let row = project.lsp_definition(params).expect("lsp definition");
+    assert_eq!(row["range"]["start"]["line"], 10, "{row:?}");
+    assert_eq!(row["range"]["start"]["character"], 4, "{row:?}");
+    assert!(
+        row["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("/main.py"))
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let pid = loop {
+        if let Some(pid) = started_pid(&log) {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake LSP server did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    drop(project);
+    assert_process_gone(pid);
+    let _ = std::fs::remove_dir_all(root);
 }

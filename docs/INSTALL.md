@@ -121,19 +121,59 @@ fail loudly.
 
 ## Language server support
 
-`[resolution.lsp]` is verified against a live server on each platform. The
-tested matrix (`rust/lsp.rs`, `core_indexer/src/lsp.rs`):
+`[resolution.lsp]` is verified against live servers on each platform. The
+tested matrix (`core_indexer/src/lsp.rs`, `core_indexer/tests/live_lsp.rs`):
 
-| Server | Version verified | Command |
+| Server | Version verified | Default config key / command |
 |---|---|---|
-| Pyright language server | 1.1.414 | `pyright-langserver --stdio` |
-| rust-analyzer | 1.100.0 | `rust-analyzer` |
+| Pyright language server | 1.1.414 | `python` → `pyright-langserver --stdio` |
+| rust-analyzer | 1.100.0 | `rust` → `rust-analyzer` |
+| TypeScript Language Server + TypeScript | 6.1.0 + 6.0.3 | `typescript` → `typescript-language-server --stdio` |
+| `clangd` | pending Phase 3 | `c` / `cpp` (no built-in default yet) |
+| `gopls` | built-in default, not in the live matrix | `go` → `gopls` |
+
+`servers = { ... }` in `.coderadar.toml` replaces the built-in default map, so
+`coderadar lsp status` shows only the configured keys when a project config
+sets `servers`. With no project override, `coderadar lsp status` lists
+`python`, `rust`, `typescript` and `go`.
+
+### TypeScript / JavaScript prerequisites
+
+`typescript-language-server` 6.1.0 requires Node.js 22.22.2 or newer and a
+TypeScript 6 installation (TypeScript 7 is not compatible with it). Verified
+with Node.js 25.2.1 / npm 11.6.2:
+
+```bash
+node --version
+npm --version
+npm install -g typescript-language-server@6.1.0 typescript@6.0.3
+typescript-language-server --version
+tsc --version
+```
+
+TypeScript projects normally also have `typescript` in their local
+`node_modules`; the server prefers that workspace installation and falls back
+to the globally installed one. The fixture covers `.ts`, `.tsx`, `.js` and
+`.jsx` definitions, mixed JS/TS projects and low-confidence call-edge
+overrides. JavaScript and JSX files use the built-in `typescript` server by
+default; add an explicit `javascript = "..."` entry under
+`[resolution.lsp].servers` (or a plugin in Phase 5) to route them to a
+different server. The server resolves per-file `tsconfig.json` settings under
+the workspace root; for monorepos open the root that owns the relevant
+`tsconfig`/project references, or open a package directory separately if it
+needs its own server root.
 
 On Windows the command is run through `cmd.exe /D /S /C` because Rust's
 `Command` cannot execute npm's `.cmd` shims directly. A hung server is killed
 with its process tree (`taskkill /T /F`), bounded by
-`[resolution.lsp].timeout_ms`. Other servers work when they speak standard
-LSP over stdio, but are not part of the verified matrix.
+`[resolution.lsp].timeout_ms`. Other servers configured with commands under
+`[resolution.lsp].servers` work when they speak standard LSP over stdio;
+declarative user-defined language plugins are planned in Phase 5. The
+TypeScript live test passes with `typescript-language-server` 6.1.0's
+initialization and notification traffic without extra project settings; the
+minimal handler answers server-to-client requests with null configuration
+items and `{applied: false}` for `workspace/applyEdit` (also covered by the
+deterministic fake-server handshake test).
 
 ## Configuration
 
