@@ -14,7 +14,7 @@ ONNX Runtime in the dependency tree.
 | `watcher` | forwards `core_indexer/watcher` (notify primitives); managed per-engine watchers arrive in Weave milestone M4 | no |
 
 The default build keeps today's product: the four original features on. A
-plugin such as Reticule builds the library without Python or the CLI:
+plugin such as Craie builds the library without Python or the CLI:
 
 ```bash
 cargo build -p coderadar --no-default-features --features embed
@@ -116,14 +116,14 @@ and publishes once; a failed open or rebuild keeps the previous publication.
 One exclusion applies to semantic search: a shared local embedding model
 still takes turns behind its inference mutex, so concurrent semantic searches
 using the same local model may serialize. Graph reads (navigation, query,
-traversal, history, analysis) remain independent; Reticule should use the
+traversal, history, analysis) remain independent; Craie should use the
 HTTP embedding lane, or separate model sessions, for concurrent semantic
 reads.
 
 ### Lifecycle seam
 
 `coderadar::lifecycle::ProjectLifecycle` is the narrow service-facing handle
-outside `coderadar::api` for services such as Reticule: `attach(&project)`,
+outside `coderadar::api` for services such as Craie: `attach(&project)`,
 `probe_writer()` (non-blocking `Idle`/`Busy`/`Closed`), `quiesce()` and
 `close()`. In 0.19 `close` drains the root writer permit; managed watcher,
 provenance and LSP teardown join this seam with the M4 registry. `Project`'s

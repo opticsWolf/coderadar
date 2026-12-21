@@ -1,6 +1,6 @@
 //! Narrow service-facing lifecycle seam outside `coderadar::api`.
 //!
-//! Reticule (milestone M4) owns per-project watchers, provenance drain,
+//! Craie (milestone M4) owns per-project watchers, provenance drain,
 //! leases and the registry close protocol. In 0.19 this adapter exposes the
 //! stable shape those policies will bind to: probe the actual project writer,
 //! quiesce it, and close the handle. Managed watcher and provenance teardown

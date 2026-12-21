@@ -59,7 +59,7 @@ CLI/MCP/Python output are unchanged.
 
 ## 0.18.0 (2026-12-20) — Rust library API, feature flags, per-project concurrency, HTTP embeddings
 
-Makes CodeRadar usable as a plain Rust library (for Reticule and other Rust
+Makes CodeRadar usable as a plain Rust library (for Craie and other Rust
 consumers) while keeping today's default product unchanged.
 
 - **Feature flags.** `coderadar` now has `python`, `embed`, `cli` and `mcp`
