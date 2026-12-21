@@ -430,16 +430,393 @@ enum McpCommand {
     },
 }
 
+fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| format!("usage: {flag} requires a value"))
+}
+
+fn run_pr_command(tail: &[String], project: &Path) -> Result<(), String> {
+    let Some(sub) = tail.first().map(String::as_str) else {
+        return Err("usage: pr brief|check".to_string());
+    };
+    match sub {
+        "brief" => run_pr_brief(&tail[1..], project),
+        "check" => run_pr_check(&tail[1..], project),
+        other => Err(format!("usage: No such command 'pr {other}'.")),
+    }
+}
+
+fn run_pr_check(args: &[String], project: &Path) -> Result<(), String> {
+    let mut base: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut worktree = false;
+    let mut strict = false;
+    let mut max_items: i64 = 200;
+    let mut format = "text".to_string();
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--base" => base = Some(flag_value(args, &mut index, "--base")?),
+            "--head" => head = Some(flag_value(args, &mut index, "--head")?),
+            "--worktree" => worktree = true,
+            "--strict" => strict = true,
+            "--max-items" => {
+                max_items = flag_value(args, &mut index, "--max-items")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-items expects an integer".to_string())?;
+            }
+            "--format" => {
+                let value = flag_value(args, &mut index, "--format")?;
+                match value.as_str() {
+                    "text" | "json" => format = value,
+                    other => {
+                        return Err(format!(
+                            "usage: Invalid value for '--format': '{other}' is not one of 'text', 'json'."
+                        ));
+                    }
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("usage: No such option: {other}"));
+            }
+            other => {
+                return Err(format!("usage: Got unexpected extra argument ({other})"));
+            }
+        }
+        index += 1;
+    }
+    if max_items <= 0 {
+        return Err("InvalidRequest: max_items must be at least 1".to_string());
+    }
+    let params = crate::api::PrCheckParams {
+        base,
+        head,
+        worktree,
+        max_items: max_items as usize,
+        strict,
+    };
+    let report = api_project(project).pr_check_typed(params)?;
+    let failed = report.status == "fail";
+    if format == "json" {
+        println!("{}", pretty(&report.to_json()?)?);
+    } else {
+        println!("{}", report.to_text());
+    }
+    if failed {
+        return Err(String::new());
+    }
+    Ok(())
+}
+
+fn run_issue_command(tail: &[String], project: &Path) -> Result<(), String> {
+    let Some(sub) = tail.first().map(String::as_str) else {
+        return Err("usage: issue draft|from-diff".to_string());
+    };
+    match sub {
+        "draft" => run_issue_draft(&tail[1..], project),
+        "from-diff" => run_issue_from_diff(&tail[1..], project),
+        other => Err(format!("usage: No such command 'issue {other}'.")),
+    }
+}
+
+fn parse_md_json_format(value: &str) -> Result<String, String> {
+    match value {
+        "md" | "markdown" | "json" => Ok(value.to_string()),
+        other => Err(format!(
+            "usage: Invalid value for '--format': '{other}' is not one of 'md', 'json'."
+        )),
+    }
+}
+
+fn run_issue_draft(args: &[String], project: &Path) -> Result<(), String> {
+    let mut symbols = Vec::new();
+    let mut at = Vec::new();
+    let mut paths = Vec::new();
+    let mut trace: Option<String> = None;
+    let mut depth: i64 = 2;
+    let mut history_limit: i64 = 10;
+    let mut owner_limit: i64 = 3;
+    let mut max_callers: i64 = 50;
+    let mut max_callees: i64 = 50;
+    let mut max_targets: i64 = 50;
+    let mut include_emails = false;
+    let mut include_bots = false;
+    let mut compact = false;
+    let mut exclude_authors = Vec::new();
+    let mut format = "md".to_string();
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--symbol" => symbols.push(flag_value(args, &mut index, "--symbol")?),
+            "--at" => at.push(flag_value(args, &mut index, "--at")?),
+            "--path" => paths.push(flag_value(args, &mut index, "--path")?),
+            "--trace" => {
+                let raw = flag_value(args, &mut index, "--trace")?;
+                let text = if raw == "-" {
+                    read_stdin()?
+                } else {
+                    std::fs::read_to_string(&raw).unwrap_or(raw)
+                };
+                trace = Some(text);
+            }
+            "--depth" => {
+                depth = flag_value(args, &mut index, "--depth")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --depth expects an integer".to_string())?;
+            }
+            "--history-limit" => {
+                history_limit = flag_value(args, &mut index, "--history-limit")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --history-limit expects an integer".to_string())?;
+            }
+            "--owner-limit" => {
+                owner_limit = flag_value(args, &mut index, "--owner-limit")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --owner-limit expects an integer".to_string())?;
+            }
+            "--max-callers" => {
+                max_callers = flag_value(args, &mut index, "--max-callers")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-callers expects an integer".to_string())?;
+            }
+            "--max-callees" => {
+                max_callees = flag_value(args, &mut index, "--max-callees")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-callees expects an integer".to_string())?;
+            }
+            "--max-targets" => {
+                max_targets = flag_value(args, &mut index, "--max-targets")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-targets expects an integer".to_string())?;
+            }
+            "--exclude-author" => {
+                exclude_authors.push(flag_value(args, &mut index, "--exclude-author")?);
+            }
+            "--include-emails" => include_emails = true,
+            "--include-bots" => include_bots = true,
+            "--compact" => compact = true,
+            "--format" => {
+                let value = flag_value(args, &mut index, "--format")?;
+                format = parse_md_json_format(&value)?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("usage: No such option: {other}"));
+            }
+            other => {
+                return Err(format!("usage: Got unexpected extra argument ({other})"));
+            }
+        }
+        index += 1;
+    }
+    if !(1..=10).contains(&depth) {
+        return Err("InvalidRequest: depth must be between 1 and 10".to_string());
+    }
+    if history_limit < 0 || owner_limit < 0 || max_callers < 0 || max_callees < 0 || max_targets < 1
+    {
+        return Err(
+            "InvalidRequest: limits must be non-negative and max_targets must be at least 1"
+                .to_string(),
+        );
+    }
+    let params = crate::api::IssueDraftParams {
+        symbols,
+        at,
+        paths,
+        trace,
+        depth: depth as usize,
+        history_limit: history_limit as usize,
+        owner_limit: owner_limit as usize,
+        max_callers: max_callers as usize,
+        max_callees: max_callees as usize,
+        max_targets: max_targets as usize,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    };
+    if format == "json" {
+        let value: Value = api_project(project).issue_draft(params)?.into();
+        println!("{}", pretty(&value)?);
+    } else {
+        println!("{}", api_project(project).issue_draft_markdown(params)?);
+    }
+    Ok(())
+}
+
+fn run_issue_from_diff(args: &[String], project: &Path) -> Result<(), String> {
+    let mut base: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut worktree = false;
+    let mut strict = false;
+    let mut max_drafts: i64 = 50;
+    let mut max_items: i64 = 200;
+    let mut compact = false;
+    let mut format = "md".to_string();
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--base" => base = Some(flag_value(args, &mut index, "--base")?),
+            "--head" => head = Some(flag_value(args, &mut index, "--head")?),
+            "--worktree" => worktree = true,
+            "--strict" => strict = true,
+            "--compact" => compact = true,
+            "--max-drafts" => {
+                max_drafts = flag_value(args, &mut index, "--max-drafts")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-drafts expects an integer".to_string())?;
+            }
+            "--max-items" => {
+                max_items = flag_value(args, &mut index, "--max-items")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-items expects an integer".to_string())?;
+            }
+            "--format" => {
+                let value = flag_value(args, &mut index, "--format")?;
+                format = parse_md_json_format(&value)?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("usage: No such option: {other}"));
+            }
+            other => {
+                return Err(format!("usage: Got unexpected extra argument ({other})"));
+            }
+        }
+        index += 1;
+    }
+    if max_drafts <= 0 || max_items <= 0 {
+        return Err("InvalidRequest: max_drafts and max_items must be at least 1".to_string());
+    }
+    let draft = crate::api::IssueDraftParams {
+        compact,
+        ..Default::default()
+    };
+    let params = crate::api::IssueFromDiffParams {
+        base,
+        head,
+        worktree,
+        strict,
+        max_drafts: max_drafts as usize,
+        max_items: max_items as usize,
+        draft,
+    };
+    if format == "json" {
+        let value: Value = api_project(project).issue_from_diff(params)?.into();
+        println!("{}", pretty(&value)?);
+    } else {
+        println!("{}", api_project(project).issue_from_diff_markdown(params)?);
+    }
+    Ok(())
+}
+
+fn run_pr_brief(args: &[String], project: &Path) -> Result<(), String> {
+    let mut base: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut worktree = false;
+    let mut max_items: i64 = 200;
+    let mut reviewer_limit: i64 = 3;
+    let mut history_limit: i64 = 10;
+    let mut include_emails = false;
+    let mut include_bots = false;
+    let mut exclude_authors: Vec<String> = Vec::new();
+    let mut format = "md".to_string();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--base" => base = Some(flag_value(args, &mut index, "--base")?),
+            "--head" => head = Some(flag_value(args, &mut index, "--head")?),
+            "--format" => {
+                let value = flag_value(args, &mut index, "--format")?;
+                match value.as_str() {
+                    "md" | "markdown" | "json" => format = value,
+                    other => {
+                        return Err(format!(
+                            "usage: Invalid value for '--format': '{other}' is not one of 'md', 'json'."
+                        ));
+                    }
+                }
+            }
+            "--max-items" => {
+                max_items = flag_value(args, &mut index, "--max-items")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --max-items expects an integer".to_string())?;
+            }
+            "--reviewer-limit" => {
+                reviewer_limit = flag_value(args, &mut index, "--reviewer-limit")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --reviewer-limit expects an integer".to_string())?;
+            }
+            "--history-limit" => {
+                history_limit = flag_value(args, &mut index, "--history-limit")?
+                    .parse::<i64>()
+                    .map_err(|_| "usage: --history-limit expects an integer".to_string())?;
+            }
+            "--exclude-author" => {
+                exclude_authors.push(flag_value(args, &mut index, "--exclude-author")?);
+            }
+            "--worktree" => worktree = true,
+            "--include-emails" => include_emails = true,
+            "--include-bots" => include_bots = true,
+            other if other.starts_with('-') => {
+                return Err(format!("usage: No such option: {other}"));
+            }
+            other => {
+                return Err(format!("usage: Got unexpected extra argument ({other})"));
+            }
+        }
+        index += 1;
+    }
+    if max_items <= 0 {
+        return Err("InvalidRequest: max_items must be at least 1".to_string());
+    }
+    if reviewer_limit < 0 || history_limit < 0 {
+        return Err(
+            "InvalidRequest: reviewer_limit and history_limit must not be negative".to_string(),
+        );
+    }
+    let params = crate::api::PrBriefParams {
+        base,
+        head,
+        worktree,
+        max_items: max_items as usize,
+        reviewer_limit: reviewer_limit as usize,
+        history_limit: history_limit as usize,
+        include_emails,
+        exclude_authors,
+        include_bots,
+    };
+    if format == "json" {
+        let value: Value = api_project(project).pr_brief(params)?.into();
+        println!("{}", pretty(&value)?);
+    } else {
+        println!("{}", api_project(project).pr_brief_markdown(params)?);
+    }
+    Ok(())
+}
+
 fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
     let Some(name) = args.first().cloned() else {
         return Err("missing parity command".to_string());
     };
     let tail = &args[1..];
-    if tail.iter().any(|value| value == "-h" || value == "--help")
-        && let Some(usage) = crate::usage::for_command(&name)
-    {
-        println!("{usage}");
-        return Ok(());
+    if tail.iter().any(|value| value == "-h" || value == "--help") {
+        let nested = matches!(name.as_str(), "pr" | "issue")
+            .then(|| {
+                tail.first()
+                    .filter(|value| !value.starts_with('-'))
+                    .cloned()
+            })
+            .flatten();
+        if let Some(usage) = nested
+            .as_deref()
+            .and_then(|sub| crate::usage::for_command(&format!("{name} {sub}")))
+            .or_else(|| crate::usage::for_command(&name))
+        {
+            println!("{usage}");
+            return Ok(());
+        }
     }
     let external_flag = |name: &str| -> Option<String> {
         tail.iter()
@@ -455,6 +832,12 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             .collect()
     };
     match name.as_str() {
+        "pr" => {
+            run_pr_command(tail, project)?;
+        }
+        "issue" => {
+            run_issue_command(tail, project)?;
+        }
         "migrate" => {
             const MIGRATE_USAGE: &str = "Usage: coderadar migrate annotations --export annotations.json --okfgraph DB [OPTIONS]";
             if tail.iter().any(|value| value == "-h" || value == "--help") {

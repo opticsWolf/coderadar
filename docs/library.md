@@ -117,6 +117,67 @@ metadata in `.coderadar/git_stashes.json`. Conflict-capable operations
 in-memory object overlay and abort with `MergeConflict:` (rebase names the
 offending commit OID) without writing objects, index, worktree or `HEAD`.
 
+### Issue & PR intelligence (offline)
+
+Workflow methods on `Project` return typed structs or JSON rows with
+`schema_version = 1` and deterministic ordering. They are read-only, offline
+and forge-agnostic — no GitHub/GitLab tokens or network clients.
+
+| Typed arguments | Typed result | Row / render methods |
+|---|---|---|
+| `PrBriefParams` (`PrBriefOptions`) | `pr_brief_typed(...)` → `PrBrief` | `pr_brief(params)` → `Row`; `pr_brief_markdown(params)` → `String` |
+| `PrCheckParams` (`PrCheckOptions`) | `pr_check_typed(params)` → `PrCheckReport` | `pr_check(params)` → `Row`; `pr_check_text(params)` → `String` |
+| `IssueDraftParams` (`IssueDraftOptions`) | `issue_draft_typed(params)` → `IssueDraft` | `issue_draft(params)` → `Row`; `issue_draft_markdown(params)` → `String` |
+| `IssueFromDiffParams` (`IssueFromDiffOptions`) | `issue_from_diff_typed(params)` → `IssueFromDiffReport` | `issue_from_diff(params)` → `Row`; `issue_from_diff_markdown(params)` → `String` |
+
+Options default to `base = main/master` (or the checked-out/first branch),
+`head = HEAD`, `worktree = false`; `pr brief` caps sorted collections with
+`max_items = 200`, `reviewer_limit = 3`, `history_limit = 10`. `issue draft`
+accepts `symbols`, `at` (`file:line[:col]`), `paths`, `trace` or `compact`
+and defaults to `depth = 2`, `history_limit = 10`, `owner_limit = 3`,
+`max_callers = max_callees = max_targets = 50`. `pr check` reads `[pr.check]`
+from the activated config (`max_new_unresolved = 0`,
+`allow_public_breaks = false`, `blast_radius_warn_threshold = 5.0`,
+`forbid_new_cycles = true`, `mode = "warn" | "fail"`); `strict = true` makes
+warnings fail. `issue from-diff` defaults to `max_drafts = 50` and includes the
+full `check` report plus one draft per finding.
+
+```rust
+use coderadar::api::{
+    Project, ProjectConfig, PrBriefParams, PrCheckParams, IssueDraftParams,
+};
+
+let project = Project::open("/path/to/repo", ProjectConfig::default())?;
+let brief = project.pr_brief_typed(PrBriefParams {
+    base: Some("origin/main".into()),
+    ..Default::default()
+})?;
+let row = project.pr_brief(PrBriefParams {
+    base: Some("origin/main".into()),
+    ..Default::default()
+})?;
+let markdown = project.pr_brief_markdown(PrBriefParams::default())?;
+
+let check = project.pr_check_typed(PrCheckParams::default())?;
+assert!(matches!(check.status.as_str(), "pass" | "warn" | "fail"));
+let strict = project.pr_check(PrCheckParams { strict: true, ..Default::default() })?;
+
+let draft = project.issue_draft_typed(IssueDraftParams {
+    symbols: vec!["src/auth.py::validate_user".into()],
+    compact: true,
+    ..Default::default()
+})?;
+let _ = (brief.schema_version, row, markdown, strict, draft.title);
+# Ok::<(), String>(())
+```
+
+`pr_check` findings carry `file`, `line`, `col`, `entity_id`, `rule`, `severity`
+and `related_ids`; `issue_draft` never fabricates missing symbols (`NotFound:`)
+and reports explicit `truncated` / `truncation` metadata. `core_indexer::api`
+exposes the same workflow functions for callers that do not use `Project`.
+See `docs/CI.md` for gate/sticky-comment recipes and `docs/QUICKREF.md` for
+CLI syntax.
+
 `Project::open` returns a handle that owns a per-project engine. Opening the
 same canonical root again with a matching effective configuration reuses the
 resident engine (including Windows `\\?\` and case aliases); a different

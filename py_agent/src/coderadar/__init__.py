@@ -69,7 +69,7 @@ def _resolve_version() -> str:
 __version__ = _resolve_version()
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -769,6 +769,188 @@ class CodeGraph:
         """Line-range blame for one repository-relative file."""
         from . import ops
         return ops.blame(file, repo or self._root or ".")
+
+    def pr_brief(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        reviewer_limit: int = 3,
+        history_limit: int = 10,
+        include_emails: bool = False,
+        exclude_authors: Sequence[str] | None = None,
+        include_bots: bool = False,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Semantic PR brief (offline, ``schema_version = 1``)."""
+        from . import ops
+        return ops.pr_brief(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, max_items=max_items,
+            reviewer_limit=reviewer_limit, history_limit=history_limit,
+            include_emails=include_emails, exclude_authors=exclude_authors,
+            include_bots=include_bots,
+        )
+
+    def pr_brief_markdown(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        reviewer_limit: int = 3,
+        history_limit: int = 10,
+        include_emails: bool = False,
+        exclude_authors: Sequence[str] | None = None,
+        include_bots: bool = False,
+        repo: str | None = None,
+    ) -> str:
+        """Deterministic Markdown rendering of :meth:`pr_brief`."""
+        from . import ops
+        return ops.pr_brief_markdown(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, max_items=max_items,
+            reviewer_limit=reviewer_limit, history_limit=history_limit,
+            include_emails=include_emails, exclude_authors=exclude_authors,
+            include_bots=include_bots,
+        )
+
+    def pr_check(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        strict: bool = False,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Pre-PR policy gate (offline, ``schema_version = 1``)."""
+        from . import ops
+        return ops.pr_check(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, max_items=max_items, strict=strict,
+        )
+
+    def pr_check_text(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        strict: bool = False,
+        repo: str | None = None,
+    ) -> str:
+        """Plain-text rendering of :meth:`pr_check`."""
+        from . import ops
+        return ops.pr_check_text(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, max_items=max_items, strict=strict,
+        )
+
+    def issue_draft(
+        self,
+        symbol: str | None = None,
+        *,
+        symbols: Sequence[str] | str | None = None,
+        at: Sequence[str] | str | None = None,
+        path: str | None = None,
+        paths: Sequence[str] | str | None = None,
+        trace: str | None = None,
+        depth: int = 2,
+        history_limit: int = 10,
+        owner_limit: int = 3,
+        max_callers: int = 50,
+        max_callees: int = 50,
+        max_targets: int = 50,
+        include_emails: bool = False,
+        exclude_authors: Sequence[str] | None = None,
+        include_bots: bool = False,
+        compact: bool = False,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Symbol-anchored issue draft (offline, ``schema_version = 1``)."""
+        from . import ops
+        return ops.issue_draft(
+            repo or self._root or ".", symbol=symbol, symbols=symbols,
+            at=at, path=path, paths=paths, trace=trace, depth=depth,
+            history_limit=history_limit, owner_limit=owner_limit,
+            max_callers=max_callers, max_callees=max_callees,
+            max_targets=max_targets, include_emails=include_emails,
+            exclude_authors=exclude_authors, include_bots=include_bots,
+            compact=compact,
+        )
+
+    def issue_draft_markdown(
+        self,
+        symbol: str | None = None,
+        *,
+        symbols: Sequence[str] | str | None = None,
+        at: Sequence[str] | str | None = None,
+        path: str | None = None,
+        paths: Sequence[str] | str | None = None,
+        trace: str | None = None,
+        depth: int = 2,
+        history_limit: int = 10,
+        owner_limit: int = 3,
+        max_callers: int = 50,
+        max_callees: int = 50,
+        max_targets: int = 50,
+        include_emails: bool = False,
+        exclude_authors: Sequence[str] | None = None,
+        include_bots: bool = False,
+        compact: bool = False,
+        repo: str | None = None,
+    ) -> str:
+        """Deterministic Markdown rendering of :meth:`issue_draft`."""
+        from . import ops
+        return ops.issue_draft_markdown(
+            repo or self._root or ".", symbol=symbol, symbols=symbols,
+            at=at, path=path, paths=paths, trace=trace, depth=depth,
+            history_limit=history_limit, owner_limit=owner_limit,
+            max_callers=max_callers, max_callees=max_callees,
+            max_targets=max_targets, include_emails=include_emails,
+            exclude_authors=exclude_authors, include_bots=include_bots,
+            compact=compact,
+        )
+
+    def issue_from_diff(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        strict: bool = False,
+        max_drafts: int = 50,
+        max_items: int = 200,
+        repo: str | None = None,
+        **draft_options: Any,
+    ) -> dict[str, Any]:
+        """Convert PR-check findings into issue drafts."""
+        from . import ops
+        return ops.issue_from_diff(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, strict=strict, max_drafts=max_drafts,
+            max_items=max_items, **draft_options,
+        )
+
+    def issue_from_diff_markdown(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        strict: bool = False,
+        max_drafts: int = 50,
+        max_items: int = 200,
+        repo: str | None = None,
+        **draft_options: Any,
+    ) -> str:
+        """Deterministic Markdown rendering of :meth:`issue_from_diff`."""
+        from . import ops
+        return ops.issue_from_diff_markdown(
+            repo or self._root or ".", base=base, head=head,
+            worktree=worktree, strict=strict, max_drafts=max_drafts,
+            max_items=max_items, **draft_options,
+        )
 
     def diff(self, repo: str | None = None, old: str | None = None,
              new: str | None = None) -> dict[str, Any]:

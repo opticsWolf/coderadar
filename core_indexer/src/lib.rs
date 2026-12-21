@@ -47,6 +47,7 @@ pub mod smells;
 pub mod storage;
 pub mod types;
 pub mod vector_store;
+pub mod workflow;
 
 #[cfg(feature = "python")]
 mod python;

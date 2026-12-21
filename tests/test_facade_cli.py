@@ -1,6 +1,6 @@
 """The reference CLI's Click surface through the facade (closure G2).
 
-`coderadar.cli` must expose the same 98 Click commands as the reference, with
+`coderadar.cli` must expose the same 104 Click commands as the reference, with
 the same parameters and help, and each callback must translate its parameters
 into the binary's argument vector.
 """
@@ -91,8 +91,8 @@ def test_every_reference_command_is_a_click_command(tmp_path: Path):
     result = run_script(HELP_SCRIPT, tmp_path)
     assert result.returncode == 0, result.stderr
     report = last_json(result.stdout, result.stderr)
-    assert report["commands"] == 98, report
-    assert report["names"] == 98, report
+    assert report["commands"] == 104, report
+    assert report["names"] == 104, report
     assert report["missing"] == []
     assert report["failures"] == {}
 

@@ -1177,11 +1177,107 @@ impl Project {
             .map(Row)
     }
 
+    /// Typed semantic PR brief for this project.
+    pub fn pr_brief_typed(
+        &self,
+        params: PrBriefParams,
+    ) -> Result<core_indexer::workflow::PrBrief, String> {
+        core_indexer::workflow::build_pr_brief(&self.root(), &params)
+    }
+
+    /// Semantic PR brief for this project (`schema_version = 1`).
+    pub fn pr_brief(&self, params: PrBriefParams) -> Result<Row, String> {
+        self.pr_brief_typed(params)?.to_json().map(Row)
+    }
+
+    /// Deterministic Markdown rendering of the semantic PR brief.
+    pub fn pr_brief_markdown(&self, params: PrBriefParams) -> Result<String, String> {
+        Ok(self.pr_brief_typed(params)?.to_markdown())
+    }
+
+    /// Typed pre-PR policy gate for this project.
+    pub fn pr_check_typed(
+        &self,
+        params: PrCheckParams,
+    ) -> Result<core_indexer::workflow::PrCheckReport, String> {
+        core_indexer::workflow::build_pr_check(&self.root(), &params)
+    }
+
+    /// Pre-PR policy gate as a JSON row (`schema_version = 1`).
+    pub fn pr_check(&self, params: PrCheckParams) -> Result<Row, String> {
+        self.pr_check_typed(params)?.to_json().map(Row)
+    }
+
+    /// Plain-text pre-PR policy gate.
+    pub fn pr_check_text(&self, params: PrCheckParams) -> Result<String, String> {
+        Ok(self.pr_check_typed(params)?.to_text())
+    }
+
+    /// Typed symbol-anchored issue draft for this project.
+    pub fn issue_draft_typed(
+        &self,
+        params: IssueDraftParams,
+    ) -> Result<core_indexer::workflow::IssueDraft, String> {
+        core_indexer::workflow::build_issue_draft(&self.root(), &params)
+    }
+
+    /// Issue draft as a JSON row (`schema_version = 1`).
+    pub fn issue_draft(&self, params: IssueDraftParams) -> Result<Row, String> {
+        self.issue_draft_typed(params)?.to_json().map(Row)
+    }
+
+    /// Deterministic Markdown rendering of the issue draft.
+    pub fn issue_draft_markdown(&self, params: IssueDraftParams) -> Result<String, String> {
+        let compact = params.compact;
+        let draft = self.issue_draft_typed(params)?;
+        Ok(if compact {
+            draft.to_markdown_compact()
+        } else {
+            draft.to_markdown()
+        })
+    }
+
+    /// Typed findings-to-issue export for this project.
+    pub fn issue_from_diff_typed(
+        &self,
+        params: IssueFromDiffParams,
+    ) -> Result<core_indexer::workflow::IssueFromDiffReport, String> {
+        core_indexer::workflow::build_issue_from_diff(&self.root(), &params)
+    }
+
+    /// Findings-to-issue export as a JSON row (`schema_version = 1`).
+    pub fn issue_from_diff(&self, params: IssueFromDiffParams) -> Result<Row, String> {
+        self.issue_from_diff_typed(params)?.to_json().map(Row)
+    }
+
+    /// Deterministic Markdown rendering of the findings-to-issue export.
+    pub fn issue_from_diff_markdown(&self, params: IssueFromDiffParams) -> Result<String, String> {
+        let compact = params.draft.compact;
+        let report = self.issue_from_diff_typed(params)?;
+        Ok(if compact {
+            report.to_markdown_compact()
+        } else {
+            report.to_markdown()
+        })
+    }
+
     /// Observe Git state and invalidate the disposable cache on movement.
     pub fn git_sync_state(&self, _params: GitSyncParams) -> Result<Row, String> {
         core_indexer::api::git_sync_state(&self.git_root()).map(Row)
     }
 }
+
+/// Options for [`Project::pr_brief`] (re-exported from the workflow core).
+pub type PrBriefParams = core_indexer::workflow::PrBriefOptions;
+
+/// Options for [`Project::pr_check`].
+pub type PrCheckParams = core_indexer::workflow::PrCheckOptions;
+
+/// Options for [`Project::issue_draft`].
+pub type IssueDraftParams = core_indexer::workflow::IssueDraftOptions;
+
+/// Options for [`Project::issue_from_diff`].
+pub type IssueFromDiffParams = core_indexer::workflow::IssueFromDiffOptions;
 
 // ── Parameter types ──────────────────────────────────────────────────────
 

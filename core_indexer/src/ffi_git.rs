@@ -456,7 +456,408 @@ pub fn git_sync_state(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
     to_py(py, crate::api::git_sync_state(repo))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pr_brief_py_options(
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> crate::workflow::PrBriefOptions {
+    crate::workflow::PrBriefOptions {
+        base: base.map(str::to_string),
+        head: head.map(str::to_string),
+        worktree,
+        max_items: max_items.max(1) as usize,
+        reviewer_limit: reviewer_limit.max(0) as usize,
+        history_limit: history_limit.max(0) as usize,
+        include_emails,
+        exclude_authors: exclude_authors.unwrap_or_default(),
+        include_bots,
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, max_items=200, reviewer_limit=3, history_limit=10, include_emails=false, exclude_authors=None, include_bots=false))]
+/// Offline semantic PR brief as a JSON object (`schema_version = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn pr_brief(
+    py: Python<'_>,
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> PyResult<PyObject> {
+    if max_items <= 0 || reviewer_limit < 0 || history_limit < 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_items must be at least 1 and limits must not be negative",
+        ));
+    }
+    let options = pr_brief_py_options(
+        base,
+        head,
+        worktree,
+        max_items,
+        reviewer_limit,
+        history_limit,
+        include_emails,
+        exclude_authors,
+        include_bots,
+    );
+    to_py(py, crate::api::pr_brief_json(root, options))
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, max_items=200, reviewer_limit=3, history_limit=10, include_emails=false, exclude_authors=None, include_bots=false))]
+/// Deterministic Markdown rendering of the semantic PR brief.
+#[allow(clippy::too_many_arguments)]
+pub fn pr_brief_markdown(
+    _py: Python<'_>,
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> PyResult<String> {
+    if max_items <= 0 || reviewer_limit < 0 || history_limit < 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_items must be at least 1 and limits must not be negative",
+        ));
+    }
+    let options = pr_brief_py_options(
+        base,
+        head,
+        worktree,
+        max_items,
+        reviewer_limit,
+        history_limit,
+        include_emails,
+        exclude_authors,
+        include_bots,
+    );
+    crate::api::pr_brief_markdown(root, options).map_err(error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_draft_py_options(
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> Result<crate::workflow::IssueDraftOptions, String> {
+    if !(1..=10).contains(&depth) {
+        return Err("InvalidRequest: depth must be between 1 and 10".to_string());
+    }
+    if history_limit < 0 || owner_limit < 0 || max_callers < 0 || max_callees < 0 || max_targets < 1
+    {
+        return Err(
+            "InvalidRequest: limits must be non-negative and max_targets must be at least 1"
+                .to_string(),
+        );
+    }
+    Ok(crate::workflow::IssueDraftOptions {
+        symbols: symbols.unwrap_or_default(),
+        at: at.unwrap_or_default(),
+        paths: paths.unwrap_or_default(),
+        trace,
+        depth: depth as usize,
+        history_limit: history_limit as usize,
+        owner_limit: owner_limit as usize,
+        max_callers: max_callers as usize,
+        max_callees: max_callees as usize,
+        max_targets: max_targets as usize,
+        include_emails,
+        exclude_authors: exclude_authors.unwrap_or_default(),
+        include_bots,
+        compact,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, max_items=200, strict=false))]
+/// Pre-PR policy gate as a JSON object (`schema_version = 1`).
+pub fn pr_check(
+    py: Python<'_>,
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    max_items: i64,
+    strict: bool,
+) -> PyResult<PyObject> {
+    if max_items <= 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_items must be at least 1",
+        ));
+    }
+    let options = crate::workflow::PrCheckOptions {
+        base: base.map(str::to_string),
+        head: head.map(str::to_string),
+        worktree,
+        max_items: max_items as usize,
+        strict,
+    };
+    to_py(py, crate::api::pr_check_json(root, options))
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, max_items=200, strict=false))]
+/// Plain-text rendering of the pre-PR policy gate.
+pub fn pr_check_text(
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    max_items: i64,
+    strict: bool,
+) -> PyResult<String> {
+    if max_items <= 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_items must be at least 1",
+        ));
+    }
+    let options = crate::workflow::PrCheckOptions {
+        base: base.map(str::to_string),
+        head: head.map(str::to_string),
+        worktree,
+        max_items: max_items as usize,
+        strict,
+    };
+    crate::api::pr_check_text(root, options).map_err(error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, symbols=None, at=None, paths=None, trace=None, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+/// Symbol-anchored issue draft as a JSON object (`schema_version = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_draft(
+    py: Python<'_>,
+    root: &str,
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<PyObject> {
+    let options = issue_draft_py_options(
+        symbols,
+        at,
+        paths,
+        trace,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(PyValueError::new_err)?;
+    to_py(py, crate::api::issue_draft_json(root, options))
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, symbols=None, at=None, paths=None, trace=None, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+/// Deterministic Markdown rendering of the issue draft.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_draft_markdown(
+    root: &str,
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<String> {
+    let options = issue_draft_py_options(
+        symbols,
+        at,
+        paths,
+        trace,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(PyValueError::new_err)?;
+    crate::api::issue_draft_markdown(root, options).map_err(error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, strict=false, max_drafts=50, max_items=200, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+/// Findings-to-issue export as a JSON object (`schema_version = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_from_diff(
+    py: Python<'_>,
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    strict: bool,
+    max_drafts: i64,
+    max_items: i64,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<PyObject> {
+    if max_drafts <= 0 || max_items <= 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_drafts and max_items must be at least 1",
+        ));
+    }
+    let draft = issue_draft_py_options(
+        None,
+        None,
+        None,
+        None,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(PyValueError::new_err)?;
+    let options = crate::workflow::IssueFromDiffOptions {
+        base: base.map(str::to_string),
+        head: head.map(str::to_string),
+        worktree,
+        strict,
+        max_drafts: max_drafts as usize,
+        max_items: max_items as usize,
+        draft,
+    };
+    to_py(py, crate::api::issue_from_diff_json(root, options))
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, base=None, head=None, worktree=false, strict=false, max_drafts=50, max_items=200, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+/// Deterministic Markdown rendering of the findings-to-issue export.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_from_diff_markdown(
+    root: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    worktree: bool,
+    strict: bool,
+    max_drafts: i64,
+    max_items: i64,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<String> {
+    if max_drafts <= 0 || max_items <= 0 {
+        return Err(PyValueError::new_err(
+            "InvalidRequest: max_drafts and max_items must be at least 1",
+        ));
+    }
+    let draft = issue_draft_py_options(
+        None,
+        None,
+        None,
+        None,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(PyValueError::new_err)?;
+    let options = crate::workflow::IssueFromDiffOptions {
+        base: base.map(str::to_string),
+        head: head.map(str::to_string),
+        worktree,
+        strict,
+        max_drafts: max_drafts as usize,
+        max_items: max_items as usize,
+        draft,
+    };
+    crate::api::issue_from_diff_markdown(root, options).map_err(error)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(pr_brief, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_brief_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_check, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_check_text, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_draft, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_draft_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_from_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_from_diff_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(git_worktree_clean, m)?)?;
     m.add_function(wrap_pyfunction!(git_is_clean, m)?)?;
     m.add_function(wrap_pyfunction!(git_status, m)?)?;

@@ -1127,6 +1127,181 @@ def _status(fmt: str, load: bool) -> None:
         _print_effective_excludes()
 
 
+# ── PR intelligence ──────────────────────────────────────────────────────
+
+@main.group()
+def pr():
+    """Semantic PR intelligence built from local Git and the code graph."""
+
+
+@pr.command(name="brief")
+@click.option("--base", default=None, help="Base revision (default: main/master or checked-out branch).")
+@click.option("--head", default=None, help="Head revision (default: HEAD).")
+@click.option("--worktree", is_flag=True, help="Diff the working tree against the base merge-base.")
+@click.option("--max-items", default=200, show_default=True, help="Cap each sorted collection.")
+@click.option("--reviewer-limit", default=3, show_default=True, help="Maximum reviewers to suggest.")
+@click.option("--history-limit", default=10, show_default=True, help="Recent file-history commits considered per touched file.")
+@click.option("--include-emails", is_flag=True, help="Include reviewer emails (names only by default).")
+@click.option("--exclude-author", "exclude_authors", multiple=True, help="Author name or email to omit (case-insensitive).")
+@click.option("--include-bots", is_flag=True, help="Include bot-looking authors.")
+@click.option("--format", "fmt", type=click.Choice(["md", "markdown", "json"]), default="md", show_default=True, help="Markdown for people/forge bodies, JSON for scripts.")
+def pr_brief(base, head, worktree, max_items, reviewer_limit, history_limit,
+             include_emails, exclude_authors, include_bots, fmt):
+    """Semantic PR brief: entity/public-surface delta, blast radius, graph delta and reviewers."""
+    _enter_project()
+    from . import ops
+    try:
+        if fmt == "json":
+            result = ops.pr_brief(
+                ".", base=base, head=head, worktree=worktree,
+                max_items=max_items, reviewer_limit=reviewer_limit,
+                history_limit=history_limit, include_emails=include_emails,
+                exclude_authors=list(exclude_authors), include_bots=include_bots,
+            )
+        else:
+            result = ops.pr_brief_markdown(
+                ".", base=base, head=head, worktree=worktree,
+                max_items=max_items, reviewer_limit=reviewer_limit,
+                history_limit=history_limit, include_emails=include_emails,
+                exclude_authors=list(exclude_authors), include_bots=include_bots,
+            )
+    except ops.OpError as e:
+        _fail(e)
+    if fmt == "json":
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(result)
+
+
+@pr.command(name="check")
+@click.option("--base", default=None, help="Base revision (default: main/master or checked-out branch).")
+@click.option("--head", default=None, help="Head revision (default: HEAD).")
+@click.option("--worktree", is_flag=True, help="Diff the working tree against the base merge-base.")
+@click.option("--max-items", default=200, show_default=True, help="Cap each brief collection before policy evaluation.")
+@click.option("--strict", is_flag=True, help="Treat every triggered finding as a failure.")
+@click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text", show_default=True, help="text for CI logs, json for scripts.")
+def pr_check(base, head, worktree, max_items, strict, fmt):
+    """Pre-PR policy gate: unresolved calls, public breaks, blast radius and cycles."""
+    _enter_project()
+    from . import ops
+    try:
+        if fmt == "json":
+            report = ops.pr_check(
+                ".", base=base, head=head, worktree=worktree,
+                max_items=max_items, strict=strict,
+            )
+            click.echo(json.dumps(report, indent=2))
+            if report.get("status") == "fail":
+                raise SystemExit(1)
+        else:
+            text = ops.pr_check_text(
+                ".", base=base, head=head, worktree=worktree,
+                max_items=max_items, strict=strict,
+            )
+            click.echo(text)
+            if text.startswith("PR check: FAIL"):
+                raise SystemExit(1)
+    except ops.OpError as e:
+        _fail(e)
+
+
+# ── Issue drafts ─────────────────────────────────────────────────────────
+
+@main.group()
+def issue():
+    """Symbol-anchored issue drafts and findings-to-issue export."""
+
+
+@issue.command(name="draft")
+@click.option("--symbol", "symbols", multiple=True, help="Canonical entity id to anchor (repeatable).")
+@click.option("--at", "at", multiple=True, help="FILE:LINE[:COL] coordinate to anchor (repeatable).")
+@click.option("--path", "paths", multiple=True, help="File path whose top-level entities to anchor (repeatable).")
+@click.option("--trace", default=None, help="Stack trace text, a trace file path, or '-' for stdin.")
+@click.option("--depth", default=2, show_default=True, help="Call-graph neighborhood depth (1-10).")
+@click.option("--history-limit", default=10, show_default=True, help="Recent commits to include.")
+@click.option("--owner-limit", default=3, show_default=True, help="Top contributors to include.")
+@click.option("--max-callers", default=50, show_default=True, help="Maximum callers included.")
+@click.option("--max-callees", default=50, show_default=True, help="Maximum callees included.")
+@click.option("--max-targets", default=50, show_default=True, help="Maximum targets included.")
+@click.option("--include-emails", is_flag=True, help="Include author emails (names only by default).")
+@click.option("--exclude-author", "exclude_authors", multiple=True, help="Author name or email to omit (case-insensitive).")
+@click.option("--include-bots", is_flag=True, help="Include bot-looking authors.")
+@click.option("--compact", is_flag=True, help="Compact Markdown for tight context windows.")
+@click.option("--format", "fmt", type=click.Choice(["md", "markdown", "json"]), default="md", show_default=True, help="Markdown for forge issues, JSON for scripts.")
+def issue_draft(symbols, at, paths, trace, depth, history_limit, owner_limit,
+                max_callers, max_callees, max_targets, include_emails,
+                exclude_authors, include_bots, compact, fmt):
+    """Build a symbol-anchored issue draft with call-graph, churn and ownership context."""
+    _enter_project()
+    from . import ops
+    trace_text = trace
+    if trace is not None and trace != "-":
+        candidate = Path(trace)
+        if candidate.is_file():
+            trace_text = candidate.read_text(encoding="utf-8")
+    elif trace == "-":
+        trace_text = sys.stdin.read()
+    try:
+        if fmt == "json":
+            result = ops.issue_draft(
+                ".", symbols=list(symbols), at=list(at), paths=list(paths),
+                trace=trace_text, depth=depth, history_limit=history_limit,
+                owner_limit=owner_limit, max_callers=max_callers,
+                max_callees=max_callees, max_targets=max_targets,
+                include_emails=include_emails,
+                exclude_authors=list(exclude_authors),
+                include_bots=include_bots, compact=compact,
+            )
+        else:
+            result = ops.issue_draft_markdown(
+                ".", symbols=list(symbols), at=list(at), paths=list(paths),
+                trace=trace_text, depth=depth, history_limit=history_limit,
+                owner_limit=owner_limit, max_callers=max_callers,
+                max_callees=max_callees, max_targets=max_targets,
+                include_emails=include_emails,
+                exclude_authors=list(exclude_authors),
+                include_bots=include_bots, compact=compact,
+            )
+    except ops.OpError as e:
+        _fail(e)
+    if fmt == "json":
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(result)
+
+
+@issue.command(name="from-diff")
+@click.option("--base", default=None, help="Base revision (default: main/master or checked-out branch).")
+@click.option("--head", default=None, help="Head revision (default: HEAD).")
+@click.option("--worktree", is_flag=True, help="Diff the working tree against the base merge-base.")
+@click.option("--strict", is_flag=True, help="Treat triggered findings as failures in the included check report.")
+@click.option("--max-drafts", default=50, show_default=True, help="Maximum issue drafts emitted.")
+@click.option("--max-items", default=200, show_default=True, help="Cap each brief collection before policy evaluation.")
+@click.option("--compact", is_flag=True, help="Compact Markdown for tight context windows.")
+@click.option("--format", "fmt", type=click.Choice(["md", "markdown", "json"]), default="md", show_default=True, help="Markdown for forge issues, JSON for scripts.")
+def issue_from_diff(base, head, worktree, strict, max_drafts, max_items, compact, fmt):
+    """Convert `pr check` findings between two revisions into issue drafts."""
+    _enter_project()
+    from . import ops
+    try:
+        if fmt == "json":
+            result = ops.issue_from_diff(
+                ".", base=base, head=head, worktree=worktree, strict=strict,
+                max_drafts=max_drafts, max_items=max_items, compact=compact,
+            )
+        else:
+            result = ops.issue_from_diff_markdown(
+                ".", base=base, head=head, worktree=worktree, strict=strict,
+                max_drafts=max_drafts, max_items=max_items, compact=compact,
+            )
+    except ops.OpError as e:
+        _fail(e)
+    if fmt == "json":
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(result)
+
+
 # ── Git ──────────────────────────────────────────────────────────────────
 
 @main.group()

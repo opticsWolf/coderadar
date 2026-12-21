@@ -495,6 +495,85 @@ def status(ctx, fmt: str):
 
 @cli.group()
 @click.pass_context
+def pr(ctx):
+    """Semantic PR intelligence built from local Git and the code graph."""
+
+
+@pr.command(name='brief')
+@click.option('--base', default=None, help='Base revision (default: main/master or checked-out branch).')
+@click.option('--head', default=None, help='Head revision (default: HEAD).')
+@click.option('--worktree', is_flag=True, help='Diff the working tree against the base merge-base.')
+@click.option('--max-items', default=200, show_default=True, help='Cap each sorted collection.')
+@click.option('--reviewer-limit', default=3, show_default=True, help='Maximum reviewers to suggest.')
+@click.option('--history-limit', default=10, show_default=True, help='Recent file-history commits considered per touched file.')
+@click.option('--include-emails', is_flag=True, help='Include reviewer emails (names only by default).')
+@click.option('--exclude-author', 'exclude_authors', multiple=True, help='Author name or email to omit (case-insensitive).')
+@click.option('--include-bots', is_flag=True, help='Include bot-looking authors.')
+@click.option('--format', 'fmt', type=click.Choice(['md', 'markdown', 'json']), default='md', show_default=True, help='Markdown for people/forge bodies, JSON for scripts.')
+@click.pass_context
+def pr_brief(ctx, base, head, worktree, max_items, reviewer_limit, history_limit, include_emails, exclude_authors, include_bots, fmt):
+    """Semantic PR brief: entity/public-surface delta, blast radius, graph delta and reviewers."""
+    return _run(ctx, locals())
+
+
+@pr.command(name='check')
+@click.option('--base', default=None, help='Base revision (default: main/master or checked-out branch).')
+@click.option('--head', default=None, help='Head revision (default: HEAD).')
+@click.option('--worktree', is_flag=True, help='Diff the working tree against the base merge-base.')
+@click.option('--max-items', default=200, show_default=True, help='Cap each brief collection before policy evaluation.')
+@click.option('--strict', is_flag=True, help='Treat every triggered finding as a failure.')
+@click.option('--format', 'fmt', type=click.Choice(['text', 'json']), default='text', show_default=True, help='text for CI logs, json for scripts.')
+@click.pass_context
+def pr_check(ctx, base, head, worktree, max_items, strict, fmt):
+    """Pre-PR policy gate: unresolved calls, public breaks, blast radius and cycles."""
+    return _run(ctx, locals())
+
+
+@cli.group()
+@click.pass_context
+def issue(ctx):
+    """Symbol-anchored issue drafts and findings-to-issue export."""
+
+
+@issue.command(name='draft')
+@click.option('--symbol', 'symbols', multiple=True, help='Canonical entity id to anchor (repeatable).')
+@click.option('--at', 'at', multiple=True, help='FILE:LINE[:COL] coordinate to anchor (repeatable).')
+@click.option('--path', 'paths', multiple=True, help='File path whose top-level entities to anchor (repeatable).')
+@click.option('--trace', default=None, help="Stack trace text, a trace file path, or '-' for stdin.")
+@click.option('--depth', default=2, show_default=True, help='Call-graph neighborhood depth (1-10).')
+@click.option('--history-limit', default=10, show_default=True, help='Recent commits to include.')
+@click.option('--owner-limit', default=3, show_default=True, help='Top contributors to include.')
+@click.option('--max-callers', default=50, show_default=True, help='Maximum callers included.')
+@click.option('--max-callees', default=50, show_default=True, help='Maximum callees included.')
+@click.option('--max-targets', default=50, show_default=True, help='Maximum targets included.')
+@click.option('--include-emails', is_flag=True, help='Include author emails (names only by default).')
+@click.option('--exclude-author', 'exclude_authors', multiple=True, help='Author name or email to omit (case-insensitive).')
+@click.option('--include-bots', is_flag=True, help='Include bot-looking authors.')
+@click.option('--compact', is_flag=True, help='Compact Markdown for tight context windows.')
+@click.option('--format', 'fmt', type=click.Choice(['md', 'markdown', 'json']), default='md', show_default=True, help='Markdown for forge issues, JSON for scripts.')
+@click.pass_context
+def issue_draft(ctx, symbols, at, paths, trace, depth, history_limit, owner_limit, max_callers, max_callees, max_targets, include_emails, exclude_authors, include_bots, compact, fmt):
+    """Build a symbol-anchored issue draft with call-graph, churn and ownership context."""
+    return _run(ctx, locals())
+
+
+@issue.command(name='from-diff')
+@click.option('--base', default=None, help='Base revision (default: main/master or checked-out branch).')
+@click.option('--head', default=None, help='Head revision (default: HEAD).')
+@click.option('--worktree', is_flag=True, help='Diff the working tree against the base merge-base.')
+@click.option('--strict', is_flag=True, help='Treat triggered findings as failures in the included check report.')
+@click.option('--max-drafts', default=50, show_default=True, help='Maximum issue drafts emitted.')
+@click.option('--max-items', default=200, show_default=True, help='Cap each brief collection before policy evaluation.')
+@click.option('--compact', is_flag=True, help='Compact Markdown for tight context windows.')
+@click.option('--format', 'fmt', type=click.Choice(['md', 'markdown', 'json']), default='md', show_default=True, help='Markdown for forge issues, JSON for scripts.')
+@click.pass_context
+def issue_from_diff(ctx, base, head, worktree, strict, max_drafts, max_items, compact, fmt):
+    """Convert `pr check` findings between two revisions into issue drafts."""
+    return _run(ctx, locals())
+
+
+@cli.group()
+@click.pass_context
 def git(ctx):
     """Git helpers: reads, history, branches, stashes, checkpoints and safe writes."""
 
@@ -1075,4 +1154,4 @@ def watch(ctx, paths, debounce, watch_refs):
     return _run(ctx, locals())
 
 
-__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_branch", "git_branch_create", "git_branch_delete", "git_branch_rename", "git_branches", "git_checkpoint", "git_checkpoint_create", "git_checkpoint_delete", "git_checkpoint_list", "git_checkpoint_prune", "git_checkpoint_restore", "git_cherry_pick", "git_clean", "git_commit", "git_diff", "git_head", "git_init", "git_is_clean", "git_mark", "git_mark_create", "git_mark_delete", "git_mark_list", "git_mark_resolve", "git_merge", "git_rebase", "git_reset_hard", "git_reset_soft", "git_revert", "git_stash", "git_stash_apply", "git_stash_drop", "git_stash_list", "git_stash_pop", "git_stash_push", "git_status", "git_switch", "git_tag", "git_tag_create", "git_tag_delete", "git_tag_list", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]
+__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_branch", "git_branch_create", "git_branch_delete", "git_branch_rename", "git_branches", "git_checkpoint", "git_checkpoint_create", "git_checkpoint_delete", "git_checkpoint_list", "git_checkpoint_prune", "git_checkpoint_restore", "git_cherry_pick", "git_clean", "git_commit", "git_diff", "git_head", "git_init", "git_is_clean", "git_mark", "git_mark_create", "git_mark_delete", "git_mark_list", "git_mark_resolve", "git_merge", "git_rebase", "git_reset_hard", "git_reset_soft", "git_revert", "git_stash", "git_stash_apply", "git_stash_drop", "git_stash_list", "git_stash_pop", "git_stash_push", "git_status", "git_switch", "git_tag", "git_tag_create", "git_tag_delete", "git_tag_list", "history", "import_annotations", "init", "issue", "issue_draft", "issue_from_diff", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "pr", "pr_brief", "pr_check", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]

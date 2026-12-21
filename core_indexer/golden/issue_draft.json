@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "title": "Investigate `public_api` in `core.py`:1",
+  "summary": "Symbol-anchored issue draft for `core.py::public_api` (function) at `core.py:1`. 2 caller(s), 0 callee(s); 3 recent change(s); 2 owner(s).",
+  "targets": [
+    {
+      "entity_id": "core.py::public_api",
+      "kind": "function",
+      "name": "public_api",
+      "file": "core.py",
+      "line": 1,
+      "end_line": 2,
+      "signature": "public_api(value, scale = 1)",
+      "source": "symbol",
+      "query": "core.py::public_api"
+    }
+  ],
+  "call_graph": {
+    "max_depth": 1,
+    "callers": [
+      {
+        "entity_id": "app.py::handler",
+        "kind": "function",
+        "name": "handler",
+        "file": "app.py",
+        "line": 5,
+        "end_line": 6,
+        "depth": 1,
+        "confidence": 0.85,
+        "provenance": "heuristic"
+      },
+      {
+        "entity_id": "other.py::other_entry",
+        "kind": "function",
+        "name": "other_entry",
+        "file": "other.py",
+        "line": 4,
+        "end_line": 5,
+        "depth": 1,
+        "confidence": 0.85,
+        "provenance": "heuristic"
+      }
+    ],
+    "callees": [],
+    "callers_total": 2,
+    "callees_total": 0,
+    "truncated": false
+  },
+  "recent_changes": [
+    {
+      "commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+      "author": "Carol",
+      "email": null,
+      "timestamp": "2026-03-01T10:00:00.000000Z",
+      "message": "polish",
+      "file": "core.py",
+      "files": [
+        "core.py"
+      ],
+      "previous_path": null,
+      "similarity": null,
+      "targets": [
+        "core.py::public_api"
+      ]
+    },
+    {
+      "commit": "1f56a237c2c69e6619946aa034df3bf0b39a6e7e",
+      "author": "Bob",
+      "email": null,
+      "timestamp": "2026-02-01T10:00:00.000000Z",
+      "message": "feature",
+      "file": "core.py",
+      "files": [
+        "core.py"
+      ],
+      "previous_path": null,
+      "similarity": null,
+      "targets": [
+        "core.py::public_api"
+      ]
+    },
+    {
+      "commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+      "author": "Alice",
+      "email": null,
+      "timestamp": "2026-01-01T10:00:00.000000Z",
+      "message": "base",
+      "file": "core.py",
+      "files": [
+        "core.py"
+      ],
+      "previous_path": null,
+      "similarity": null,
+      "targets": [
+        "core.py::public_api"
+      ]
+    }
+  ],
+  "ownership": [
+    {
+      "author": "Carol",
+      "email": null,
+      "score": 1.0,
+      "lines": 1,
+      "commits": 1,
+      "entities": [
+        "core.py::public_api"
+      ]
+    },
+    {
+      "author": "Bob",
+      "email": null,
+      "score": 0.5236,
+      "lines": 1,
+      "commits": 1,
+      "entities": [
+        "core.py::public_api"
+      ]
+    }
+  ],
+  "environment": {
+    "branch": "main",
+    "head_sha": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+    "detached": false,
+    "unborn": false,
+    "is_clean": true,
+    "dirty_files": [],
+    "os": "windows",
+    "arch": "x86_64",
+    "lsp": {
+      "enabled": false,
+      "override_threshold": 0.9,
+      "configured_servers": [
+        "c",
+        "cpp",
+        "go",
+        "python",
+        "rust",
+        "typescript"
+      ],
+      "configured_plugins": []
+    }
+  },
+  "related_files": [
+    "app.py",
+    "core.py",
+    "other.py"
+  ],
+  "policy_finding": null,
+  "truncated": false,
+  "truncation": {
+    "targets_total": 1,
+    "targets_shown": 1,
+    "callers_total": 2,
+    "callers_shown": 2,
+    "callees_total": 0,
+    "callees_shown": 0,
+    "churn_total": 3,
+    "churn_shown": 3,
+    "ownership_total": 2,
+    "ownership_shown": 2
+  }
+}

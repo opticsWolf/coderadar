@@ -26,6 +26,7 @@ that foundation with capabilities CodeGraph doesn't have:
 | **Mutate code** | ❌ Read-only | ✅ AST-aware body replacement, indent preservation, WriteGuard safety |
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
 | **History & Git management** | ❌ | ✅ 100% pure-`gix` Git in Rust: history/bytes (`as-of`, `changes-between`, `history`), blame/diff/branches, marks, shadow checkpoints, stashes, safe history/recovery writes and opt-in local writes |
+| **PR & issue intelligence** | ❌ | ✅ Offline, forge-agnostic semantic PR briefs, pre-PR policy gates, symbol/stack-trace issue drafts and findings-to-issue export (`gh`/`glab` piping) |
 | **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.20 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
 | **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
 | **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
@@ -46,7 +47,9 @@ thread-safe handle with typed, serde-serializable parameters and rows for the
 `git_init`, branch/tag/mark/checkpoint management, `git_commit`, `git_switch`,
 `git_merge`, `git_reset_soft`, `git_cherry_pick`, `git_revert`, `git_rebase`,
 `git_reset_hard`, `git_clean`, `git_checkpoint_restore`, and
-`git_stash_push/list/apply/pop/drop`). Each `Project` owns a
+`git_stash_push/list/apply/pop/drop`) plus the typed workflow methods
+`pr_brief`, `pr_check`, `issue_draft`, `issue_from_diff` (JSON rows and
+Markdown/text renderers). Each `Project` owns a
 per-root engine with one published graph generation; matching same-root opens
 reuse the resident engine, alternating roots do not reload, and writers
 serialize per canonical root without blocking reads on other roots. Mutations
@@ -100,7 +103,7 @@ committed bytes come from `.git` through `gix`.
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
 | **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
-| **Surfaces** | Rust library `Project` API · CLI · MCP 80 tools (33 shared + 47 Rust-only helpers) · Python shim `coderadar` |
+| **Surfaces** | Rust library `Project` API · CLI · MCP 83 tools (33 shared + 50 Rust-only helpers) · Python shim `coderadar` |
 | **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
@@ -140,6 +143,12 @@ coderadar as-of "2025-01-15T10:00:00Z" --valid
 coderadar as-of --at HEAD~5 --valid
 coderadar changes-between --t1 T1 --t2 T2 --valid
 coderadar history src/auth.py
+
+# PR intelligence and policy gate (offline; pipe Markdown to gh/glab)
+coderadar pr brief --base origin/main --format md | gh pr create --fill-first --body-file -
+coderadar pr check --base origin/main --strict
+coderadar issue draft --at src/auth.py:42 --format md | gh issue create --title "Bad token check" --body-file -
+coderadar issue from-diff --base origin/main --format json
 
 # Annotations, comments and open items (requires live OKFgraph owner)
 coderadar annotate "src/auth.py::validate_user" "- [ ] validate email domain"
@@ -290,6 +299,77 @@ The old Macrame ledger stubs `ingest_history`, `reingest_merged_commits`,
 `record_branch_addresses`, and `record_git_marks` were removed or replaced as
 described above.
 
+## PR briefs, policy checks and issue drafts
+
+Issue & PR Intelligence is **offline-first and forge-agnostic**: CodeRadar
+reads `.git` through pure `gix` and the code graph, never embeds GitHub/GitLab
+tokens or network clients, and emits deterministic `schema_version = 1` JSON
+plus Markdown for `gh`/`glab` or agent tools. Every capability is available
+across typed Rust `Project`, CLI, MCP and Python:
+
+| Capability | CLI | MCP | Python |
+| :--- | :--- | :--- | :--- |
+| **Semantic PR brief** | `coderadar pr brief [--base REV] [--head REV \| --worktree] [--format md\|json]` | `coderadar_pr_brief` | `ops.pr_brief` / `CodeGraph.pr_brief` |
+| **Pre-PR policy gate** | `coderadar pr check [--base REV] [--strict] [--format text\|json]` | `coderadar_pr_check` | `ops.pr_check` / `CodeGraph.pr_check` |
+| **Issue draft** | `coderadar issue draft --symbol ID \| --at FILE:LINE \| --path FILE \| --trace FILE\|- [--compact]` | `coderadar_issue_draft` | `ops.issue_draft` / `CodeGraph.issue_draft` |
+| **Findings-to-issue** | `coderadar issue from-diff --base REV [--max-drafts N]` | via `pr_check` + `issue_draft` | `ops.issue_from_diff` / `CodeGraph.issue_from_diff` |
+
+- **`pr brief`** diffs the graph between base (default: `main`/`master`, then
+  checked-out branch, then first local branch; starts at merge-base) and head
+  (default `HEAD`, or `--worktree` for dirty edits). Reports added/modified/
+  renamed/deleted entities by module, public-surface signature/removal changes,
+  fan-in blast radius (LSP `1.0` vs heuristic `0.5`), new cross-module edges,
+  new file cycles, confidence drops, new unresolved calls, and top reviewers
+  from entity-span blame plus rename-aware path history. Reviewer and owner
+  emails are omitted unless `--include-emails`; bot-looking authors are omitted
+  unless `--include-bots`; `--max-items` trims every sorted collection with
+  explicit `truncated` + `truncation` counters.
+- **`pr check`** evaluates `[pr.check]` rules: `max_new_unresolved` (default
+  `0`), `allow_public_breaks` (default `false`), `blast_radius_warn_threshold`
+  (default `5.0`; `0` disables; edits without test-path changes that exceed
+  the fan-in threshold warn), `forbid_new_cycles` (default `true`), and
+  `mode = "warn" | "fail"` (default `"warn"`). Findings carry `rule`,
+  `severity`, `file:line:col`, `entity_id` and `related_ids`. Warn mode exits
+  `0`; `--strict` or `mode = "fail"` exits `1` when triggered.
+- **`issue draft`** anchors to canonical entity ids, `file:line[:col]`,
+  file paths (top-level entities), or pasted stack traces from
+  Python/JS/TS/Rust/Go/C/C++/Java frames (`--trace -` reads stdin). It returns
+  callers/callees by depth (default 2; 1-10) with confidence/provenance,
+  rename-aware churn, exact entity-span ownership, a pure environment snapshot
+  (branch, HEAD, cleanliness, OS, configured LSP summary), related files and
+  optional policy finding. Missing symbols raise `NotFound`; replacements are
+  never fabricated. `--compact` produces smaller Markdown for agents.
+- **`issue from-diff`** turns each `pr check` finding into an
+  `IssueDraft` carrying `policy_finding`; `max_drafts` returns explicit
+  `drafts_total`/`truncated`, and removed or deleted targets keep an honest
+  empty-target draft with related files instead of inventing an entity.
+
+```toml
+[pr.check]
+max_new_unresolved = 0
+allow_public_breaks = false
+blast_radius_warn_threshold = 5.0
+forbid_new_cycles = true
+mode = "warn"   # "fail" gates CI without --strict
+```
+
+Zero-friction forge piping (posting stays outside CodeRadar):
+
+```bash
+# PR body from the semantic brief
+coderadar pr brief --base origin/main --format md | gh pr create --fill-first --body-file -
+
+# File a symbol-anchored bug report
+coderadar issue draft --at src/lsp.rs:214 --format md | gh issue create \
+  --title "LSP timeout on cold start" --body-file -
+
+# GitLab
+coderadar pr brief --base origin/main --format md | glab mr create --description "$(cat -)"
+```
+
+See [`docs/CI.md`](docs/CI.md) for a reusable GitHub Actions workflow with
+`pr check` gating and sticky PR brief comments.
+
 ## Python API
 
 ```python
@@ -353,6 +433,13 @@ graph.stash_push(message="wip")
 graph.switch("feature", keep_dirty=True)
 graph.mark_create("baseline", dry_run=False)
 
+# PR/issue intelligence (offline, deterministic; also top-level coderadar.* / coderadar.ops.*)
+brief = graph.pr_brief(base="origin/main")            # dict, schema_version = 1
+check = graph.pr_check(base="origin/main", strict=True)  # status: "pass" | "warn" | "fail"
+draft = graph.issue_draft(symbol="src/auth.py::validate_user", compact=True)
+issues = graph.issue_from_diff(base="origin/main", max_drafts=10)
+print(graph.pr_brief_markdown(base="origin/main"))
+
 # Annotations/comments/open items are OKFgraph proxies (need [okfgraph] enabled + okf serve)
 note = graph.annotate("src/auth.py::validate_user", "- [ ] check domain rule\n")
 versions = graph.annotations_on("src/auth.py::validate_user")
@@ -394,12 +481,15 @@ The server key is yours: `"cr"` works identically and keeps client configs
 short. Tool names keep the full `coderadar_` prefix either way — the key names
 the server, the prefix names the tools.
 
-The Rust MCP server exposes 80 tools: the 33 shared `coderadar_*` tools plus
-47 Rust-only helpers:
+The Rust MCP server exposes 83 tools: the 33 shared `coderadar_*` tools plus
+50 Rust-only helpers:
 
 - Existing helpers: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
   `cycles`, `coupling`.
+- Workflow extras: `coderadar_pr_brief`, `coderadar_pr_check`,
+  `coderadar_issue_draft` (offline PR brief, policy gate, and anchored issue
+  draft; findings-to-issue export is the CLI/Python `issue from-diff`).
 - Git extras: `coderadar_git_head`, `coderadar_git_status`,
   `coderadar_git_is_clean`, `coderadar_git_blame`, `coderadar_git_diff`,
   `coderadar_git_branches`, `coderadar_git_tags`, `coderadar_git_tag_create`,

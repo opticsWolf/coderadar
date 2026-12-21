@@ -388,6 +388,41 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
         );
     }
 
+    if let Some(pr) = section(root, "pr")? {
+        if let Some(check) = section(pr, "check")? {
+            take!(
+                check,
+                "max_new_unresolved",
+                "pr.check.max_new_unresolved",
+                config.pr.check.max_new_unresolved,
+                usize
+            );
+            take!(
+                check,
+                "allow_public_breaks",
+                "pr.check.allow_public_breaks",
+                config.pr.check.allow_public_breaks,
+                bool
+            );
+            take!(
+                check,
+                "blast_radius_warn_threshold",
+                "pr.check.blast_radius_warn_threshold",
+                config.pr.check.blast_radius_warn_threshold,
+                f64
+            );
+            take!(
+                check,
+                "forbid_new_cycles",
+                "pr.check.forbid_new_cycles",
+                config.pr.check.forbid_new_cycles,
+                bool
+            );
+            take!(check, "mode", "pr.check.mode", config.pr.check.mode, String);
+        }
+        config.pr.validate()?;
+    }
+
     if let Some(an) = section(root, "analysis")? {
         take!(
             an,
@@ -976,6 +1011,14 @@ const WATCH_SCHEMA: &[(&str, Schema)] = &[
     ("max_file_size_bytes", Schema::Leaf),
 ];
 const GIT_SCHEMA: &[(&str, Schema)] = &[("allow_write", Schema::Leaf)];
+const PR_CHECK_SCHEMA: &[(&str, Schema)] = &[
+    ("max_new_unresolved", Schema::Leaf),
+    ("allow_public_breaks", Schema::Leaf),
+    ("blast_radius_warn_threshold", Schema::Leaf),
+    ("forbid_new_cycles", Schema::Leaf),
+    ("mode", Schema::Leaf),
+];
+const PR_SCHEMA: &[(&str, Schema)] = &[("check", Schema::Table(PR_CHECK_SCHEMA))];
 const OKFGRAPH_EMBEDDING_SCHEMA: &[(&str, Schema)] = &[
     ("model", Schema::Leaf),
     ("dimension", Schema::Leaf),
@@ -1007,6 +1050,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("query", Schema::Table(QUERY_SCHEMA)),
     ("watch", Schema::Table(WATCH_SCHEMA)),
     ("git", Schema::Table(GIT_SCHEMA)),
+    ("pr", Schema::Table(PR_SCHEMA)),
     ("okfgraph", Schema::Table(OKFGRAPH_SCHEMA)),
     (
         "analysis",

@@ -1020,6 +1020,395 @@ fn diff(
     )
 }
 
+fn pr_brief_options(
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> Result<core_indexer::workflow::PrBriefOptions, String> {
+    if max_items <= 0 {
+        return Err("InvalidRequest: max_items must be at least 1".to_string());
+    }
+    if reviewer_limit < 0 || history_limit < 0 {
+        return Err(
+            "InvalidRequest: reviewer_limit and history_limit must not be negative".to_string(),
+        );
+    }
+    Ok(core_indexer::workflow::PrBriefOptions {
+        base,
+        head,
+        worktree,
+        max_items: max_items as usize,
+        reviewer_limit: reviewer_limit as usize,
+        history_limit: history_limit as usize,
+        include_emails,
+        exclude_authors: exclude_authors.unwrap_or_default(),
+        include_bots,
+    })
+}
+
+/// `pr_brief`.
+#[pyfunction]
+#[pyo3(name = "pr_brief", signature = (repo=String::from("."), base=None, head=None, worktree=false, max_items=200, reviewer_limit=3, history_limit=10, include_emails=false, exclude_authors=None, include_bots=false))]
+fn pr_brief(
+    py: Python<'_>,
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> PyResult<Py<PyAny>> {
+    let options = pr_brief_options(
+        base,
+        head,
+        worktree,
+        max_items,
+        reviewer_limit,
+        history_limit,
+        include_emails,
+        exclude_authors,
+        include_bots,
+    )
+    .map_err(error)?;
+    value_result(py, core_indexer::api::pr_brief_json(&repo, options))
+}
+
+/// `pr_brief_markdown`.
+#[pyfunction]
+#[pyo3(name = "pr_brief_markdown", signature = (repo=String::from("."), base=None, head=None, worktree=false, max_items=200, reviewer_limit=3, history_limit=10, include_emails=false, exclude_authors=None, include_bots=false))]
+fn pr_brief_markdown(
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    max_items: i64,
+    reviewer_limit: i64,
+    history_limit: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+) -> PyResult<String> {
+    let options = pr_brief_options(
+        base,
+        head,
+        worktree,
+        max_items,
+        reviewer_limit,
+        history_limit,
+        include_emails,
+        exclude_authors,
+        include_bots,
+    )
+    .map_err(error)?;
+    core_indexer::api::pr_brief_markdown(&repo, options).map_err(error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_draft_options_from_args(
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> Result<core_indexer::workflow::IssueDraftOptions, String> {
+    if !(1..=10).contains(&depth) {
+        return Err("InvalidRequest: depth must be between 1 and 10".to_string());
+    }
+    if history_limit < 0 || owner_limit < 0 || max_callers < 0 || max_callees < 0 || max_targets < 1
+    {
+        return Err(
+            "InvalidRequest: limits must be non-negative and max_targets must be at least 1"
+                .to_string(),
+        );
+    }
+    Ok(core_indexer::workflow::IssueDraftOptions {
+        symbols: symbols.unwrap_or_default(),
+        at: at.unwrap_or_default(),
+        paths: paths.unwrap_or_default(),
+        trace,
+        depth: depth as usize,
+        history_limit: history_limit as usize,
+        owner_limit: owner_limit as usize,
+        max_callers: max_callers as usize,
+        max_callees: max_callees as usize,
+        max_targets: max_targets as usize,
+        include_emails,
+        exclude_authors: exclude_authors.unwrap_or_default(),
+        include_bots,
+        compact,
+    })
+}
+
+/// `pr_check`.
+#[pyfunction]
+#[pyo3(name = "pr_check", signature = (repo=String::from("."), base=None, head=None, worktree=false, max_items=200, strict=false))]
+fn pr_check(
+    py: Python<'_>,
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    max_items: i64,
+    strict: bool,
+) -> PyResult<Py<PyAny>> {
+    if max_items <= 0 {
+        return Err(error(
+            "InvalidRequest: max_items must be at least 1".to_string(),
+        ));
+    }
+    let options = core_indexer::workflow::PrCheckOptions {
+        base,
+        head,
+        worktree,
+        max_items: max_items as usize,
+        strict,
+    };
+    value_result(py, core_indexer::api::pr_check_json(&repo, options))
+}
+
+/// `pr_check_text`.
+#[pyfunction]
+#[pyo3(name = "pr_check_text", signature = (repo=String::from("."), base=None, head=None, worktree=false, max_items=200, strict=false))]
+fn pr_check_text(
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    max_items: i64,
+    strict: bool,
+) -> PyResult<String> {
+    if max_items <= 0 {
+        return Err(error(
+            "InvalidRequest: max_items must be at least 1".to_string(),
+        ));
+    }
+    let options = core_indexer::workflow::PrCheckOptions {
+        base,
+        head,
+        worktree,
+        max_items: max_items as usize,
+        strict,
+    };
+    core_indexer::api::pr_check_text(&repo, options).map_err(error)
+}
+
+/// `issue_draft`.
+#[pyfunction]
+#[pyo3(name = "issue_draft", signature = (repo=String::from("."), symbols=None, at=None, paths=None, trace=None, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+#[allow(clippy::too_many_arguments)]
+fn issue_draft(
+    py: Python<'_>,
+    repo: String,
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<Py<PyAny>> {
+    let options = issue_draft_options_from_args(
+        symbols,
+        at,
+        paths,
+        trace,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(error)?;
+    value_result(py, core_indexer::api::issue_draft_json(&repo, options))
+}
+
+/// `issue_draft_markdown`.
+#[pyfunction]
+#[pyo3(name = "issue_draft_markdown", signature = (repo=String::from("."), symbols=None, at=None, paths=None, trace=None, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+#[allow(clippy::too_many_arguments)]
+fn issue_draft_markdown(
+    repo: String,
+    symbols: Option<Vec<String>>,
+    at: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    trace: Option<String>,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<String> {
+    let options = issue_draft_options_from_args(
+        symbols,
+        at,
+        paths,
+        trace,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(error)?;
+    core_indexer::api::issue_draft_markdown(&repo, options).map_err(error)
+}
+
+/// `issue_from_diff`.
+#[pyfunction]
+#[pyo3(name = "issue_from_diff", signature = (repo=String::from("."), base=None, head=None, worktree=false, strict=false, max_drafts=50, max_items=200, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+#[allow(clippy::too_many_arguments)]
+fn issue_from_diff(
+    py: Python<'_>,
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    strict: bool,
+    max_drafts: i64,
+    max_items: i64,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<Py<PyAny>> {
+    if max_drafts <= 0 || max_items <= 0 {
+        return Err(error(
+            "InvalidRequest: max_drafts and max_items must be at least 1".to_string(),
+        ));
+    }
+    let draft = issue_draft_options_from_args(
+        None,
+        None,
+        None,
+        None,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(error)?;
+    let options = core_indexer::workflow::IssueFromDiffOptions {
+        base,
+        head,
+        worktree,
+        strict,
+        max_drafts: max_drafts as usize,
+        max_items: max_items as usize,
+        draft,
+    };
+    value_result(py, core_indexer::api::issue_from_diff_json(&repo, options))
+}
+
+/// `issue_from_diff_markdown`.
+#[pyfunction]
+#[pyo3(name = "issue_from_diff_markdown", signature = (repo=String::from("."), base=None, head=None, worktree=false, strict=false, max_drafts=50, max_items=200, depth=2, history_limit=10, owner_limit=3, max_callers=50, max_callees=50, max_targets=50, include_emails=false, exclude_authors=None, include_bots=false, compact=false))]
+#[allow(clippy::too_many_arguments)]
+fn issue_from_diff_markdown(
+    repo: String,
+    base: Option<String>,
+    head: Option<String>,
+    worktree: bool,
+    strict: bool,
+    max_drafts: i64,
+    max_items: i64,
+    depth: i64,
+    history_limit: i64,
+    owner_limit: i64,
+    max_callers: i64,
+    max_callees: i64,
+    max_targets: i64,
+    include_emails: bool,
+    exclude_authors: Option<Vec<String>>,
+    include_bots: bool,
+    compact: bool,
+) -> PyResult<String> {
+    if max_drafts <= 0 || max_items <= 0 {
+        return Err(error(
+            "InvalidRequest: max_drafts and max_items must be at least 1".to_string(),
+        ));
+    }
+    let draft = issue_draft_options_from_args(
+        None,
+        None,
+        None,
+        None,
+        depth,
+        history_limit,
+        owner_limit,
+        max_callers,
+        max_callees,
+        max_targets,
+        include_emails,
+        exclude_authors,
+        include_bots,
+        compact,
+    )
+    .map_err(error)?;
+    let options = core_indexer::workflow::IssueFromDiffOptions {
+        base,
+        head,
+        worktree,
+        strict,
+        max_drafts: max_drafts as usize,
+        max_items: max_items as usize,
+        draft,
+    };
+    core_indexer::api::issue_from_diff_markdown(&repo, options).map_err(error)
+}
+
 /// `git_status`.
 #[pyfunction]
 #[pyo3(name = "git_status", signature = (repo=String::from(".")))]
@@ -3346,6 +3735,14 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(head, m)?)?;
     m.add_function(wrap_pyfunction!(is_clean, m)?)?;
     m.add_function(wrap_pyfunction!(blame, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_brief, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_brief_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_check, m)?)?;
+    m.add_function(wrap_pyfunction!(pr_check_text, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_draft, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_draft_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_from_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(issue_from_diff_markdown, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(git_status, m)?)?;
     m.add_function(wrap_pyfunction!(git_init, m)?)?;

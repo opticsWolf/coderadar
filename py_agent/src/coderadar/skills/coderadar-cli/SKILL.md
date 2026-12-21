@@ -1,6 +1,6 @@
 ---
 name: coderadar-cli
-description: "Use the CodeRadar CLI in a terminal for codebase intelligence: init, status, reindex, query, traverse, callers/callees, and mutations on an indexed project. Use when MCP is unavailable, for scripting, or to create/refresh the .coderadar/ cache the coderadar-mcp skill queries. Teaches current command names (pre-0.13 aliases removed) and installs the bundled MCP + CLI skill packs (`coderadar skills install`)."
+description: "Use the CodeRadar CLI in a terminal for codebase intelligence: init, status, reindex, query, traverse, callers/callees, PR briefs and checks, issue drafts from symbols/files/stack traces, and mutations on an indexed project. Use when MCP is unavailable, for scripting, CI gates, or forge piping (`gh`/`glab`), or to create/refresh the .coderadar/ cache the coderadar-mcp skill queries. Teaches current command names (pre-0.13 aliases removed) and installs the bundled MCP + CLI skill packs (`coderadar skills install`)."
 ---
 
 # CodeRadar CLI
@@ -152,6 +152,71 @@ surfaces (`Applied`, `RolledBack`, `RejectedStale`, `RejectedPolicy`,
 complete `failure`, per-file, `sync`, and recovery-path structure. Exit
 codes are 0 for `Applied`/dry-run, 2 for stale/policy refusals, and 1 for
 rollback and incomplete outcomes.
+
+### PR and issue intelligence (offline, forge-agnostic)
+
+```bash
+coderadar pr brief [--base REV] [--head REV | --worktree] \
+                   [--max-items 200] [--reviewer-limit 3] [--history-limit 10] \
+                   [--include-emails] [--exclude-author NAME]... [--include-bots] \
+                   [--format md|markdown|json]
+coderadar pr check [--base REV] [--head REV | --worktree] [--max-items 200] \
+                   [--strict] [--format text|json]
+coderadar issue draft [--symbol ID]... [--at FILE:LINE[:COL]]... [--path PATH]... \
+                      [--trace TEXT|FILE|-] [--depth 2] [--history-limit 10] \
+                      [--owner-limit 3] [--max-callers 50] [--max-callees 50] \
+                      [--max-targets 50] [--include-emails] \
+                      [--exclude-author NAME]... [--include-bots] [--compact] \
+                      [--format md|markdown|json]
+coderadar issue from-diff [--base REV] [--head REV | --worktree] [--strict] \
+                          [--max-drafts 50] [--max-items 200] [--compact] \
+                          [--format md|markdown|json]
+```
+
+`pr brief` summarizes the semantic entity and public-surface delta, ranked
+blast radius, graph delta (new cross-module edges, confidence drops, new
+cycles, unresolved calls) and committed/suggested reviewers. Markdown is the
+default for people and forge bodies; `--format json` emits the stable
+`schema_version = 1` contract with explicit `truncated` / `truncation`
+counters. Reviewer and owner emails are omitted unless `--include-emails`.
+`--worktree` diffs uncommitted edits against the base merge-base and cannot be
+combined with `--head`.
+
+`pr check` evaluates `[pr.check]` policy rules over the same diff:
+`max_new_unresolved` (default 0), `allow_public_breaks` (default false),
+`blast_radius_warn_threshold` (default 5.0, `0` disables),
+`forbid_new_cycles` (default true), and `mode = "warn" | "fail"` (default
+warn). It prints findings with `file:line:col` and entity ids; `--strict`
+(or `mode = "fail"`) turns triggered warnings into failures. Warn mode exits
+0, fail mode exits 1; usage/input errors exit 2.
+
+`issue draft` anchors to canonical entity ids, `file:line[:col]`, paths
+(top-level entities), or a pasted stack trace (Python/JS/TS/Rust/Go/C/C++/
+Java-style frames; `--trace` accepts literal text, a file path, or `-` for
+stdin). It returns the call-graph neighborhood, rename-aware recent churn,
+exact-span ownership, a pure environment snapshot, and optional policy
+finding. `--depth` is 1-10 (default 2); `--compact` trims Markdown tables for
+tight agent context windows. Unknown targets return `NotFound` — no symbol is
+invented.
+
+`issue from-diff` converts each `pr check` finding into a draft carrying the
+`policy_finding`. Truncation via `--max-drafts` is reported with
+`drafts_total` and `truncated`; removed/deleted targets keep an honest
+empty-target draft with related files.
+
+Forge posting stays outside CodeRadar (no tokens, no network calls):
+
+```bash
+# PR body from the semantic brief, then local policy gate before push
+coderadar pr brief --base origin/main --format md | gh pr create --fill-first --body-file -
+coderadar pr check --base origin/main --strict
+
+# File a symbol-anchored bug report
+coderadar issue draft --at src/lsp.rs:214 --format md | gh issue create --title "LSP timeout on cold start" --body-file -
+
+# GitLab equivalents
+coderadar pr brief --base origin/main --format md | glab mr create --description "$(cat -)"
+```
 
 ### Local process
 

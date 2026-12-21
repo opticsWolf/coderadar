@@ -135,6 +135,9 @@ fn annotations_for(name: &str) -> Option<Value> {
         "coderadar_resolve" | "coderadar_as_of" | "coderadar_changes_between" => (true, true, true),
         "coderadar_explore"
         | "coderadar_history_of"
+        | "coderadar_pr_brief"
+        | "coderadar_pr_check"
+        | "coderadar_issue_draft"
         | "coderadar_branches"
         | "coderadar_git_head"
         | "coderadar_git_status"
@@ -359,6 +362,52 @@ const ARG_ORDER: &[(&str, &[&str])] = &[
     (
         "coderadar_coupling",
         &["min_fanout", "min_complexity", "types", "project_path"],
+    ),
+    (
+        "coderadar_pr_brief",
+        &[
+            "base",
+            "head",
+            "worktree",
+            "max_items",
+            "reviewer_limit",
+            "history_limit",
+            "include_emails",
+            "exclude_authors",
+            "include_bots",
+            "project_path",
+        ],
+    ),
+    (
+        "coderadar_pr_check",
+        &[
+            "base",
+            "head",
+            "worktree",
+            "max_items",
+            "strict",
+            "project_path",
+        ],
+    ),
+    (
+        "coderadar_issue_draft",
+        &[
+            "symbols",
+            "at",
+            "paths",
+            "trace",
+            "depth",
+            "history_limit",
+            "owner_limit",
+            "max_callers",
+            "max_callees",
+            "max_targets",
+            "include_emails",
+            "exclude_authors",
+            "include_bots",
+            "compact",
+            "project_path",
+        ],
     ),
 ];
 
@@ -1006,11 +1055,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 80);
+        assert_eq!(specs.len(), 83);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 80);
+        assert_eq!(names.len(), 83);
     }
 
     #[test]

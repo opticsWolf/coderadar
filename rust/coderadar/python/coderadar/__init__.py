@@ -128,6 +128,14 @@ create_entity = _native.create_entity
 update_file = _native.update_file
 
 blame = _native.blame
+pr_brief = _native.pr_brief
+pr_brief_markdown = _native.pr_brief_markdown
+pr_check = _native.pr_check
+pr_check_text = _native.pr_check_text
+issue_draft = _native.issue_draft
+issue_draft_markdown = _native.issue_draft_markdown
+issue_from_diff = _native.issue_from_diff
+issue_from_diff_markdown = _native.issue_from_diff_markdown
 branches = _native.branches
 as_of = _native.as_of
 history_of = _native.history_of
@@ -330,6 +338,14 @@ __all__ = [
     'open_items',
     'parse_names',
     'prefer_in_dir',
+    'pr_brief',
+    'pr_brief_markdown',
+    'pr_check',
+    'pr_check_text',
+    'issue_draft',
+    'issue_draft_markdown',
+    'issue_from_diff',
+    'issue_from_diff_markdown',
     'query',
     'query_usage',
     'read_source',

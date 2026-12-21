@@ -630,6 +630,67 @@
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     }
    }
+  },
+  {
+   "name": "coderadar_pr_brief",
+   "description": "Semantic PR brief over the local Git diff and code graph: changed entities, public-surface changes, blast radius, graph delta, committed and suggested reviewers. Offline, deterministic, read-only.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_pr_briefArguments",
+    "properties": {
+     "base": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Base"},
+     "head": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Head"},
+     "worktree": {"type": "boolean", "default": false, "title": "Worktree"},
+     "max_items": {"type": "integer", "minimum": 1, "default": 200, "title": "Max Items"},
+     "reviewer_limit": {"type": "integer", "minimum": 0, "default": 3, "title": "Reviewer Limit"},
+     "history_limit": {"type": "integer", "minimum": 0, "default": 10, "title": "History Limit"},
+     "include_emails": {"type": "boolean", "default": false, "title": "Include Emails"},
+     "exclude_authors": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Exclude Authors"},
+     "include_bots": {"type": "boolean", "default": false, "title": "Include Bots"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_pr_check",
+   "description": "Pre-PR policy gate over the semantic diff: newly unresolved calls, public API breaks, high blast-radius edits without test changes, and new cross-module cycles. Offline, deterministic, read-only.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_pr_checkArguments",
+    "properties": {
+     "base": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Base"},
+     "head": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Head"},
+     "worktree": {"type": "boolean", "default": false, "title": "Worktree"},
+     "max_items": {"type": "integer", "minimum": 1, "default": 200, "title": "Max Items"},
+     "strict": {"type": "boolean", "default": false, "title": "Strict"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_issue_draft",
+   "description": "Build a symbol-anchored issue draft from a canonical entity id, file:line[:col], paths, or a pasted stack trace. Includes call-graph neighborhood, recent rename-aware churn, exact-span ownership and a pure environment snapshot. Offline, deterministic, read-only.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_issue_draftArguments",
+    "properties": {
+     "symbols": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Symbols"},
+     "at": {"type": "array", "items": {"type": "string"}, "default": [], "title": "At"},
+     "paths": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Paths"},
+     "trace": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Trace"},
+     "depth": {"type": "integer", "minimum": 1, "maximum": 10, "default": 2, "title": "Depth"},
+     "history_limit": {"type": "integer", "minimum": 0, "default": 10, "title": "History Limit"},
+     "owner_limit": {"type": "integer", "minimum": 0, "default": 3, "title": "Owner Limit"},
+     "max_callers": {"type": "integer", "minimum": 0, "default": 50, "title": "Max Callers"},
+     "max_callees": {"type": "integer", "minimum": 0, "default": 50, "title": "Max Callees"},
+     "max_targets": {"type": "integer", "minimum": 1, "default": 50, "title": "Max Targets"},
+     "include_emails": {"type": "boolean", "default": false, "title": "Include Emails"},
+     "exclude_authors": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Exclude Authors"},
+     "include_bots": {"type": "boolean", "default": false, "title": "Include Bots"},
+     "compact": {"type": "boolean", "default": false, "title": "Compact"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
   }
  ]
 }

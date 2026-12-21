@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "base_ref": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_ref": "HEAD",
+  "base_commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+  "worktree": false,
+  "summary": {
+    "entity_counts": {
+      "added": 3,
+      "modified": 1,
+      "removed": 1,
+      "renamed": 1
+    },
+    "public_surface_count": 6,
+    "blast_radius_count": 2,
+    "reviewer_count": 3,
+    "changed_files": [
+      "app.py",
+      "core.py",
+      "other.py"
+    ]
+  },
+  "entity_delta": {
+    "added": [
+      {
+        "id": "app.py::bridge",
+        "kind": "function",
+        "name": "bridge",
+        "file": "app.py",
+        "module": "app.py::module",
+        "package": ".",
+        "line": 11,
+        "end_line": 12,
+        "public": true,
+        "signature": "bridge()",
+        "signature_changed": false
+      },
+      {
+        "id": "core.py::new_public",
+        "kind": "function",
+        "name": "new_public",
+        "file": "core.py",
+        "module": "core.py::module",
+        "package": ".",
+        "line": 7,
+        "end_line": 8,
+        "public": true,
+        "signature": "new_public(item)",
+        "signature_changed": false
+      },
+      {
+        "id": "other.py::call_handler",
+        "kind": "function",
+        "name": "call_handler",
+        "file": "other.py",
+        "module": "other.py::module",
+        "package": ".",
+        "line": 7,
+        "end_line": 8,
+        "public": true,
+        "signature": "call_handler()",
+        "signature_changed": false
+      }
+    ],
+    "modified": [
+      {
+        "id": "core.py::public_api",
+        "kind": "function",
+        "name": "public_api",
+        "file": "core.py",
+        "module": "core.py::module",
+        "package": ".",
+        "line": 1,
+        "end_line": 2,
+        "public": true,
+        "signature": "public_api(value, scale = 1)",
+        "signature_changed": true
+      }
+    ],
+    "removed": [
+      {
+        "id": "core.py::gone_fn",
+        "kind": "function",
+        "name": "gone_fn",
+        "file": "core.py",
+        "module": "core.py::module",
+        "package": ".",
+        "line": 7,
+        "end_line": 8,
+        "public": true,
+        "signature": "gone_fn()",
+        "signature_changed": false
+      }
+    ],
+    "renamed": [
+      {
+        "before_id": "core.py::legacy_fn",
+        "after_id": "core.py::modern_fn",
+        "kind": "function",
+        "name": "modern_fn",
+        "file_before": "core.py",
+        "file_after": "core.py",
+        "module": "core.py::module",
+        "package": ".",
+        "line": 4,
+        "end_line": 5,
+        "public": true,
+        "signature": "modern_fn()",
+        "signature_changed": false
+      }
+    ]
+  },
+  "public_surface": [
+    {
+      "change": "added",
+      "id": "app.py::bridge",
+      "before_id": null,
+      "kind": "function",
+      "name": "bridge",
+      "file": "app.py",
+      "line": 11,
+      "before_signature": null,
+      "after_signature": "bridge()"
+    },
+    {
+      "change": "signature_changed",
+      "id": "core.py::public_api",
+      "before_id": null,
+      "kind": "function",
+      "name": "public_api",
+      "file": "core.py",
+      "line": 1,
+      "before_signature": "public_api(value)",
+      "after_signature": "public_api(value, scale = 1)"
+    },
+    {
+      "change": "renamed",
+      "id": "core.py::modern_fn",
+      "before_id": "core.py::legacy_fn",
+      "kind": "function",
+      "name": "modern_fn",
+      "file": "core.py",
+      "line": 4,
+      "before_signature": "legacy_fn()",
+      "after_signature": "modern_fn()"
+    },
+    {
+      "change": "added",
+      "id": "core.py::new_public",
+      "before_id": null,
+      "kind": "function",
+      "name": "new_public",
+      "file": "core.py",
+      "line": 7,
+      "before_signature": null,
+      "after_signature": "new_public(item)"
+    },
+    {
+      "change": "removed",
+      "id": "core.py::gone_fn",
+      "before_id": null,
+      "kind": "function",
+      "name": "gone_fn",
+      "file": "core.py",
+      "line": 7,
+      "before_signature": "gone_fn()",
+      "after_signature": null
+    },
+    {
+      "change": "added",
+      "id": "other.py::call_handler",
+      "before_id": null,
+      "kind": "function",
+      "name": "call_handler",
+      "file": "other.py",
+      "line": 7,
+      "before_signature": null,
+      "after_signature": "call_handler()"
+    }
+  ],
+  "blast_radius": [
+    {
+      "id": "core.py::public_api",
+      "kind": "function",
+      "name": "public_api",
+      "file": "core.py",
+      "line": 1,
+      "end_line": 2,
+      "public": true,
+      "fan_in": 2,
+      "lsp_verified_callers": 0,
+      "heuristic_callers": 2,
+      "score": 1.0
+    },
+    {
+      "id": "core.py::modern_fn",
+      "kind": "function",
+      "name": "modern_fn",
+      "file": "core.py",
+      "line": 4,
+      "end_line": 5,
+      "public": true,
+      "fan_in": 0,
+      "lsp_verified_callers": 0,
+      "heuristic_callers": 0,
+      "score": 0.0
+    }
+  ],
+  "graph_delta": {
+    "new_cross_module_edges": [
+      {
+        "caller_id": "app.py::bridge",
+        "caller_name": "bridge",
+        "caller_file": "app.py",
+        "callee_id": "other.py::other_entry",
+        "callee_name": "other_entry",
+        "callee_file": "other.py",
+        "confidence": 0.85,
+        "provenance": "heuristic"
+      },
+      {
+        "caller_id": "other.py::call_handler",
+        "caller_name": "call_handler",
+        "caller_file": "other.py",
+        "callee_id": "app.py::handler",
+        "callee_name": "handler",
+        "callee_file": "app.py",
+        "confidence": 0.85,
+        "provenance": "heuristic"
+      }
+    ],
+    "new_cycles": [
+      [
+        "app.py",
+        "other.py"
+      ]
+    ],
+    "confidence_drops": [
+      {
+        "caller_id": "app.py::uses_gone",
+        "caller_file": "app.py",
+        "callee_id": "core.py::gone_fn",
+        "callee_name": "gone_fn",
+        "from_confidence": 0.85,
+        "to_confidence": 0.0,
+        "reason": "resolved_to_unresolved"
+      }
+    ],
+    "new_unresolved_calls": [
+      {
+        "caller_id": "app.py::uses_gone",
+        "caller_file": "app.py",
+        "name": "gone_fn",
+        "path": [],
+        "line": 9,
+        "col": 11
+      }
+    ]
+  },
+  "reviewers": [
+    {
+      "author": "Carol",
+      "email": null,
+      "score": 2.0,
+      "commits": 1,
+      "lines": 1,
+      "entities": [
+        "app.py::handler",
+        "core.py::modern_fn",
+        "core.py::public_api",
+        "other.py::other_entry"
+      ],
+      "last_active": "2026-03-01T10:00:00.000000Z"
+    },
+    {
+      "author": "Bob",
+      "email": null,
+      "score": 1.3091,
+      "commits": 1,
+      "lines": 2,
+      "entities": [
+        "core.py::modern_fn",
+        "core.py::public_api"
+      ],
+      "last_active": "2026-02-01T10:00:00.000000Z"
+    },
+    {
+      "author": "Alice",
+      "email": null,
+      "score": 1.0234,
+      "commits": 1,
+      "lines": 5,
+      "entities": [
+        "app.py::handler",
+        "core.py::modern_fn",
+        "core.py::public_api",
+        "other.py::other_entry"
+      ],
+      "last_active": "2026-01-01T10:00:00.000000Z"
+    }
+  ],
+  "truncated": false,
+  "truncation": {
+    "max_items": 200,
+    "entities_total": 6,
+    "entities_shown": 6,
+    "public_surface_total": 6,
+    "public_surface_shown": 6,
+    "blast_radius_total": 2,
+    "blast_radius_shown": 2,
+    "graph_items_total": 5,
+    "graph_items_shown": 5,
+    "reviewers_total": 3,
+    "reviewers_shown": 3
+  }
+}

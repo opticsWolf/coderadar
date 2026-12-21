@@ -93,6 +93,8 @@ pub struct PathCommit {
     pub digest: String,
     pub author_ts: String,
     pub committer_ts: String,
+    pub author: String,
+    pub author_email: String,
     pub message: String,
     /// When this commit is the rename hop, the previous path.
     pub old_path: Option<PathBuf>,
@@ -657,8 +659,21 @@ impl GitHistory {
         path: &Path,
         follow_renames: bool,
     ) -> Result<Vec<PathCommit>, GitHistoryError> {
+        self.path_history_at(path, follow_renames, None)
+    }
+
+    /// Like [`Self::path_history`], but starts from `rev` (default HEAD).
+    pub fn path_history_at(
+        &self,
+        path: &Path,
+        follow_renames: bool,
+        rev: Option<&str>,
+    ) -> Result<Vec<PathCommit>, GitHistoryError> {
         let mut current_path = normalize_rel_path(path);
-        let Some(head_id) = self.head()? else {
+        let Some(head_id) = (match rev {
+            Some(rev) => Some(resolve_commit(&self.repo, rev)?.id),
+            None => self.head()?,
+        }) else {
             return Ok(Vec::new());
         };
         let mut chain = Vec::new();
@@ -732,6 +747,9 @@ impl GitHistory {
             let renamed = rename_from.is_some();
             if changed || renamed {
                 let (author_ts, committer_ts) = commit_times(&commit)?;
+                let signature = commit.author().map_err(GitHistoryError::Object)?;
+                let author = signature.name.to_string();
+                let author_email = signature.email.to_string();
                 let bytes = blob_bytes_by_oid(&self.repo, blob.oid)?;
                 let digest = sha256_hex(&bytes);
                 out.push(PathCommit {
@@ -744,6 +762,8 @@ impl GitHistory {
                     digest,
                     author_ts,
                     committer_ts,
+                    author,
+                    author_email,
                     message: commit_message(&commit)?,
                     old_path: rename_from.clone(),
                     renamed_from: rename_from,

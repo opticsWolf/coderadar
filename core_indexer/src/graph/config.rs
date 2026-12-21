@@ -27,6 +27,8 @@ pub struct GraphConfig {
     /// Disabled by default so existing Macrame-backed projects keep their
     /// Phase 0 behaviour until the migration gate is switched on.
     pub okfgraph: OkfgraphConfig,
+    /// `[pr]` — pre-PR policy gate configuration (`[pr.check]`).
+    pub pr: PrConfig,
 }
 
 /// What `analyze` walks.
@@ -367,6 +369,53 @@ impl Default for WatchConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitConfig {
     pub allow_write: bool,
+}
+
+/// `[pr]` — PR intelligence policy configuration.
+#[derive(Clone, Debug, Default)]
+pub struct PrConfig {
+    pub check: PrCheckConfig,
+}
+
+/// `[pr.check]` — the pre-PR quality gate. Warn-only by default unless
+/// `mode = "fail"` or the CLI runs with `--strict`.
+#[derive(Clone, Debug)]
+pub struct PrCheckConfig {
+    /// Allow at most this many newly unresolved call edges before reporting.
+    pub max_new_unresolved: usize,
+    /// Permit public API removals / signature changes without findings.
+    pub allow_public_breaks: bool,
+    /// High blast-radius edits (score >= threshold) without any touched
+    /// test-like path trigger a finding. `0` disables the rule.
+    pub blast_radius_warn_threshold: f64,
+    /// Report newly introduced cross-module dependency cycles.
+    pub forbid_new_cycles: bool,
+    /// `warn` (default) or `fail`: whether triggered findings are warnings
+    /// or gate failures before `--strict`.
+    pub mode: String,
+}
+
+impl Default for PrCheckConfig {
+    fn default() -> Self {
+        Self {
+            max_new_unresolved: 0,
+            allow_public_breaks: false,
+            blast_radius_warn_threshold: 5.0,
+            forbid_new_cycles: true,
+            mode: "warn".to_string(),
+        }
+    }
+}
+
+impl PrConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        match self.check.mode.as_str() {
+            "warn" | "fail" => Ok(()),
+            other => Err(format!(
+                "config 'pr.check.mode': expected \"warn\" or \"fail\", got {other:?}"
+            )),
+        }
+    }
 }
 
 /// `[retention]` — `None` means archive requires an explicit cutoff.

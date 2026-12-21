@@ -251,12 +251,25 @@ fn change_location(change: &gix::object::tree::diff::ChangeDetached) -> Option<P
 /// Read the file's text at HEAD and attribute each line to the commit on the
 /// first-parent chain that last changed it. Run-length encoded into rows.
 pub fn blame_file(repo_path: &str, file_path: &str) -> Result<Vec<BlameLine>, GitError> {
+    blame_file_at(repo_path, file_path, None)
+}
+
+/// Like [`blame_file`], but blames the tree at `rev` (default HEAD) instead of
+/// the checked-out HEAD. Used by workflow reads such as PR briefs.
+pub fn blame_file_at(
+    repo_path: &str,
+    file_path: &str,
+    rev: Option<&str>,
+) -> Result<Vec<BlameLine>, GitError> {
     let repo = open_repo(repo_path)?;
-    let head = repo
-        .head()
-        .map_err(GitError::Head)?
-        .peel_to_commit()
-        .map_err(GitError::Head)?;
+    let head = match rev {
+        Some(revision) => resolve_commit_err(&repo, revision, false)?,
+        None => repo
+            .head()
+            .map_err(GitError::Head)?
+            .peel_to_commit()
+            .map_err(GitError::Head)?,
+    };
     let rel = normalize_rel_path(Path::new(file_path));
     let head_tree = commit_tree(&repo, &head)?;
     let Some(head_bytes) = blob_bytes_in_tree(&repo, &head_tree, &rel)? else {

@@ -1,0 +1,401 @@
+{
+  "schema_version": 1,
+  "base_ref": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_ref": "HEAD",
+  "base_commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+  "worktree": false,
+  "status": "warn",
+  "findings_count": 4,
+  "drafts_total": 4,
+  "drafts": [
+    {
+      "schema_version": 1,
+      "title": "[new_unresolved] New unresolved call `gone_fn` in `app.py::uses_gone` (1 call(s) unresolved; allowed 0)",
+      "summary": "Finding from `pr check` (warn): New unresolved call `gone_fn` in `app.py::uses_gone` (1 call(s) unresolved; allowed 0). Anchored to 1 target(s) across 1 file(s).",
+      "targets": [
+        {
+          "entity_id": "app.py::uses_gone",
+          "kind": "function",
+          "name": "uses_gone",
+          "file": "app.py",
+          "line": 8,
+          "end_line": 9,
+          "signature": "uses_gone()",
+          "source": "symbol",
+          "query": "app.py::uses_gone"
+        }
+      ],
+      "call_graph": {
+        "max_depth": 2,
+        "callers": [],
+        "callees": [],
+        "callers_total": 0,
+        "callees_total": 0,
+        "truncated": false
+      },
+      "recent_changes": [
+        {
+          "commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+          "author": "Carol",
+          "email": null,
+          "timestamp": "2026-03-01T10:00:00.000000Z",
+          "message": "polish",
+          "file": "app.py",
+          "files": [
+            "app.py"
+          ],
+          "previous_path": null,
+          "similarity": null,
+          "targets": [
+            "app.py::uses_gone"
+          ]
+        },
+        {
+          "commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+          "author": "Alice",
+          "email": null,
+          "timestamp": "2026-01-01T10:00:00.000000Z",
+          "message": "base",
+          "file": "app.py",
+          "files": [
+            "app.py"
+          ],
+          "previous_path": null,
+          "similarity": null,
+          "targets": [
+            "app.py::uses_gone"
+          ]
+        }
+      ],
+      "ownership": [
+        {
+          "author": "Alice",
+          "email": null,
+          "score": 0.5117,
+          "lines": 2,
+          "commits": 1,
+          "entities": [
+            "app.py::uses_gone"
+          ]
+        }
+      ],
+      "environment": {
+        "branch": "main",
+        "head_sha": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+        "detached": false,
+        "unborn": false,
+        "is_clean": true,
+        "dirty_files": [],
+        "os": "windows",
+        "arch": "x86_64",
+        "lsp": {
+          "enabled": false,
+          "override_threshold": 0.9,
+          "configured_servers": [
+            "c",
+            "cpp",
+            "go",
+            "python",
+            "rust",
+            "typescript"
+          ],
+          "configured_plugins": []
+        }
+      },
+      "related_files": [
+        "app.py"
+      ],
+      "policy_finding": {
+        "id": "new_unresolved:app.py::uses_gone:gone_fn:9:11",
+        "rule": "new_unresolved",
+        "severity": "warn",
+        "message": "New unresolved call `gone_fn` in `app.py::uses_gone` (1 call(s) unresolved; allowed 0)",
+        "file": "app.py",
+        "line": 9,
+        "col": 11,
+        "entity_id": "app.py::uses_gone",
+        "related_ids": []
+      },
+      "truncated": false,
+      "truncation": {
+        "targets_total": 1,
+        "targets_shown": 1,
+        "callers_total": 0,
+        "callers_shown": 0,
+        "callees_total": 0,
+        "callees_shown": 0,
+        "churn_total": 2,
+        "churn_shown": 2,
+        "ownership_total": 1,
+        "ownership_shown": 1
+      }
+    },
+    {
+      "schema_version": 1,
+      "title": "[public_api_break] Public API signature changed: `core.py::public_api` `public_api(value)` → `public_api(value, scale = 1)` at `core.py:1`",
+      "summary": "Finding from `pr check` (warn): Public API signature changed: `core.py::public_api` `public_api(value)` → `public_api(value, scale = 1)` at `core.py:1`. Anchored to 1 target(s) across 3 file(s).",
+      "targets": [
+        {
+          "entity_id": "core.py::public_api",
+          "kind": "function",
+          "name": "public_api",
+          "file": "core.py",
+          "line": 1,
+          "end_line": 2,
+          "signature": "public_api(value, scale = 1)",
+          "source": "symbol",
+          "query": "core.py::public_api"
+        }
+      ],
+      "call_graph": {
+        "max_depth": 2,
+        "callers": [
+          {
+            "entity_id": "app.py::handler",
+            "kind": "function",
+            "name": "handler",
+            "file": "app.py",
+            "line": 5,
+            "end_line": 6,
+            "depth": 1,
+            "confidence": 0.85,
+            "provenance": "heuristic"
+          },
+          {
+            "entity_id": "other.py::other_entry",
+            "kind": "function",
+            "name": "other_entry",
+            "file": "other.py",
+            "line": 4,
+            "end_line": 5,
+            "depth": 1,
+            "confidence": 0.85,
+            "provenance": "heuristic"
+          },
+          {
+            "entity_id": "app.py::bridge",
+            "kind": "function",
+            "name": "bridge",
+            "file": "app.py",
+            "line": 11,
+            "end_line": 12,
+            "depth": 2,
+            "confidence": 0.85,
+            "provenance": "heuristic"
+          },
+          {
+            "entity_id": "other.py::call_handler",
+            "kind": "function",
+            "name": "call_handler",
+            "file": "other.py",
+            "line": 7,
+            "end_line": 8,
+            "depth": 2,
+            "confidence": 0.85,
+            "provenance": "heuristic"
+          }
+        ],
+        "callees": [],
+        "callers_total": 4,
+        "callees_total": 0,
+        "truncated": false
+      },
+      "recent_changes": [
+        {
+          "commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+          "author": "Carol",
+          "email": null,
+          "timestamp": "2026-03-01T10:00:00.000000Z",
+          "message": "polish",
+          "file": "core.py",
+          "files": [
+            "core.py"
+          ],
+          "previous_path": null,
+          "similarity": null,
+          "targets": [
+            "core.py::public_api"
+          ]
+        },
+        {
+          "commit": "1f56a237c2c69e6619946aa034df3bf0b39a6e7e",
+          "author": "Bob",
+          "email": null,
+          "timestamp": "2026-02-01T10:00:00.000000Z",
+          "message": "feature",
+          "file": "core.py",
+          "files": [
+            "core.py"
+          ],
+          "previous_path": null,
+          "similarity": null,
+          "targets": [
+            "core.py::public_api"
+          ]
+        },
+        {
+          "commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+          "author": "Alice",
+          "email": null,
+          "timestamp": "2026-01-01T10:00:00.000000Z",
+          "message": "base",
+          "file": "core.py",
+          "files": [
+            "core.py"
+          ],
+          "previous_path": null,
+          "similarity": null,
+          "targets": [
+            "core.py::public_api"
+          ]
+        }
+      ],
+      "ownership": [
+        {
+          "author": "Carol",
+          "email": null,
+          "score": 1.0,
+          "lines": 1,
+          "commits": 1,
+          "entities": [
+            "core.py::public_api"
+          ]
+        },
+        {
+          "author": "Bob",
+          "email": null,
+          "score": 0.5236,
+          "lines": 1,
+          "commits": 1,
+          "entities": [
+            "core.py::public_api"
+          ]
+        }
+      ],
+      "environment": {
+        "branch": "main",
+        "head_sha": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+        "detached": false,
+        "unborn": false,
+        "is_clean": true,
+        "dirty_files": [],
+        "os": "windows",
+        "arch": "x86_64",
+        "lsp": {
+          "enabled": false,
+          "override_threshold": 0.9,
+          "configured_servers": [
+            "c",
+            "cpp",
+            "go",
+            "python",
+            "rust",
+            "typescript"
+          ],
+          "configured_plugins": []
+        }
+      },
+      "related_files": [
+        "app.py",
+        "core.py",
+        "other.py"
+      ],
+      "policy_finding": {
+        "id": "public_api_break:signature_changed:core.py::public_api",
+        "rule": "public_api_break",
+        "severity": "warn",
+        "message": "Public API signature changed: `core.py::public_api` `public_api(value)` → `public_api(value, scale = 1)` at `core.py:1`",
+        "file": "core.py",
+        "line": 1,
+        "col": null,
+        "entity_id": "core.py::public_api",
+        "related_ids": []
+      },
+      "truncated": false,
+      "truncation": {
+        "targets_total": 1,
+        "targets_shown": 1,
+        "callers_total": 4,
+        "callers_shown": 4,
+        "callees_total": 0,
+        "callees_shown": 0,
+        "churn_total": 3,
+        "churn_shown": 3,
+        "ownership_total": 2,
+        "ownership_shown": 2
+      }
+    }
+  ],
+  "truncated": true,
+  "check": {
+    "schema_version": 1,
+    "base_ref": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+    "head_ref": "HEAD",
+    "base_commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+    "head_commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+    "worktree": false,
+    "strict": false,
+    "status": "warn",
+    "summary": {
+      "finding_count": 4,
+      "fail_count": 0,
+      "warn_count": 4,
+      "new_unresolved_count": 1,
+      "public_breaks_count": 2,
+      "blast_radius_warnings_count": 0,
+      "new_cycles_count": 1,
+      "changed_files": 3,
+      "test_files_changed": false
+    },
+    "findings": [
+      {
+        "id": "new_unresolved:app.py::uses_gone:gone_fn:9:11",
+        "rule": "new_unresolved",
+        "severity": "warn",
+        "message": "New unresolved call `gone_fn` in `app.py::uses_gone` (1 call(s) unresolved; allowed 0)",
+        "file": "app.py",
+        "line": 9,
+        "col": 11,
+        "entity_id": "app.py::uses_gone",
+        "related_ids": []
+      },
+      {
+        "id": "public_api_break:signature_changed:core.py::public_api",
+        "rule": "public_api_break",
+        "severity": "warn",
+        "message": "Public API signature changed: `core.py::public_api` `public_api(value)` → `public_api(value, scale = 1)` at `core.py:1`",
+        "file": "core.py",
+        "line": 1,
+        "col": null,
+        "entity_id": "core.py::public_api",
+        "related_ids": []
+      },
+      {
+        "id": "public_api_break:removed:core.py::gone_fn",
+        "rule": "public_api_break",
+        "severity": "warn",
+        "message": "Public API removed: `core.py::gone_fn` (function) at `core.py:7`",
+        "file": "core.py",
+        "line": 7,
+        "col": null,
+        "entity_id": "core.py::gone_fn",
+        "related_ids": []
+      },
+      {
+        "id": "new_cycle:app.py,other.py",
+        "rule": "new_cycle",
+        "severity": "warn",
+        "message": "New cross-module dependency cycle: app.py → other.py → app.py",
+        "file": "app.py",
+        "line": null,
+        "col": null,
+        "entity_id": null,
+        "related_ids": [
+          "app.py",
+          "other.py"
+        ]
+      }
+    ]
+  }
+}

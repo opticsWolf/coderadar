@@ -1,7 +1,7 @@
 {
  "ok": true,
- "python_commands": 54,
- "rust_commands": 64,
+ "python_commands": 60,
+ "rust_commands": 70,
  "json_compared": 16,
  "payload_differences": [],
  "payload_details": {},

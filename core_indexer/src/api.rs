@@ -2986,6 +2986,116 @@ pub fn ambiguous_base_details_in(snap: &ProjectedGraph) -> Vec<Value> {
         .collect()
 }
 
+// ── Issue & PR Intelligence (offline workflow contracts) ────────────────
+
+/// Typed semantic PR brief for `root`.
+pub fn pr_brief(
+    root: &str,
+    options: crate::workflow::PrBriefOptions,
+) -> Result<crate::workflow::PrBrief, String> {
+    crate::workflow::build_pr_brief(Path::new(root), &options)
+}
+
+/// JSON form of the semantic PR brief (`schema_version = 1`).
+pub fn pr_brief_json(
+    root: &str,
+    options: crate::workflow::PrBriefOptions,
+) -> Result<Value, String> {
+    pr_brief(root, options)?.to_json()
+}
+
+/// Markdown form of the semantic PR brief.
+pub fn pr_brief_markdown(
+    root: &str,
+    options: crate::workflow::PrBriefOptions,
+) -> Result<String, String> {
+    Ok(pr_brief(root, options)?.to_markdown())
+}
+
+/// Typed pre-PR policy gate for `root`.
+pub fn pr_check(
+    root: &str,
+    options: crate::workflow::PrCheckOptions,
+) -> Result<crate::workflow::PrCheckReport, String> {
+    crate::workflow::build_pr_check(Path::new(root), &options)
+}
+
+/// JSON form of the pre-PR policy gate (`schema_version = 1`).
+pub fn pr_check_json(
+    root: &str,
+    options: crate::workflow::PrCheckOptions,
+) -> Result<Value, String> {
+    pr_check(root, options)?.to_json()
+}
+
+/// Plain-text form of the pre-PR policy gate.
+pub fn pr_check_text(
+    root: &str,
+    options: crate::workflow::PrCheckOptions,
+) -> Result<String, String> {
+    Ok(pr_check(root, options)?.to_text())
+}
+
+/// Typed symbol-anchored issue draft for `root`.
+pub fn issue_draft(
+    root: &str,
+    options: crate::workflow::IssueDraftOptions,
+) -> Result<crate::workflow::IssueDraft, String> {
+    crate::workflow::build_issue_draft(Path::new(root), &options)
+}
+
+/// JSON form of the issue draft.
+pub fn issue_draft_json(
+    root: &str,
+    options: crate::workflow::IssueDraftOptions,
+) -> Result<Value, String> {
+    issue_draft(root, options)?.to_json()
+}
+
+/// Markdown form of the issue draft.
+pub fn issue_draft_markdown(
+    root: &str,
+    options: crate::workflow::IssueDraftOptions,
+) -> Result<String, String> {
+    let compact = options.compact;
+    let draft = issue_draft(root, options)?;
+    Ok(if compact {
+        draft.to_markdown_compact()
+    } else {
+        draft.to_markdown()
+    })
+}
+
+/// Typed findings-to-issue export for `root`.
+pub fn issue_from_diff(
+    root: &str,
+    options: crate::workflow::IssueFromDiffOptions,
+) -> Result<crate::workflow::IssueFromDiffReport, String> {
+    crate::workflow::build_issue_from_diff(Path::new(root), &options)
+}
+
+/// JSON form of the findings-to-issue export.
+pub fn issue_from_diff_json(
+    root: &str,
+    options: crate::workflow::IssueFromDiffOptions,
+) -> Result<Value, String> {
+    issue_from_diff(root, options)?.to_json()
+}
+
+/// Markdown form of the findings-to-issue export.
+pub fn issue_from_diff_markdown(
+    root: &str,
+    options: crate::workflow::IssueFromDiffOptions,
+) -> Result<String, String> {
+    let compact = options.draft.compact;
+    let report = issue_from_diff(root, options)?;
+    Ok(if compact {
+        report.to_markdown_compact()
+    } else {
+        report.to_markdown()
+    })
+}
+
 // ── Unit 14: git-sync primitives (pure Rust) ────────────────────────────
 
 pub fn branch_plan(repo: &str, parent_ref: &str) -> Result<Vec<Value>, String> {

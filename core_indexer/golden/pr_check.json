@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "base_ref": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_ref": "HEAD",
+  "base_commit": "c1735d6c826d4ee7aa8aff9c715ddcb70c31b885",
+  "head_commit": "fd09c8c667a3f6f01769098b8a8786c33b8cb0a4",
+  "worktree": false,
+  "strict": false,
+  "status": "warn",
+  "summary": {
+    "finding_count": 4,
+    "fail_count": 0,
+    "warn_count": 4,
+    "new_unresolved_count": 1,
+    "public_breaks_count": 2,
+    "blast_radius_warnings_count": 0,
+    "new_cycles_count": 1,
+    "changed_files": 3,
+    "test_files_changed": false
+  },
+  "findings": [
+    {
+      "id": "new_unresolved:app.py::uses_gone:gone_fn:9:11",
+      "rule": "new_unresolved",
+      "severity": "warn",
+      "message": "New unresolved call `gone_fn` in `app.py::uses_gone` (1 call(s) unresolved; allowed 0)",
+      "file": "app.py",
+      "line": 9,
+      "col": 11,
+      "entity_id": "app.py::uses_gone",
+      "related_ids": []
+    },
+    {
+      "id": "public_api_break:signature_changed:core.py::public_api",
+      "rule": "public_api_break",
+      "severity": "warn",
+      "message": "Public API signature changed: `core.py::public_api` `public_api(value)` → `public_api(value, scale = 1)` at `core.py:1`",
+      "file": "core.py",
+      "line": 1,
+      "col": null,
+      "entity_id": "core.py::public_api",
+      "related_ids": []
+    },
+    {
+      "id": "public_api_break:removed:core.py::gone_fn",
+      "rule": "public_api_break",
+      "severity": "warn",
+      "message": "Public API removed: `core.py::gone_fn` (function) at `core.py:7`",
+      "file": "core.py",
+      "line": 7,
+      "col": null,
+      "entity_id": "core.py::gone_fn",
+      "related_ids": []
+    },
+    {
+      "id": "new_cycle:app.py,other.py",
+      "rule": "new_cycle",
+      "severity": "warn",
+      "message": "New cross-module dependency cycle: app.py → other.py → app.py",
+      "file": "app.py",
+      "line": null,
+      "col": null,
+      "entity_id": null,
+      "related_ids": [
+        "app.py",
+        "other.py"
+      ]
+    }
+  ]
+}

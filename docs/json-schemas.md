@@ -29,6 +29,10 @@ future schema move instead of silently filtering zero rows.
 | `diagnose`, `coderadar_diagnose` | object | top-level `schema_version` |
 | `cycles`, `coderadar_cycles` (Rust only) | array of cycle rows | `schema_version` on each row |
 | `coupling`, `coderadar_coupling` (Rust only) | array of coupling rows | `schema_version` on each row |
+| `pr brief`, `coderadar_pr_brief` | one object | top-level `schema_version` |
+| `pr check`, `coderadar_pr_check` | one object | top-level `schema_version` |
+| `issue draft`, `coderadar_issue_draft` | one object | top-level `schema_version` |
+| `issue from-diff` | one object | top-level `schema_version` |
 
 Other commands (`status`, `node`, `search`, `explore`, `reindex`, mutations,
 history, annotations) are not covered by this version stamp yet; their shapes
@@ -204,6 +208,27 @@ Type rows (`kind: "type"`), aggregated across every file that defines the type:
 | `fan_in` | integer | Sum of method fan-in |
 | `fan_out` | integer | Sum of method fan-out |
 | `schema_version` | integer | `1` |
+
+## Workflow contracts (`pr brief`, `pr check`, `issue draft`, `issue from-diff`)
+
+All four return one JSON object with top-level `schema_version: 1`,
+deterministic ordering, canonical entity ids and explicit truncation metadata.
+Golden fixtures live under `core_indexer/golden/`; the Rust typed structs are
+the source of truth.
+
+| Contract | Top-level fields |
+|---|---|
+| `pr brief` | `schema_version`, `base_ref`, `head_ref`, `base_commit`, `head_commit`, `worktree`, `summary`, `entity_delta`, `public_surface`, `blast_radius`, `graph_delta`, `reviewers`, `truncated`, `truncation` |
+| `pr check` | `schema_version`, `base_ref`, `head_ref`, `base_commit`, `head_commit`, `worktree`, `strict`, `status` (`pass`/`warn`/`fail`), `summary`, `findings` |
+| `issue draft` | `schema_version`, `title`, `summary`, `targets`, `call_graph`, `recent_changes`, `ownership`, `environment`, `related_files`, `policy_finding`, `truncated`, `truncation` |
+| `issue from-diff` | `schema_version`, `base_ref`, `head_ref`, `base_commit`, `head_commit`, `worktree`, `status`, `findings_count`, `drafts_total`, `drafts`, `truncated`, `check` |
+
+Each `pr check` finding carries `id`, `rule` (`new_unresolved` |
+`public_api_break` | `blast_radius` | `new_cycle`), `severity` (`warn`/`fail`),
+`message`, `file`, `line`, `col`, `entity_id` and `related_ids`. Reviewer and
+ownership rows omit `email` unless `include_emails` is requested. Truncation
+counters (`*_total`, `*_shown`, `max_items`, `max_drafts`) always travel with
+the boolean `truncated` so agents can detect a bounded payload.
 
 ## Contract tests
 

@@ -315,7 +315,22 @@ deterministic fake-server handshake test).
 file. All sections are honoured by the binary: `[project]`, `[database]`
 (legacy `path` accepted with a deprecation warning and mapped to the cache),
 `[languages.*]`, `[resolution]`, `[resolution.lsp]`, `[embedding]`,
-`[smells]`, `[excludes]`, `[retention]`, `[watch]`, and `[okfgraph]`.
+`[smells]`, `[excludes]`, `[retention]`, `[watch]`, `[git]`, `[pr.check]`,
+and `[okfgraph]`.
+
+```toml
+[pr.check]
+max_new_unresolved = 0          # allowed new unresolved call edges
+allow_public_breaks = false     # true permits public API removals/signature changes
+blast_radius_warn_threshold = 5.0  # fan-in threshold for edits without test changes; 0 disables
+forbid_new_cycles = true        # new cross-module file cycles
+mode = "warn"                   # "warn" (exit 0) or "fail" (gate CI like --strict)
+```
+
+`coderadar pr check` uses these rules against the semantic diff; `--strict`
+promotes warnings to failures for that invocation. See `docs/CI.md` for GitHub
+Actions/GitLab recipes linking `coderadar pr brief` sticky comments with
+`coderadar pr check` gating.
 
 Environment knobs that matter during install:
 
@@ -429,7 +444,7 @@ annotations back from OKFgraph.
 python rust/cutover.py --verify      # reference CLI parity + command coverage (4/4)
 python rust/smoke.py                 # release binary, clean dir, MCP handshake
 python rust/cli_parity.py            # CLI contract vs. the Python reference
-python rust/mcp_conformance.py       # 80 tools, 3 resources
+python rust/mcp_conformance.py       # 83 tools, 3 resources
 python rust/import_surface.py --check
 ```
 

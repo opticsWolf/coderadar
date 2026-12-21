@@ -62,6 +62,10 @@ service-facing probe/quiesce/close seam.
 | Git-native marks | `coderadar git mark list/create/resolve/delete` | `coderadar_git_marks`, `…_mark_create/resolve/delete` | `ops.mark_list/create/resolve/delete` |
 | Shadow checkpoints | `coderadar git checkpoint create/list/delete/prune/restore` | `coderadar_git_checkpoints`, `…_checkpoint_create/delete/prune/restore` | `ops.checkpoint_create/list/delete/prune/restore` |
 | Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B [--keep-dirty]`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
+| Semantic PR brief | `coderadar pr brief [--base R] [--head R \| --worktree] [--format md\|json]` | `coderadar_pr_brief` | `ops.pr_brief(repo, "…")` / `g.pr_brief(...)` |
+| Pre-PR policy gate | `coderadar pr check [--base R] [--strict] [--format text\|json]` | `coderadar_pr_check` | `ops.pr_check(repo, "…")` / `g.pr_check(...)` |
+| Issue draft | `coderadar issue draft [--symbol ID] [--at FILE:LINE] [--path F] [--trace T\|FILE\|-] [--compact]` | `coderadar_issue_draft` | `ops.issue_draft(repo, ...)` / `g.issue_draft(...)` |
+| Findings-to-issue | `coderadar issue from-diff --base R [--max-drafts N]` | via `pr_check` + `issue_draft` | `ops.issue_from_diff(repo, "…")` / `g.issue_from_diff(...)` |
 | History / recovery | `coderadar git cherry-pick REV`, `revert REV`, `rebase ONTO [--flatten]`, `reset-hard TARGET`, `clean [--force] [--include-ignored]` | `coderadar_git_cherry_pick/revert/rebase/reset_hard/clean` | `ops.cherry_pick/revert/rebase/reset_hard/clean` |
 | Stashes | `coderadar git stash push/list/apply/pop/drop` | `coderadar_git_stashes`, `…_stash_push/apply/pop/drop` | `ops.stash_push/list/apply/pop/drop` |
 | Blob bytes | `coderadar blob-get DIGEST`* | `coderadar_blob_get` | `ops.blob_get("…")` |
@@ -147,6 +151,48 @@ Deferred: Phase 6 feature-gated native `clone`/`fetch`/`pull` (default-on
 built-in `gix-filter` EOL handling. Out of the default product: `push`,
 interactive conflict-resolution porcelain/sequencer state, hooks, signing,
 LFS, custom external clean/smudge filters and recursive submodule updates.
+
+## Issue & PR intelligence (offline)
+
+`core_indexer/src/workflow/` composes the graph diff, `gix` history/blame and
+LSP confidence into four deterministic, forge-agnostic contracts:
+
+- **`pr brief`** (`PrBriefOptions` → `PrBrief`): base defaults to
+  `main`/`master`, then the checked-out branch, then the first local branch,
+  and the diff starts at the merge-base with `head` (default `HEAD`, or
+  `--worktree` for dirty edits). It classifies added/modified/renamed/deleted
+  entities, public-surface signature/removal changes (language visibility and
+  naming patterns plus routes), fan-in blast radius (LSP `1.0`, heuristic
+  `0.5`), graph deltas (new cross-module edges, new file cycles, confidence
+  drops, new unresolved calls), and reviewers scored from entity-span blame
+  plus rename-aware path history (recency half-life 30 days, bots excluded
+  unless requested, emails only with `include_emails`). `max_items`,
+  `reviewer_limit` and `history_limit` truncate with explicit counters.
+- **`pr check`** (`PrCheckOptions` → `PrCheckReport`): evaluates
+  `[pr.check]` (`max_new_unresolved=0`, `allow_public_breaks=false`,
+  `blast_radius_warn_threshold=5.0`, `forbid_new_cycles=true`,
+  `mode="warn"|"fail"`). Rules cover new unresolved calls, public API
+  removals/signature changes, high-fan-in edits without test-path changes,
+  and new cross-module cycles. Every finding carries rule, severity,
+  `file:line[:col]`, entity id and related ids; strict/fail mode returns
+  status `fail` and the CLI exits 1.
+- **`issue draft`** (`IssueDraftOptions` → `IssueDraft`): resolves targets by
+  entity id/unique name, `file:line[:col]`, path top-level entities, or
+  Python/JS/TS/Rust/Go/C/C++/Java stack frames; assembles callers/callees to
+  depth 1-10 (default 2) with provenance, rename-aware churn, exact
+  entity-span ownership, a pure environment/LSP-config snapshot, related
+  files, optional `policy_finding`, and compact Markdown. Missing targets are
+  `NotFound`; nothing is fabricated.
+- **`issue from-diff`** (`IssueFromDiffOptions` → `IssueFromDiffReport`):
+  emits one draft per `pr check` finding with its `policy_finding`,
+  `drafts_total` + `truncated` under `max_drafts`, and an honest empty-target
+  draft with related files when a removed/deleted entity can no longer anchor.
+
+All workflow results share `schema_version = 1` and are rendered as JSON (or
+Markdown/text) identically by `Project`, CLI, MCP and Python. Forge posting
+(`gh`/`glab`) stays outside CodeRadar; see `docs/CI.md` for a reusable GitHub
+Actions gate and sticky PR comment recipe. `[pr.check]` lives in
+`.coderadar.toml` and is parsed by `config_activation.rs`.
 
 ## Optional LSP
 
@@ -242,8 +288,11 @@ The Git surface is 100% pure `gix`: read parity on `Project`/CLI/MCP/Python,
 live branch planning, HEAD observation state in `.coderadar/git_state.json`,
 and `[git] allow_write`-gated writes (branches, tags, marks, shadow
 checkpoints/restore, commit, strict/keep-dirty switch, merge, cherry-pick,
-revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 80 MCP tools =
-33 shared + 47 helpers).
+revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 83 MCP tools =
+33 shared + 50 helpers). Issue & PR intelligence (`pr brief`, `pr check`,
+`issue draft`, `issue from-diff`) is available offline on every surface with
+deterministic `schema_version = 1` JSON and Markdown; see `docs/CI.md` for the
+GitHub Actions gate + sticky brief recipe.
 
 0.19.0 adds per-root `Engine` instances with published `Generation` snapshots
 and per-canonical-root write permits (typed `Project` cutover), plus the

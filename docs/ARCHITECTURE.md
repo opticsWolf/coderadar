@@ -45,7 +45,7 @@ Six ideas explain the design:
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
 │  Rust library: `coderadar::api::Project` (typed params/rows)      │
-│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (80 tools)│
+│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (83 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -125,6 +125,7 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     query/                     Pest grammar, executor, schema
     mutation/                  plans, apply, edit/indent, write guard, rollback
     cache.rs                   disposable `.coderadar/cache/graph.bin` (postcard)
+    workflow/                  offline PR brief/check, issue draft/from-diff
     git_history.rs             gix commits/trees/blobs/diffs/path history
     git_graph.rs               historical projections (`as_of`/`changes_between`)
     lexical.rs                 in-memory lexical index
@@ -310,6 +311,43 @@ conflict-resolution porcelain/sequencer state, `.git/hooks/*`, commit signing,
 Git LFS, custom external clean/smudge filters, and recursive submodule
 updates.
 
+### Issue & PR intelligence (offline)
+
+`core_indexer/src/workflow/{pr_brief,pr_check,issue_draft}.rs` composes the
+existing graph diff, `gix` history/blame and resolution confidence into four
+deterministic contracts (`schema_version = 1`) exposed identically by
+`Project`, CLI, MCP and Python:
+
+- **`pr brief`** (`pr_brief.rs`) diffs graph states from the base merge-base to
+  `HEAD` or the dirty worktree, classifies entity and public-surface changes,
+  ranks blast radius by incoming callers (LSP `1.0` / heuristic `0.5`), reports
+  new cross-module edges, new file cycles, confidence drops and unresolved
+  calls, and suggests reviewers from entity-span blame + rename-aware
+  `path_history_at`. Reviewer emails and bots are opt-in (`include_emails`,
+  `include_bots`); every sorted collection supports `max_items` with explicit
+  `truncated`/`truncation` metadata.
+- **`pr check`** (`pr_check.rs`) applies `[pr.check]` from `.coderadar.toml`:
+  `max_new_unresolved`, `allow_public_breaks`,
+  `blast_radius_warn_threshold`, `forbid_new_cycles` and
+  `mode = "warn" | "fail"`. Findings carry exact `file:line:col`, entity and
+  related ids; `--strict`/`mode="fail"` yields status `fail` and CLI exit 1.
+  Test-path changes (`tests/`, `*_test.*`, `*.spec.*`, etc.) suppress the
+  blast-radius rule.
+- **`issue draft`** (`issue_draft.rs`) resolves entity ids, unique names,
+  `file:line[:col]`, path top-level entities and multi-language stack traces
+  into canonical ids (never fabricating missing symbols), then attaches a
+  depth-bounded call-graph neighborhood, rename-aware churn, exact-span
+  ownership, a pure environment/LSP-config snapshot, related files and
+  optional `policy_finding`. It offers full and compact Markdown.
+- **`issue from-diff`** runs `pr check` and emits one `IssueDraft` per finding
+  with `policy_finding`, bounded by `max_drafts` (`drafts_total`,
+  `truncated`). Removed/deleted entities fall back to an empty-target draft
+  with related files rather than inventing an entity.
+
+The module is read-only, offline and forge-agnostic: no OAuth/token/network
+client code exists in `core_indexer`; posting is an external `gh`/`glab` step
+(see `docs/CI.md`).
+
 ## 5. Hashing contract (BLAKE3)
 
 `core_indexer/src/okf/hash.rs` implements the domain-separated contract:
@@ -485,10 +523,11 @@ never returns present-tense data for a failed historical lookup.
   `find_scaffolding`, `replace_body`, `update_signature`, `rename`,
   `create_entity`, `reindex`, `update_file`, `status`, `set_project`,
   `callers`, `callees`, `diagnose`.
-- **MCP:** Rust server exposes the 33 shared tools plus 47 Rust-only helpers
-  = 80 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
+- **MCP:** Rust server exposes the 33 shared tools plus 50 Rust-only helpers
+  = 83 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
-  `cycles`, `coupling`, plus 36 Git extras (`coderadar_git_head`, `status`,
+  `cycles`, `coupling`, `pr_brief`, `pr_check`, `issue_draft`, plus 36 Git
+  extras (`coderadar_git_head`, `status`,
   `is_clean`, `blame`, `diff`, `branches`, `tags`, `tag_create`, `tag_delete`,
   `branch_create`, `branch_rename`, `branch_delete`, `marks`, `mark_create`,
   `mark_resolve`, `mark_delete`, `checkpoints`, `checkpoint_create`,
@@ -511,7 +550,8 @@ never returns present-tense data for a failed historical lookup.
   binary; drift tests require byte parity and complete command/tool coverage.
 - **JSON schema versioning:** report commands (`callers`, `callees`, `query`,
   `get-smells`, `dead-code`, `find-clones`, `find-scaffolding`, `cycles`,
-  `coupling`) stamp `"schema_version": 1` on every row; `diagnose` carries it
+  `coupling`) and the workflow contracts (`pr brief`, `pr check`, `issue
+  draft`, `issue from-diff`) stamp `"schema_version": 1`; `diagnose` carries it
   on its result object. Row-level stamping preserves the 0.17.0 array shape;
   see [`json-schemas.md`](json-schemas.md).
 - **Removed in 0.17:** `ingest_history`, `ingest_status`, `verify_history`,
@@ -539,6 +579,10 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   mapped to the cache/runtime; never opens a database.
 - `[git]` — `allow_write` (default `false`): opts into real pure-`gix` writes;
   dry-run plans and all reads work while disabled.
+- `[pr.check]` — offline pre-PR policy gate: `max_new_unresolved` (default
+  `0`), `allow_public_breaks` (`false`), `blast_radius_warn_threshold`
+  (`5.0`; `0` disables), `forbid_new_cycles` (`true`), `mode`
+  (`"warn"` default, or `"fail"` to gate CI without `--strict`).
 - `[embedding]` — explicit CodeRadar pins (`google/embeddinggemma-2`, 512,
   `int8`, CPU, `preprocess_version = 2`, `store = "okfgraph" | "local"`).
   Legacy `[okfgraph.embedding]` merges field by field with `[embedding]`

@@ -98,6 +98,20 @@ class GitConfig:
 
 
 @dataclass
+class PrCheckConfig:
+    max_new_unresolved: int = 0
+    allow_public_breaks: bool = False
+    blast_radius_warn_threshold: float = 5.0
+    forbid_new_cycles: bool = True
+    mode: str = "warn"
+
+
+@dataclass
+class PrConfig:
+    check: PrCheckConfig = field(default_factory=PrCheckConfig)
+
+
+@dataclass
 class _OkfgraphEmbeddingConfig:
     model: str = "google/embeddinggemma-2"
     dimension: int = 512
@@ -133,6 +147,7 @@ class CodeRadarConfig:
     query: QueryConfig = field(default_factory=QueryConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
     git: GitConfig = field(default_factory=GitConfig)
+    pr: PrConfig = field(default_factory=PrConfig)
     okfgraph: _OkfgraphConfig = field(default_factory=_OkfgraphConfig)
 
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
@@ -191,6 +206,9 @@ def _build(raw: dict[str, Any]) -> CodeRadarConfig:
         query=QueryConfig(**(raw.get("query") or {})),
         watch=WatchConfig(**(raw.get("watch") or {})),
         git=GitConfig(**(raw.get("git") or {})),
+        pr=PrConfig(
+            check=PrCheckConfig(**((raw.get("pr") or {}).get("check") or {}))
+        ),
         okfgraph=_OkfgraphConfig(
             **({
                 **(raw.get("okfgraph") or {}),
@@ -221,7 +239,7 @@ def activate_config(project_root: str = ".") -> ActivatedConfig:
 __all__ = [
     "ActivatedConfig", "CodeRadarConfig", "DatabaseConfig", "EmbeddingConfig",
     "GitConfig", "ImportGraphConfig", "LSPConfig", "LspPluginConfig",
-    "MutationConfig", "ProjectConfig", "QueryConfig", "ResolutionConfig",
-    "RetentionConfig", "SignatureConfig", "WatchConfig", "activate_config",
-    "load_config",
+    "MutationConfig", "PrCheckConfig", "PrConfig", "ProjectConfig",
+    "QueryConfig", "ResolutionConfig", "RetentionConfig", "SignatureConfig",
+    "WatchConfig", "activate_config", "load_config",
 ]

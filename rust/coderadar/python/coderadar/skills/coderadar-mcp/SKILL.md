@@ -7,9 +7,11 @@ description: "Use CodeRadar's MCP tools (coderadar_*) for codebase intelligence 
 
 CodeRadar is a local-first semantic code graph (tree-sitter + in-memory
 BM25 lexical search + ONNX Gemma-2 embeddings via embroider + OKFgraph
-annotations/provenance). Forty-five `coderadar_*` tools answer structural
-questions in one round-trip: what calls this, what breaks if this changes,
-what did this look like at a past commit or time T, where are the smells.
+annotations/provenance). Eighty-three `coderadar_*` tools answer structural
+and PR/issue workflow questions in one round-trip: what calls this, what
+breaks if this changes, what did this look like at a past commit or time T,
+where are the smells, what should a PR brief or pre-PR gate say, and what
+context belongs in a symbol-anchored issue draft.
 
 ## When to trigger
 
@@ -57,6 +59,9 @@ what did this look like at a past commit or time T, where are the smells.
 | `coderadar_get_smells` / `coderadar_dead_code` | smells / entry-point-aware dead code |
 | `coderadar_find_clones` / `coderadar_find_scaffolding` | clones / scaffolding |
 | `coderadar_cycles` / `coderadar_coupling` | Rust-only: call-graph SCCs; function hubs + per-type metrics |
+| `coderadar_pr_brief` | offline PR brief: entity/public-surface delta, blast radius, graph delta, reviewers |
+| `coderadar_pr_check` | offline pre-PR gate: new unresolved calls, public API breaks, blast radius, new cycles |
+| `coderadar_issue_draft` | symbol/file/stack-trace anchored issue draft with call graph, churn, ownership, environment |
 | `coderadar_as_of` | names+entities at timestamp T, on either axis (`valid`); `at=` takes a sha, branch or `{branch}#n` |
 | `coderadar_changes_between` | entity diff between two instants from hashes (works at 0% coverage); `valid` diffs the repository's states |
 | `coderadar_annotations_on` / `coderadar_comments_on` | annotation/comment versions on a concept, newest first (the why) |
@@ -130,6 +135,52 @@ Smell rule ids: `god-class`, `long-method`, `long-parameter-list`,
 signals use uppercase `WMC`/`CBO` and class-scope findings aggregate by type
 across files (`type_methods`, `type_files`).
 
+### PR and issue intelligence
+
+```python
+coderadar_pr_brief(base=None, head=None, worktree=False, max_items=200,
+                   reviewer_limit=3, history_limit=10, include_emails=False,
+                   exclude_authors=[], include_bots=False)
+coderadar_pr_check(base=None, head=None, worktree=False, max_items=200,
+                   strict=False)
+coderadar_issue_draft(symbols=[], at=[], paths=[], trace=None, depth=2,
+                      history_limit=10, owner_limit=3, max_callers=50,
+                      max_callees=50, max_targets=50, include_emails=False,
+                      exclude_authors=[], include_bots=False, compact=False)
+```
+
+These tools are offline and forge-agnostic: they never call GitHub/GitLab or
+read tokens; posting stays in the caller's forge tool. Every result is a
+`schema_version = 1` JSON object with deterministic ordering and explicit
+`truncated` / `truncation` metadata. `head`/`base` default to `HEAD` and the
+repo default branch; `worktree=True` diffs uncommitted edits against the base
+merge-base (do not combine with an explicit `head`). `base` and `head` take
+same-revision/range as supported by the local gix reader; prefer explicit refs
+or SHAs in CI.
+
+- `coderadar_pr_brief` ranks modified symbols by fan-in, flags public API
+  signature/removal changes, lists new cross-module edges, confidence drops,
+  unresolved calls and cycles, and names committed/suggested reviewers (names
+  only unless `include_emails=True`).
+- `coderadar_pr_check` evaluates `[pr.check]` policy:
+  `max_new_unresolved` (default 0), `allow_public_breaks` (default false),
+  `blast_radius_warn_threshold` (default 5.0, `0` disables),
+  `forbid_new_cycles` (default true), `mode="warn"|"fail"` (default warn).
+  The returned `status` is `pass`, `warn` or `fail`; `strict=True` promotes
+  warnings to failures. Findings carry `rule`, `severity`, `file`, `line`,
+  `col`, `entity_id` and `related_ids`. The CLI exits 1 on `fail`.
+- `coderadar_issue_draft` anchors to canonical entity ids (`symbols`),
+  `file:line[:col]` (`at`), top-level file entities (`paths`), or a pasted
+  stack trace (`trace`: Python/JS/TS/Rust/Go/C/C++/Java frames). `--depth`
+  is 1-10 (default 2); results include callers/callees with provenance,
+  rename-aware churn, exact-span ownership, environment (branch, HEAD,
+  cleanliness, OS, pure LSP config summary), related files, and explicit
+  truncation. Unknown targets return `NotFound`; `compact` shrinks Markdown.
+- Findings-to-issue export (`coderadar issue from-diff` on the CLI/Python) is
+  built from the same `pr_check` report and attaches each finding as
+  `policy_finding` to one draft, with honest empty targets for removed or
+  deleted entities.
+
 ### Index and project
 
 ```python
@@ -189,6 +240,9 @@ retained `recovery_path` values, recover manually, then resync.
 - Mutations are dry-run by default: review the diff, then apply with
   `dry_run=false`. `recompute=true` on `coderadar_compute_embeddings`
   clears and regenerates (required for a model switch).
+- PR/issue workflow outputs are deterministic, read-only and offline. Do not
+  expect forge links, network enrichment or emails by default; reviewers and
+  owners expose names only until `include_emails=true` is explicitly set.
 
 ## Names
 

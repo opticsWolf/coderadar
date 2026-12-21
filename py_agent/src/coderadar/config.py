@@ -167,6 +167,20 @@ class GitConfig(BaseModel):
     allow_write: bool = False
 
 
+class PrCheckConfig(BaseModel):
+    """`[pr.check]` pre-PR policy gate. Warn-only unless `mode = "fail"`."""
+    max_new_unresolved: int = 0
+    allow_public_breaks: bool = False
+    blast_radius_warn_threshold: float = 5.0
+    forbid_new_cycles: bool = True
+    mode: str = "warn"
+
+
+class PrConfig(BaseModel):
+    """`[pr]` — PR intelligence policy."""
+    check: PrCheckConfig = Field(default_factory=PrCheckConfig)
+
+
 class _OkfgraphEmbeddingConfig(BaseModel):
     """CodeRadar-owned embedding pins for its own OKFgraph database.
 
@@ -225,6 +239,7 @@ class CodeRadarConfig(BaseModel):
     query: QueryConfig = Field(default_factory=QueryConfig)
     watch: WatchConfig = Field(default_factory=WatchConfig)
     git: GitConfig = Field(default_factory=GitConfig)
+    pr: PrConfig = Field(default_factory=PrConfig)
     okfgraph: _OkfgraphConfig = Field(default_factory=_OkfgraphConfig)
 
 

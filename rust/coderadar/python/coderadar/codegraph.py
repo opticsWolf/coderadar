@@ -203,6 +203,198 @@ class CodeGraph:
     def blame(self, file: str, repo: str | None = None) -> Any:
         return _native.blame(file, repo or self._root())
 
+    def pr_brief(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        reviewer_limit: int = 3,
+        history_limit: int = 10,
+        include_emails: bool = False,
+        exclude_authors: list[str] | None = None,
+        include_bots: bool = False,
+        repo: str | None = None,
+    ) -> Any:
+        return _native.pr_brief(
+            repo or self._root(), base, head, worktree, max_items,
+            reviewer_limit, history_limit, include_emails,
+            exclude_authors, include_bots,
+        )
+
+    def pr_brief_markdown(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        reviewer_limit: int = 3,
+        history_limit: int = 10,
+        include_emails: bool = False,
+        exclude_authors: list[str] | None = None,
+        include_bots: bool = False,
+        repo: str | None = None,
+    ) -> str:
+        return _native.pr_brief_markdown(
+            repo or self._root(), base, head, worktree, max_items,
+            reviewer_limit, history_limit, include_emails,
+            exclude_authors, include_bots,
+        )
+
+    def pr_check(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        strict: bool = False,
+        repo: str | None = None,
+    ) -> Any:
+        return _native.pr_check(
+            repo or self._root(), base, head, worktree, max_items, strict
+        )
+
+    def pr_check_text(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        max_items: int = 200,
+        strict: bool = False,
+        repo: str | None = None,
+    ) -> Any:
+        return _native.pr_check_text(
+            repo or self._root(), base, head, worktree, max_items, strict
+        )
+
+    @staticmethod
+    def _list_arg(value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return [value]
+        return list(value)
+
+    def issue_draft(
+        self,
+        symbol: str | None = None,
+        *,
+        symbols: Any = None,
+        at: Any = None,
+        path: Any = None,
+        paths: Any = None,
+        trace: str | None = None,
+        depth: int = 2,
+        history_limit: int = 10,
+        owner_limit: int = 3,
+        max_callers: int = 50,
+        max_callees: int = 50,
+        max_targets: int = 50,
+        include_emails: bool = False,
+        exclude_authors: Any = None,
+        include_bots: bool = False,
+        compact: bool = False,
+        repo: str | None = None,
+    ) -> Any:
+        selected_symbols = self._list_arg(symbols) or []
+        if symbol is not None:
+            selected_symbols = [symbol, *selected_symbols]
+        selected_paths = self._list_arg(paths) or []
+        if path is not None:
+            selected_paths = [*self._list_arg(path), *selected_paths]
+        return _native.issue_draft(
+            repo or self._root(), selected_symbols, self._list_arg(at),
+            selected_paths, trace, depth, history_limit, owner_limit,
+            max_callers, max_callees, max_targets, include_emails,
+            self._list_arg(exclude_authors), include_bots, compact,
+        )
+
+    def issue_draft_markdown(
+        self,
+        symbol: str | None = None,
+        *,
+        symbols: Any = None,
+        at: Any = None,
+        path: Any = None,
+        paths: Any = None,
+        trace: str | None = None,
+        depth: int = 2,
+        history_limit: int = 10,
+        owner_limit: int = 3,
+        max_callers: int = 50,
+        max_callees: int = 50,
+        max_targets: int = 50,
+        include_emails: bool = False,
+        exclude_authors: Any = None,
+        include_bots: bool = False,
+        compact: bool = False,
+        repo: str | None = None,
+    ) -> str:
+        selected_symbols = self._list_arg(symbols) or []
+        if symbol is not None:
+            selected_symbols = [symbol, *selected_symbols]
+        selected_paths = self._list_arg(paths) or []
+        if path is not None:
+            selected_paths = [*self._list_arg(path), *selected_paths]
+        return _native.issue_draft_markdown(
+            repo or self._root(), selected_symbols, self._list_arg(at),
+            selected_paths, trace, depth, history_limit, owner_limit,
+            max_callers, max_callees, max_targets, include_emails,
+            self._list_arg(exclude_authors), include_bots, compact,
+        )
+
+    def issue_from_diff(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        strict: bool = False,
+        max_drafts: int = 50,
+        max_items: int = 200,
+        repo: str | None = None,
+        **draft_options: Any,
+    ) -> Any:
+        return _native.issue_from_diff(
+            repo or self._root(), base, head, worktree, strict,
+            max_drafts, max_items,
+            int(draft_options.get("depth", 2)),
+            int(draft_options.get("history_limit", 10)),
+            int(draft_options.get("owner_limit", 3)),
+            int(draft_options.get("max_callers", 50)),
+            int(draft_options.get("max_callees", 50)),
+            int(draft_options.get("max_targets", 50)),
+            bool(draft_options.get("include_emails", False)),
+            self._list_arg(draft_options.get("exclude_authors")),
+            bool(draft_options.get("include_bots", False)),
+            bool(draft_options.get("compact", False)),
+        )
+
+    def issue_from_diff_markdown(
+        self,
+        base: str | None = None,
+        head: str | None = None,
+        worktree: bool = False,
+        strict: bool = False,
+        max_drafts: int = 50,
+        max_items: int = 200,
+        repo: str | None = None,
+        **draft_options: Any,
+    ) -> str:
+        return _native.issue_from_diff_markdown(
+            repo or self._root(), base, head, worktree, strict,
+            max_drafts, max_items,
+            int(draft_options.get("depth", 2)),
+            int(draft_options.get("history_limit", 10)),
+            int(draft_options.get("owner_limit", 3)),
+            int(draft_options.get("max_callers", 50)),
+            int(draft_options.get("max_callees", 50)),
+            int(draft_options.get("max_targets", 50)),
+            bool(draft_options.get("include_emails", False)),
+            self._list_arg(draft_options.get("exclude_authors")),
+            bool(draft_options.get("include_bots", False)),
+            bool(draft_options.get("compact", False)),
+        )
+
     def diff(
         self,
         repo: str | None = None,

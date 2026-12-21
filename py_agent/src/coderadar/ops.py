@@ -71,6 +71,10 @@ __all__ = [
     'head',
     'history_of',
     'is_clean',
+    'issue_draft',
+    'issue_draft_markdown',
+    'issue_from_diff',
+    'issue_from_diff_markdown',
     'mark_create',
     'mark_delete',
     'mark_list',
@@ -81,6 +85,10 @@ __all__ = [
     'normalize_query_spelling',
     'open_items',
     'parse_names',
+    'pr_brief',
+    'pr_brief_markdown',
+    'pr_check',
+    'pr_check_text',
     'query',
     'read_source',
     'reindex',
@@ -1205,10 +1213,16 @@ def _core_git(name: str, *args: Any, **kwargs: Any) -> Any:
         raise EngineError(f"native extension unavailable: {e}") from None
     try:
         return fn(*args, **kwargs)
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except RuntimeError as e:
-        raise EngineError(str(e)) from None
+    except (ValueError, RuntimeError) as e:
+        message = str(e)
+        if message.startswith("NotFound:"):
+            detail = message.split(":", 1)[1].strip()
+            raise NotFound("", detail=detail) from None
+        if message.startswith("ContentUnavailable:"):
+            raise ContentUnavailable(message.split(":", 1)[1].strip()) from None
+        if isinstance(e, ValueError):
+            raise InvalidRequest(message) from None
+        raise EngineError(message) from None
     except Exception as e:  # noqa: BLE001 - surfaced as EngineError
         raise EngineError(str(e)) from None
 
@@ -1243,6 +1257,167 @@ def branches(repo: str | Path = ".", parent_ref: str | None = None,
     _ = graph
     rows = _core_git("git_branches", str(repo), parent_ref)
     return [dict(row) for row in rows]
+
+
+def pr_brief(repo: str | Path = ".", base: str | None = None,
+             head: str | None = None, worktree: bool = False,
+             max_items: int = 200, reviewer_limit: int = 3,
+             history_limit: int = 10, include_emails: bool = False,
+             exclude_authors: Sequence[str] | None = None,
+             include_bots: bool = False) -> dict:
+    """Semantic PR brief between ``base`` and ``head``/worktree.
+
+    Returns the deterministic ``schema_version = 1`` engine object: entity
+    delta, public-surface changes, blast-radius ranking, call-graph delta and
+    entity-scoped reviewer suggestions.
+    """
+    return dict(_core_git(
+        "pr_brief", str(repo), base, head, bool(worktree), int(max_items),
+        int(reviewer_limit), int(history_limit), bool(include_emails),
+        list(exclude_authors or []), bool(include_bots),
+    ))
+
+
+def pr_brief_markdown(repo: str | Path = ".", base: str | None = None,
+                      head: str | None = None, worktree: bool = False,
+                      max_items: int = 200, reviewer_limit: int = 3,
+                      history_limit: int = 10, include_emails: bool = False,
+                      exclude_authors: Sequence[str] | None = None,
+                      include_bots: bool = False) -> str:
+    """Deterministic Markdown rendering of :func:`pr_brief`."""
+    return str(_core_git(
+        "pr_brief_markdown", str(repo), base, head, bool(worktree),
+        int(max_items), int(reviewer_limit), int(history_limit),
+        bool(include_emails), list(exclude_authors or []), bool(include_bots),
+    ))
+
+
+def pr_check(repo: str | Path = ".", base: str | None = None,
+             head: str | None = None, worktree: bool = False,
+             max_items: int = 200, strict: bool = False) -> dict:
+    """Run the pre-PR policy gate (`schema_version = 1`)."""
+    return dict(_core_git(
+        "pr_check", str(repo), base, head, bool(worktree), int(max_items),
+        bool(strict),
+    ))
+
+
+def pr_check_text(repo: str | Path = ".", base: str | None = None,
+                  head: str | None = None, worktree: bool = False,
+                  max_items: int = 200, strict: bool = False) -> str:
+    """Plain-text rendering of :func:`pr_check` for local/CI logs."""
+    return str(_core_git(
+        "pr_check_text", str(repo), base, head, bool(worktree), int(max_items),
+        bool(strict),
+    ))
+
+
+def _list_arg(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    return [str(item) for item in value]
+
+
+def issue_draft(repo: str | Path = ".", symbols: Sequence[str] | str | None = None,
+                *, symbol: str | None = None,
+                at: Sequence[str] | str | None = None,
+                paths: Sequence[str] | str | None = None,
+                path: str | None = None,
+                trace: str | None = None, depth: int = 2,
+                history_limit: int = 10, owner_limit: int = 3,
+                max_callers: int = 50, max_callees: int = 50,
+                max_targets: int = 50, include_emails: bool = False,
+                exclude_authors: Sequence[str] | None = None,
+                include_bots: bool = False,
+                compact: bool = False) -> dict:
+    """Build a symbol-anchored issue draft from a symbol, file:line, paths or trace."""
+    selected_symbols = _list_arg(symbols) or []
+    if symbol is not None:
+        selected_symbols = [symbol, *selected_symbols]
+    selected_paths = _list_arg(paths) or []
+    if path is not None:
+        selected_paths = [path, *selected_paths]
+    return dict(_core_git(
+        "issue_draft", str(repo), selected_symbols, _list_arg(at),
+        selected_paths, trace, int(depth), int(history_limit),
+        int(owner_limit), int(max_callers), int(max_callees),
+        int(max_targets), bool(include_emails),
+        _list_arg(exclude_authors), bool(include_bots), bool(compact),
+    ))
+
+
+def issue_draft_markdown(
+    repo: str | Path = ".", symbols: Sequence[str] | str | None = None,
+    *, symbol: str | None = None,
+    at: Sequence[str] | str | None = None,
+    paths: Sequence[str] | str | None = None,
+    path: str | None = None,
+    trace: str | None = None, depth: int = 2, history_limit: int = 10,
+    owner_limit: int = 3, max_callers: int = 50, max_callees: int = 50,
+    max_targets: int = 50, include_emails: bool = False,
+    exclude_authors: Sequence[str] | None = None,
+    include_bots: bool = False, compact: bool = False,
+) -> str:
+    """Deterministic Markdown rendering of :func:`issue_draft`."""
+    selected_symbols = _list_arg(symbols) or []
+    if symbol is not None:
+        selected_symbols = [symbol, *selected_symbols]
+    selected_paths = _list_arg(paths) or []
+    if path is not None:
+        selected_paths = [path, *selected_paths]
+    return str(_core_git(
+        "issue_draft_markdown", str(repo), selected_symbols, _list_arg(at),
+        selected_paths, trace, int(depth), int(history_limit),
+        int(owner_limit), int(max_callers), int(max_callees),
+        int(max_targets), bool(include_emails),
+        _list_arg(exclude_authors), bool(include_bots), bool(compact),
+    ))
+
+
+def issue_from_diff(repo: str | Path = ".", base: str | None = None,
+                    head: str | None = None, worktree: bool = False,
+                    strict: bool = False, max_drafts: int = 50,
+                    max_items: int = 200, **draft_options: Any) -> dict:
+    """Convert `pr check` findings into structured issue drafts."""
+    return dict(_core_git(
+        "issue_from_diff", str(repo), base, head, bool(worktree),
+        bool(strict), int(max_drafts), int(max_items),
+        int(draft_options.get("depth", 2)),
+        int(draft_options.get("history_limit", 10)),
+        int(draft_options.get("owner_limit", 3)),
+        int(draft_options.get("max_callers", 50)),
+        int(draft_options.get("max_callees", 50)),
+        int(draft_options.get("max_targets", 50)),
+        bool(draft_options.get("include_emails", False)),
+        _list_arg(draft_options.get("exclude_authors")),
+        bool(draft_options.get("include_bots", False)),
+        bool(draft_options.get("compact", False)),
+    ))
+
+
+def issue_from_diff_markdown(
+    repo: str | Path = ".", base: str | None = None,
+    head: str | None = None, worktree: bool = False,
+    strict: bool = False, max_drafts: int = 50, max_items: int = 200,
+    **draft_options: Any,
+) -> str:
+    """Deterministic Markdown rendering of :func:`issue_from_diff`."""
+    return str(_core_git(
+        "issue_from_diff_markdown", str(repo), base, head, bool(worktree),
+        bool(strict), int(max_drafts), int(max_items),
+        int(draft_options.get("depth", 2)),
+        int(draft_options.get("history_limit", 10)),
+        int(draft_options.get("owner_limit", 3)),
+        int(draft_options.get("max_callers", 50)),
+        int(draft_options.get("max_callees", 50)),
+        int(draft_options.get("max_targets", 50)),
+        bool(draft_options.get("include_emails", False)),
+        _list_arg(draft_options.get("exclude_authors")),
+        bool(draft_options.get("include_bots", False)),
+        bool(draft_options.get("compact", False)),
+    ))
 
 
 def git_status(repo: str | Path = ".") -> dict:
