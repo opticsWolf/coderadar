@@ -40,7 +40,7 @@
   },
   {
    "name": "coderadar_history_of",
-   "description": "Show the recorded generations of one file: every version the index retained, newest first.",
+   "description": "Show the content generations of one file from Git history, newest first.",
    "inputSchema": {
     "type": "object",
     "title": "coderadar_history_ofArguments",
@@ -53,29 +53,14 @@
   },
   {
    "name": "coderadar_branches",
-   "description": "List the branches recorded in the store, with their latest generations.",
+   "description": "List live local and remote-tracking branches with tip, ahead/behind, fork point, parent drift and merge state.",
    "inputSchema": {
     "type": "object",
     "title": "coderadar_branchesArguments",
     "properties": {
+     "parent_ref": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Parent Ref"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     }
-   }
-  },
-  {
-   "name": "coderadar_reingest_merged_commits",
-   "description": "Re-ingest commits that were merged after their branch ingest, healing lineage gaps. Dry-run unless dry_run is false.",
-   "inputSchema": {
-    "type": "object",
-    "title": "coderadar_reingest_merged_commitsArguments",
-    "properties": {
-     "repo": {"type": "string", "title": "Repo"},
-     "branch": {"type": "string", "default": "main", "title": "Branch"},
-     "store_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Store Path"},
-     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
-     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
-    },
-    "required": ["repo"]
    }
   },
   {
@@ -155,6 +140,345 @@
      "min_fanout": {"type": "integer", "default": 12, "title": "Min Fanout"},
      "min_complexity": {"type": "integer", "default": 8, "title": "Min Complexity"},
      "types": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Types"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_head",
+   "description": "Show the served repository's HEAD branch, commit, detached and unborn state.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_headArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_status",
+   "description": "Show rich Git diagnostics for the served repository: HEAD, dirty paths, marks/checkpoints and whether writes are enabled.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_statusArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_is_clean",
+   "description": "Report whether the served repository's worktree has no modified or untracked files.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_is_cleanArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_blame",
+   "description": "Show run-length line blame (author and commit) for one file in the served repository.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_blameArguments",
+    "properties": {
+     "file": {"type": "string", "title": "File"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["file"]
+   }
+  },
+  {
+   "name": "coderadar_git_diff",
+   "description": "List files changed between two committed revisions of the served repository; defaults to HEAD vs workspace.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_diffArguments",
+    "properties": {
+     "old": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Old"},
+     "new": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "New"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_branches",
+   "description": "List local and remote-tracking branches of the served repository with ahead/behind, fork point and merged state.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_branchesArguments",
+    "properties": {
+     "parent_ref": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Parent Ref"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_tags",
+   "description": "List tags in the served repository with their target commits.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_tagsArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_tag_create",
+   "description": "Create a lightweight or annotated tag in the served repository. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_tag_createArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "target": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Target"},
+     "message": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Message"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_tag_delete",
+   "description": "Delete a tag from the served repository. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_tag_deleteArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_branch_create",
+   "description": "Create a local branch in the served repository. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_branch_createArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "start_point": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Start Point"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_branch_rename",
+   "description": "Rename a local branch in the served repository. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_branch_renameArguments",
+    "properties": {
+     "old": {"type": "string", "title": "Old"},
+     "new": {"type": "string", "title": "New"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["old", "new"]
+   }
+  },
+  {
+   "name": "coderadar_git_branch_delete",
+   "description": "Delete a local branch in the served repository (checked-out and unmerged refs are protected). Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_branch_deleteArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_marks",
+   "description": "List Git-native marks stored under refs/coderadar/marks in the served repository.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_marksArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_mark_create",
+   "description": "Create a Git-native mark under refs/coderadar/marks. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_mark_createArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "target": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Target"},
+     "message": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Message"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_mark_resolve",
+   "description": "Resolve a Git-native mark to its target commit.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_mark_resolveArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_mark_delete",
+   "description": "Delete a Git-native mark. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_mark_deleteArguments",
+    "properties": {
+     "name": {"type": "string", "title": "Name"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["name"]
+   }
+  },
+  {
+   "name": "coderadar_git_checkpoints",
+   "description": "List shadow checkpoints stored under refs/coderadar/checkpoints, newest first.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_checkpointsArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_checkpoint_create",
+   "description": "Snapshot the worktree into a shadow checkpoint commit without touching HEAD, the index or worktree files. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_checkpoint_createArguments",
+    "properties": {
+     "id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Id"},
+     "message": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Message"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_checkpoint_delete",
+   "description": "Delete one shadow checkpoint. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_checkpoint_deleteArguments",
+    "properties": {
+     "id": {"type": "string", "title": "Id"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["id"]
+   }
+  },
+  {
+   "name": "coderadar_git_checkpoint_prune",
+   "description": "Keep the newest checkpoints and delete older ones. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_checkpoint_pruneArguments",
+    "properties": {
+     "keep": {"type": "integer", "default": 5, "title": "Keep"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_commit",
+   "description": "Create a local commit from explicit paths or the current index. Requires [git].allow_write unless dry_run is true; hooks and signing do not run.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_commitArguments",
+    "properties": {
+     "message": {"type": "string", "title": "Message"},
+     "paths": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null, "title": "Paths"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["message"]
+   }
+  },
+  {
+   "name": "coderadar_git_switch",
+   "description": "Switch to a local branch on a clean worktree. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_switchArguments",
+    "properties": {
+     "branch": {"type": "string", "title": "Branch"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["branch"]
+   }
+  },
+  {
+   "name": "coderadar_git_merge",
+   "description": "Fast-forward or cleanly three-way merge a target into the current branch; conflicts abort untouched. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_mergeArguments",
+    "properties": {
+     "target": {"type": "string", "title": "Target"},
+     "message": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Message"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["target"]
+   }
+  },
+  {
+   "name": "coderadar_git_reset_soft",
+   "description": "Move HEAD to a target commit without touching the index or worktree. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_reset_softArguments",
+    "properties": {
+     "target": {"type": "string", "title": "Target"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["target"]
+   }
+  },
+  {
+   "name": "coderadar_git_init",
+   "description": "Initialize a new Git repository (default: the served project root) without the git CLI. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_initArguments",
+    "properties": {
+     "path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Path"},
+     "default_branch": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Default Branch"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     }
    }

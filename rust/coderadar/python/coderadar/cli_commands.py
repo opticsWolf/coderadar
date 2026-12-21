@@ -496,23 +496,43 @@ def status(ctx, fmt: str):
 @cli.group()
 @click.pass_context
 def git(ctx):
-    """Git helpers: blame, is-clean, diff."""
+    """Git helpers: reads, branches, tags, marks, checkpoints and safe writes."""
 
 
-@git.command(name='blame')
-@click.argument('file', type=click.Path())
+@git.command(name='head')
 @click.option('--repo', default='.', help='Repository root')
+@_format_option
 @click.pass_context
-def git_blame(ctx, file: str, repo: str):
-    """Show git blame for a file (author per line)."""
+def git_head(ctx, repo: str, fmt: str):
+    """Show HEAD branch and commit."""
+    return _run(ctx, locals())
+
+
+@git.command(name='status')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_status(ctx, repo: str, fmt: str):
+    """Show rich Git diagnostics and write-gate state."""
     return _run(ctx, locals())
 
 
 @git.command(name='is-clean')
 @click.argument('repo', type=click.Path(exists=True), default='.')
+@_format_option
 @click.pass_context
-def git_is_clean(ctx, repo: str):
+def git_is_clean(ctx, repo: str, fmt: str):
     """Check if the git worktree is clean."""
+    return _run(ctx, locals())
+
+
+@git.command(name='blame')
+@click.argument('file', type=click.Path())
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_blame(ctx, file: str, repo: str, fmt: str):
+    """Show git blame for a file (author per line)."""
     return _run(ctx, locals())
 
 
@@ -520,9 +540,264 @@ def git_is_clean(ctx, repo: str):
 @click.argument('repo', type=click.Path(exists=True), default='.')
 @click.option('--old', 'old_oid', default=None, help='Old commit OID')
 @click.option('--new', 'new_oid', default=None, help='New commit OID (default: HEAD)')
+@_format_option
 @click.pass_context
-def git_diff(ctx, repo: str, old_oid: str | None, new_oid: str | None):
+def git_diff(ctx, repo: str, old_oid: str | None, new_oid: str | None, fmt: str):
     """Show files changed between two commits."""
+    return _run(ctx, locals())
+
+
+@git.command(name='branches')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--parent-ref', default=None, help='Parent ref to compare against')
+@_format_option
+@click.pass_context
+def git_branches(ctx, repo: str, parent_ref: str | None, fmt: str):
+    """List local and remote-tracking branches."""
+    return _run(ctx, locals())
+
+
+@git.command(name='init')
+@click.argument('path', type=click.Path(), default='.')
+@click.option('--default-branch', default=None, help='Initial branch name (default: main)')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_init(ctx, path: str, default_branch: str | None, dry_run: bool, fmt: str):
+    """Initialize a new Git repository."""
+    return _run(ctx, locals())
+
+
+@git.group(name='branch')
+@click.pass_context
+def git_branch(ctx):
+    """Manage local branches."""
+    return _run(ctx, locals())
+
+
+@git_branch.command(name='create')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--start-point', default=None, help='Commit or ref to start from')
+@click.option('--force', is_flag=True, help='Overwrite an existing branch')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_branch_create(ctx, name: str, repo: str, start_point: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a local branch."""
+    return _run(ctx, locals())
+
+
+@git_branch.command(name='rename')
+@click.argument('old')
+@click.argument('new')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--force', is_flag=True, help='Overwrite the destination branch')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_branch_rename(ctx, old: str, new: str, repo: str, force: bool, dry_run: bool, fmt: str):
+    """Rename a local branch."""
+    return _run(ctx, locals())
+
+
+@git_branch.command(name='delete')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--force', is_flag=True, help='Delete an unmerged branch')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_branch_delete(ctx, name: str, repo: str, force: bool, dry_run: bool, fmt: str):
+    """Delete a local branch."""
+    return _run(ctx, locals())
+
+
+@git.group(name='tag')
+@click.pass_context
+def git_tag(ctx):
+    """Manage tags."""
+    return _run(ctx, locals())
+
+
+@git_tag.command(name='list')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_tag_list(ctx, repo: str, fmt: str):
+    """List tags."""
+    return _run(ctx, locals())
+
+
+@git_tag.command(name='create')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--target', default=None, help='Commit or ref to tag (default: HEAD)')
+@click.option('--message', default=None, help='Annotated tag message')
+@click.option('--force', is_flag=True, help='Overwrite an existing tag')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_tag_create(ctx, name: str, repo: str, target: str | None, message: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a lightweight or annotated tag."""
+    return _run(ctx, locals())
+
+
+@git_tag.command(name='delete')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_tag_delete(ctx, name: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a tag."""
+    return _run(ctx, locals())
+
+
+@git.group(name='mark')
+@click.pass_context
+def git_mark(ctx):
+    """Manage Git-native marks under refs/coderadar/marks."""
+    return _run(ctx, locals())
+
+
+@git_mark.command(name='list')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_mark_list(ctx, repo: str, fmt: str):
+    """List marks."""
+    return _run(ctx, locals())
+
+
+@git_mark.command(name='create')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--target', default=None, help='Commit or ref to mark (default: HEAD)')
+@click.option('--message', default=None, help='Mark message')
+@click.option('--force', is_flag=True, help='Overwrite an existing mark')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_mark_create(ctx, name: str, repo: str, target: str | None, message: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a mark."""
+    return _run(ctx, locals())
+
+
+@git_mark.command(name='resolve')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_mark_resolve(ctx, name: str, repo: str, fmt: str):
+    """Resolve a mark to its commit."""
+    return _run(ctx, locals())
+
+
+@git_mark.command(name='delete')
+@click.argument('name')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_mark_delete(ctx, name: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a mark."""
+    return _run(ctx, locals())
+
+
+@git.group(name='checkpoint')
+@click.pass_context
+def git_checkpoint(ctx):
+    """Manage shadow checkpoints under refs/coderadar/checkpoints."""
+    return _run(ctx, locals())
+
+
+@git_checkpoint.command(name='create')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--id', default=None, help='Checkpoint id (default: cp-<millis>)')
+@click.option('--message', default=None, help='Checkpoint message')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_checkpoint_create(ctx, repo: str, id: str | None, message: str | None, dry_run: bool, fmt: str):
+    """Snapshot the worktree into a shadow checkpoint."""
+    return _run(ctx, locals())
+
+
+@git_checkpoint.command(name='list')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_checkpoint_list(ctx, repo: str, fmt: str):
+    """List checkpoints, newest first."""
+    return _run(ctx, locals())
+
+
+@git_checkpoint.command(name='delete')
+@click.argument('id')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_checkpoint_delete(ctx, id: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a shadow checkpoint."""
+    return _run(ctx, locals())
+
+
+@git_checkpoint.command(name='prune')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--keep', default=5, show_default=True, help='Number of newest checkpoints to keep')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_checkpoint_prune(ctx, repo: str, keep: int, dry_run: bool, fmt: str):
+    """Keep the newest checkpoints and delete the rest."""
+    return _run(ctx, locals())
+
+
+@git.command(name='commit')
+@click.argument('message')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--path', 'paths', multiple=True, help='Stage only this path (repeatable)')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_commit(ctx, message: str, repo: str, paths: tuple, dry_run: bool, fmt: str):
+    """Create a local commit from explicit paths or the index."""
+    return _run(ctx, locals())
+
+
+@git.command(name='switch')
+@click.argument('branch')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_switch(ctx, branch: str, repo: str, dry_run: bool, fmt: str):
+    """Switch to a local branch on a clean worktree."""
+    return _run(ctx, locals())
+
+
+@git.command(name='merge')
+@click.argument('target')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--message', default=None, help='Merge commit message')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_merge(ctx, target: str, repo: str, message: str | None, dry_run: bool, fmt: str):
+    """Merge a branch or commit into the current branch."""
+    return _run(ctx, locals())
+
+
+@git.command(name='reset-soft')
+@click.argument('target')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_reset_soft(ctx, target: str, repo: str, dry_run: bool, fmt: str):
+    """Move HEAD to TARGET without touching the index or worktree."""
     return _run(ctx, locals())
 
 
@@ -664,11 +939,11 @@ def serve(ctx, project_path: str | None):
 @cli.command()
 @click.argument('paths', nargs=-1, type=click.Path(exists=True))
 @click.option('--debounce', default=100, help='Debounce window in ms')
-@click.option('--git', 'watch_refs', is_flag=True, help='Follow git refs instead of files: ingest commits and sweep checkouts (P5d).')
+@click.option('--git', 'watch_refs', is_flag=True, help='Follow git refs instead of files: poll HEAD moves and branch switches.')
 @click.pass_context
 def watch(ctx, paths, debounce, watch_refs):
     """Watch files for changes and auto-update the code graph."""
     return _run(ctx, locals())
 
 
-__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_diff", "git_is_clean", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]
+__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_branch", "git_branch_create", "git_branch_delete", "git_branch_rename", "git_branches", "git_checkpoint", "git_checkpoint_create", "git_checkpoint_delete", "git_checkpoint_list", "git_checkpoint_prune", "git_commit", "git_diff", "git_head", "git_init", "git_is_clean", "git_mark", "git_mark_create", "git_mark_delete", "git_mark_list", "git_mark_resolve", "git_merge", "git_reset_soft", "git_status", "git_switch", "git_tag", "git_tag_create", "git_tag_delete", "git_tag_list", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]

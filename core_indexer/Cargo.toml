@@ -22,7 +22,8 @@ similar = "2.3"
 dashmap = "5.5"
 rayon = "1.9"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-gix = { version = "0.91", default-features = false, features = ["attributes", "blob-diff", "dirwalk", "excludes", "index", "revision", "sha1", "sha256", "status"] }
+gix-fs = "1.0"
+gix = { version = "0.91", default-features = false, features = ["attributes", "blob-diff", "dirwalk", "excludes", "index", "merge", "revision", "sha1", "sha256", "status", "worktree-mutation"] }
 zstd = "0.13"
 # slotmap and arc-swap removed in v3.5 — replaced by HashMap<String, Arc<T>> + RwLock
 pest = "2.7"

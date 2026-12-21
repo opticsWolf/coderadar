@@ -15,6 +15,8 @@ pub struct GraphConfig {
     pub embedding: EmbeddingConfig,
     /// `[watch]` is read by the Rust CLI watcher.
     pub watch: WatchConfig,
+    /// `[git]` write-safety policy. Read-only by default.
+    pub git: GitConfig,
     /// `[retention]` supplies the default archive cutoff.
     pub retention: RetentionConfig,
     /// Stage 4 strangler flag: refine smell metrics with CFG math when the
@@ -355,6 +357,16 @@ impl Default for WatchConfig {
             max_file_size_bytes: 1_048_576,
         }
     }
+}
+
+/// `[git]` — pure-`gix` repository management policy.
+///
+/// `allow_write` is deliberately `false` by default so opening a project never
+/// permits CodeRadar to mutate `.git`. Dry-run plans remain available while
+/// writes are disabled; every actual write requires opting in here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitConfig {
+    pub allow_write: bool,
 }
 
 /// `[retention]` — `None` means archive requires an explicit cutoff.

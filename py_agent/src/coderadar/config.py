@@ -162,6 +162,11 @@ class WatchConfig(BaseModel):
     max_file_size_bytes: int = 1_048_576
 
 
+class GitConfig(BaseModel):
+    """Pure-gix repository write policy. Read-only unless explicitly enabled."""
+    allow_write: bool = False
+
+
 class _OkfgraphEmbeddingConfig(BaseModel):
     """CodeRadar-owned embedding pins for its own OKFgraph database.
 
@@ -196,11 +201,11 @@ class CodeRadarConfig(BaseModel):
     Sections with a consumer today: `project` and `database` (the walk and
     the store, read by `analyze`), `mutation` (the policy gate),
     `resolution.import_graph` (the resolver), `retention` (the archive
-    cutoff, read by `ops.archive`), `embedding` and `watch` (read
-    on this side).
+    cutoff, read by `ops.archive`), `git` (the write-safety gate), `embedding`
+    and `watch` (read on this side).
 
     Sections with none were deleted rather than left documented and inert —
-    [llm], [output], [ingestion], [memory], [git], [python], [performance]'s
+    [llm], [output], [ingestion], [memory], [python], [performance]'s
     thread counts, [database]'s hnsw_*, [mutation]'s audit_* — along with
     `.harness/config.toml`, whose file was deleted in 105762e while its
     loader stayed behind.
@@ -219,6 +224,7 @@ class CodeRadarConfig(BaseModel):
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     query: QueryConfig = Field(default_factory=QueryConfig)
     watch: WatchConfig = Field(default_factory=WatchConfig)
+    git: GitConfig = Field(default_factory=GitConfig)
     okfgraph: _OkfgraphConfig = Field(default_factory=_OkfgraphConfig)
 
 

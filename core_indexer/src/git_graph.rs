@@ -676,14 +676,43 @@ pub fn resolve_git_read(
                     fold_branch,
                 })
             }
-            Err(_) => Err(GitReadError::UnknownBranch {
-                name: address.to_string(),
-                tip: branch_tip_id(repo, branch)
-                    .ok()
-                    .flatten()
-                    .map(|oid| oid.to_string()),
+            Err(_) => {
+                // Git-native marks and shadow checkpoints live under the
+                // `refs/coderadar/*` namespace and resolve by their short
+                // name in `at=` as well as by full ref name.
+                let mut shadow = None;
+                for prefix in [
+                    crate::fs::git_write::MARKS_PREFIX,
+                    crate::fs::git_write::CHECKPOINTS_PREFIX,
+                ] {
+                    let candidate = format!("{prefix}{address}");
+                    if let Ok(oid) = peel_commit_id(repo, &candidate) {
+                        shadow = Some(oid);
+                        break;
+                    }
+                }
+                if let Some(oid) = shadow {
+                    let commit = repo.find_commit(oid).map_err(|e| e.to_string())?;
+                    let (fold_ts, _) = canonical_commit_time(&commit).map_err(internal)?;
+                    check_valid_trunk_commit(oid)?;
+                    return Ok(GitRead {
+                        commit: Some(oid),
+                        sha: Some(oid.to_string()),
+                        fold_ts,
+                        basis,
+                        address: true,
+                        fold_branch: branch.to_string(),
+                    });
+                }
+                Err(GitReadError::UnknownBranch {
+                    name: address.to_string(),
+                    tip: branch_tip_id(repo, branch)
+                        .ok()
+                        .flatten()
+                        .map(|oid| oid.to_string()),
+                }
+                .to_string())
             }
-            .to_string()),
         }
     } else {
         let target_micros = parse_rfc3339_epoch_micros(timestamp)

@@ -1995,15 +1995,31 @@ fn py_str_clone(value: &Value) -> String {
 
 // ── Unit 7: temporal reads (gated surface) ────────────────────────────────
 
-/// Port of `branches` (`py_agent/src/coderadar/ops.py:1199`).
+/// Live local/remote branches for the current project root (plan phase 1).
 pub fn branches(graph_arg: Option<Value>) -> Result<Vec<Value>, String> {
     let ctx = PortCtx::default_adapter();
     branches_ctx(&ctx, graph_arg)
 }
 
 pub(crate) fn branches_ctx(ctx: &PortCtx, _graph_arg: Option<Value>) -> Result<Vec<Value>, String> {
-    require_index(ctx)?;
-    core_indexer::api::branches()
+    let root = ctx.root.to_string_lossy().to_string();
+    core_indexer::api::branches(&root, None)
+}
+
+/// Live branches for an explicit repository and optional parent ref.
+pub fn branches_at(
+    repo: Option<String>,
+    parent_ref: Option<String>,
+    _graph_arg: Option<Value>,
+) -> Result<Vec<Value>, String> {
+    let root = match repo {
+        Some(repo) if !repo.trim().is_empty() => repo,
+        _ => project_root()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    };
+    core_indexer::api::branches(&root, parent_ref.as_deref())
 }
 
 /// Port of `as_of` (`py_agent/src/coderadar/ops.py:1219`).
@@ -2142,31 +2158,6 @@ pub(crate) fn changes_between_ctx(
             .to_string()
     })?;
     core_indexer::api::changes_between_git(&root, &start, &end, scope.as_deref(), &branch, valid)
-}
-
-// ── Unit 8: write-side ingest ────────────────────────────────────────────
-
-fn write_store_path(store_path: Option<String>) -> Result<String, String> {
-    store_path
-        .or_else(|| crate::state::store_path().map(|p| p.to_string_lossy().to_string()))
-        .ok_or_else(|| {
-            "InvalidRequest: a store_path is required (no graph carrying one is loaded)."
-                .to_string()
-        })
-}
-
-/// Port of `reingest_merged_commits` (`py_agent/src/coderadar/ops.py:2425`).
-pub fn reingest_merged_commits(
-    repo: String,
-    branch: String,
-    dry_run: bool,
-    store_path: Option<String>,
-) -> Result<Value, String> {
-    if repo.trim().is_empty() {
-        return Err("InvalidRequest: Please provide a repository path.".to_string());
-    }
-    let store = write_store_path(store_path)?;
-    core_indexer::api::reingest_merged_commits(&store, &repo, &branch, dry_run)
 }
 
 // ── Unit 10: shared resolver helpers ──────────────────────────────────────
@@ -2835,373 +2826,45 @@ pub fn reindex_with_op(
 
 // ── Unit 14: git sync and commit-time migration ─────────────────────────
 
-fn is_excluded_sync_path(path: &str) -> bool {
-    path.split('/')
-        .any(|part| part == ".coderadar" || part == ".git")
-}
-
-fn file_digest(repo: &std::path::Path, path: &str) -> Option<String> {
-    let bytes = std::fs::read(repo.join(path)).ok()?;
-    Some(core_indexer::okf::hash::file_hash_hex(&bytes))
-}
-
-fn sync_ingest(
-    report: &mut serde_json::Map<String, Value>,
-    _repo: &str,
-    branch: &str,
-    _parent_ref: &str,
-    _store: &str,
-) -> Option<Value> {
-    report
-        .get_mut("refusals")
-        .and_then(Value::as_array_mut)
-        .expect("report.refusals is always an array")
-        .push(json!({
-            "branch": branch,
-            "reason": "EngineError: ingest_history is unavailable: the Macrame commit-time ledger was removed in Phase 3; Git history reads are served by the Git-backed history path",
-        }));
-    None
-}
-
-/// Port of `ops.sync_git` (`py_agent/src/coderadar/ops.py:2140`).
+/// Observe Git state for `sync_git`: compare the live HEAD against the
+/// persisted local snapshot, emit structured events, invalidate the
+/// disposable cache when HEAD moved/switched, and persist the new snapshot.
 pub fn sync_git(
     repo: String,
     store_path: Option<String>,
-    parent_ref: String,
-    catch_up: bool,
-    source: String,
+    _parent_ref: String,
+    _catch_up: bool,
+    _source: String,
 ) -> Result<Value, String> {
     if repo.trim().is_empty() {
         return Err("InvalidRequest: Please provide a repository path.".to_string());
     }
-    let store = write_store_path(store_path)?;
-    let head = core_indexer::api::git_head(&repo).map_err(|e| format!("InvalidRequest: {e}"))?;
-    let branches = core_indexer::api::branch_plan(&repo, &parent_ref)
-        .map_err(|e| format!("EngineError: {e}"))?;
-    let marks = core_indexer::api::git_marks(&store).map_err(|e| format!("EngineError: {e}"))?;
-
-    let mut report = serde_json::Map::new();
-    report.insert("repo".into(), json!(repo));
-    report.insert("store".into(), json!(store));
-    report.insert("head".into(), head.clone());
-    report.insert(
-        "checkout".into(),
-        head.get("branch").cloned().unwrap_or(Value::Null),
-    );
-    report.insert(
-        "previous".into(),
-        json!({
-            "checkout": marks.get("checkout").cloned().filter(|v| !v.is_null()).unwrap_or(Value::Null),
-            "head": marks.get("head").cloned().filter(|v| !v.is_null()).unwrap_or(Value::Null),
-        }),
-    );
-    report.insert("head_moved".into(), json!(false));
-    report.insert("checkout_changed".into(), json!(false));
-    report.insert("ingested".into(), json!([]));
-    report.insert("refusals".into(), json!([]));
-    report.insert("addresses_recorded".into(), json!(0));
-    report.insert("observations".into(), json!([]));
-    report.insert("skipped".into(), json!([]));
-    report.insert("dirty".into(), json!([]));
-
-    let sha = head.get("sha").and_then(Value::as_str).unwrap_or_default();
-    if sha.is_empty() {
-        core_indexer::api::record_git_marks(&store, None, None, "{}")
-            .map_err(|e| format!("EngineError: {e}"))?;
-        report.insert("empty".into(), json!(true));
-        return Ok(Value::Object(report));
-    }
-    report.insert("empty".into(), json!(false));
-
-    let trunk_tip = branches
-        .iter()
-        .find(|b| b.get("name").and_then(Value::as_str) == Some(parent_ref.as_str()))
-        .and_then(|b| b.get("tip").and_then(Value::as_str))
-        .unwrap_or(sha)
-        .to_string();
-    sync_ingest(&mut report, &repo, &parent_ref, &parent_ref, &store);
-
-    let mut picked: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for branch in &branches {
-        let name = branch
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let tip = branch
-            .get("tip")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if branch
-            .get("merged")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || tip == trunk_tip
-            || name.ends_with("/HEAD")
-        {
-            continue;
-        }
-        let replace = match picked.get(tip) {
-            None => true,
-            Some(current) => current.contains('/') && !name.contains('/'),
-        };
-        if replace {
-            picked.insert(tip.to_string(), name.to_string());
+    let mut report = core_indexer::api::git_sync_state(&repo)?;
+    if let Some(store) = store_path {
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("store".to_string(), json!(store));
         }
     }
-    for (_, name) in picked {
-        sync_ingest(&mut report, &repo, &name, &parent_ref, &store);
-    }
-
-    let merged: Vec<(String, String)> = branches
-        .iter()
-        .filter(|b| b.get("merged").and_then(Value::as_bool).unwrap_or(false))
-        .filter_map(|b| {
-            Some((
-                b.get("name").and_then(Value::as_str)?.to_string(),
-                b.get("tip").and_then(Value::as_str)?.to_string(),
-            ))
-        })
-        .collect();
-    match core_indexer::api::record_branch_addresses(&store, merged) {
-        Ok(count) => {
-            report.insert("addresses_recorded".into(), json!(count));
-        }
-        Err(reason) => {
-            report
-                .get_mut("skipped")
-                .and_then(Value::as_array_mut)
-                .expect("report.skipped is always an array")
-                .push(json!({"file": "", "reason": format!("addresses: {reason}")}));
+    if let Some(obj) = report.as_object_mut() {
+        for key in [
+            "ingested",
+            "refusals",
+            "observations",
+            "skipped",
+            "addresses_recorded",
+        ] {
+            obj.entry(key.to_string()).or_insert_with(|| match key {
+                "addresses_recorded" => json!(0),
+                _ => json!([]),
+            });
         }
     }
-
-    let prev_checkout = report
-        .get("previous")
-        .and_then(|v| v.get("checkout"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let prev_head = report
-        .get("previous")
-        .and_then(|v| v.get("head"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let new_checkout = head
-        .get("branch")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let same_lineage = if prev_checkout.is_empty() {
-        "main"
-    } else {
-        &prev_checkout
-    } == if new_checkout.is_empty() {
-        "main"
-    } else {
-        &new_checkout
-    };
-    report.insert(
-        "head_moved".into(),
-        json!(!prev_head.is_empty() && prev_head != sha),
-    );
-    report.insert(
-        "checkout_changed".into(),
-        json!(!prev_head.is_empty() && !same_lineage),
-    );
-
-    let repo_root = std::path::Path::new(&repo);
-    let changes: Vec<Value> = core_indexer::api::git_workdir_changes(&repo, sha)
-        .map_err(|e| format!("EngineError: {e}"))?
-        .into_iter()
-        .filter(|c| {
-            c.get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| !is_excluded_sync_path(p))
-        })
-        .collect();
-    let recorded: std::collections::BTreeMap<String, Option<String>> =
-        serde_json::from_str(marks.get("dirty").and_then(Value::as_str).unwrap_or("{}"))
-            .unwrap_or_default();
-    let mut current: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    for change in &changes {
-        let path = change
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let digest = if change
-            .get("in_workdir")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            file_digest(repo_root, path)
-        } else {
-            None
-        };
-        current.insert(path.to_string(), digest);
-    }
-    report.insert(
-        "dirty".into(),
-        json!(current.keys().cloned().collect::<Vec<_>>()),
-    );
-
-    let sweep_ready = crate::state::projection().is_some();
-    if !sweep_ready {
-        report
-            .get_mut("skipped")
-            .and_then(Value::as_array_mut)
-            .expect("report.skipped is always an array")
-            .push(json!({
-                "file": "",
-                "reason": "no project loaded: the sweep writes through update_file/remove_file, which need the loaded graph"
-            }));
-    } else if new_checkout.is_empty() {
-        report
-            .get_mut("skipped")
-            .and_then(Value::as_array_mut)
-            .expect("report.skipped is always an array")
-            .push(json!({
-                "file": "",
-                "reason": "detached HEAD: there is no lineage to record the working tree's edits on"
-            }));
-    } else {
-        let checkout_changed = report
-            .get("checkout_changed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let head_moved = report
-            .get("head_moved")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if checkout_changed || catch_up || head_moved {
-            let (left, right, src, reset_all) = if checkout_changed {
-                (
-                    if prev_checkout.is_empty() {
-                        "main".to_string()
-                    } else {
-                        prev_checkout.clone()
-                    },
-                    new_checkout.clone(),
-                    "checkout".to_string(),
-                    true,
-                )
-            } else {
-                (
-                    new_checkout.clone(),
-                    new_checkout.clone(),
-                    source.clone(),
-                    false,
-                )
-            };
-            if !prev_head.is_empty() {
-                for path in recorded.keys() {
-                    if !reset_all && current.contains_key(path) {
-                        continue;
-                    }
-                    let content = core_indexer::api::git_blob_text(&repo, &prev_head, path).ok();
-                    observe(&mut report, path, content, &left, &src);
-                }
-            }
-            for change in &changes {
-                let path = change
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let in_workdir = change
-                    .get("in_workdir")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if in_workdir {
-                    if !reset_all
-                        && recorded.get(path).and_then(|v| v.as_deref())
-                            == current.get(path).and_then(|v| v.as_deref())
-                        && recorded.contains_key(path)
-                    {
-                        continue;
-                    }
-                    let text = std::fs::read_to_string(repo_root.join(path)).ok();
-                    match text {
-                        Some(text) => observe(&mut report, path, Some(text), &right, &src),
-                        None => report
-                            .get_mut("skipped")
-                            .and_then(Value::as_array_mut)
-                            .expect("report.skipped is always an array")
-                            .push(json!({"file": path, "reason": "not readable as UTF-8"})),
-                    }
-                } else {
-                    observe(&mut report, path, None, &right, &src);
-                }
-            }
-        }
-    }
-
-    let mut dirty_json = serde_json::Map::new();
-    for (path, digest) in &current {
-        if let Some(digest) = digest {
-            dirty_json.insert(path.clone(), json!(digest));
-        }
-    }
-    let dirty = serde_json::to_string(&Value::Object(dirty_json))
-        .map_err(|e| format!("EngineError: cannot serialize dirty set: {e}"))?;
-    core_indexer::api::record_git_marks(
-        &store,
-        if new_checkout.is_empty() {
-            None
-        } else {
-            Some(&new_checkout)
-        },
-        Some(sha),
-        &dirty,
-    )
-    .map_err(|e| format!("EngineError: {e}"))?;
-    Ok(Value::Object(report))
+    Ok(report)
 }
 
-fn observe(
-    report: &mut serde_json::Map<String, Value>,
-    path: &str,
-    content: Option<String>,
-    lineage: &str,
-    source: &str,
-) {
-    let removed = content.is_none();
-    let result = match content {
-        None => core_indexer::api::remove_file_observed(path, Some(lineage)),
-        Some(text) => {
-            core_indexer::api::update_file_observed(path, Some(&text), source, Some(lineage))
-        }
-    };
-    match result {
-        Ok(value) => {
-            let observed_at = value
-                .get("observed_at")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut row = serde_json::Map::new();
-            row.insert("file".into(), json!(path));
-            row.insert("lineage".into(), json!(lineage));
-            row.insert("source".into(), json!(source));
-            if removed {
-                row.insert("removed".into(), json!(true));
-            } else {
-                row.insert("observed_at".into(), json!(observed_at));
-                row.insert("removed".into(), json!(false));
-            }
-            report
-                .get_mut("observations")
-                .and_then(Value::as_array_mut)
-                .expect("report.observations is always an array")
-                .push(Value::Object(row));
-        }
-        Err(reason) => {
-            report
-                .get_mut("skipped")
-                .and_then(Value::as_array_mut)
-                .expect("report.skipped is always an array")
-                .push(json!({"file": path, "reason": reason}));
-        }
-    }
+/// Git state observation with explicit repo/parent options.
+pub fn git_sync(repo: String) -> Result<Value, String> {
+    sync_git(repo, None, "main".to_string(), true, "watch".to_string())
 }
 
 /// Legacy commit-time migration; unavailable after the OKFgraph cutover.

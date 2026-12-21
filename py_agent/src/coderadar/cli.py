@@ -1146,75 +1146,456 @@ def _status(fmt: str, load: bool) -> None:
 
 @main.group()
 def git():
-    """Git helpers: blame, is-clean, diff."""
+    """Git helpers: reads, branches, tags, marks, checkpoints and safe writes."""
+
+
+def _git_activate(repo: str) -> None:
+    try:
+        _activate(repo)
+    except Exception:  # noqa: BLE001, S110 - config activation never blocks a read
+        pass
+
+
+def _git_call(call, fmt: str, text) -> None:
+    from . import ops
+    try:
+        result = call()
+    except ops.OpError as e:
+        _fail(e)
+    _emit(fmt, result, text)
+
+
+def _git_write_text(result: dict) -> str:
+    action = result.get("action", "git")
+    state = "dry-run" if result.get("dry_run") else "done"
+    lines = [f"{action}: {state}"]
+    for key in ("branch", "name", "id", "commit", "tree", "ref", "backup", "path"):
+        if result.get(key) not in (None, "", []):
+            lines.append(f"  {key}: {result[key]}")
+    if result.get("message"):
+        lines.append(f"  message: {result['message']}")
+    return "\n".join(lines)
+
+
+@git.command(name="head")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_head(repo: str, fmt: str):
+    """Show HEAD branch and commit."""
+    _git_activate(repo)
+    from . import ops
+    def _text(head):
+        if head.get("unborn"):
+            return "unborn HEAD"
+        if head.get("detached"):
+            return f"detached at {head.get('sha')}"
+        return f"{head.get('branch')} at {head.get('sha')}"
+    _git_call(lambda: ops.head(repo), fmt, _text)
+
+
+@git.command(name="status")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_status(repo: str, fmt: str):
+    """Show rich Git diagnostics and write-gate state."""
+    _git_activate(repo)
+    from . import ops
+    def _text(status):
+        state = "clean" if status.get("clean") else f"{status.get('dirty_count', 0)} dirty"
+        branch = status.get("branch") or ("unborn" if status.get("unborn") else "detached")
+        gate = "enabled" if status.get("allow_write") else "disabled"
+        return (
+            f"{branch}@{str(status.get('sha') or '')[:8]} {state}; "
+            f"writes {gate}; marks {status.get('marks_count', 0)}; "
+            f"checkpoints {status.get('checkpoints_count', 0)}"
+        )
+    _git_call(lambda: ops.git_status(repo), fmt, _text)
+
+
+@git.command(name="is-clean")
+@click.argument("repo", type=click.Path(exists=True), default=".")
+@_format_option
+def git_is_clean(repo: str, fmt: str):
+    """Check if the git worktree is clean."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.is_clean(repo), fmt,
+        lambda clean: "Worktree clean" if clean else "Worktree has uncommitted changes",
+    )
 
 
 @git.command(name="blame")
 @click.argument("file", type=click.Path())
 @click.option("--repo", default=".", help="Repository root")
-def git_blame(file: str, repo: str):
+@_format_option
+def git_blame(file: str, repo: str, fmt: str):
     """Show git blame for a file (author per line)."""
-    try:
-        from coderadar._core import git_blame as _blame
-        lines = _blame(repo, file)
-    except ImportError:
-        lines = []
-
-    if not lines:
-        console.print("[yellow]No blame data (git feature may be disabled)[/yellow]")
-        return
-
-    table = Table(title=f"Blame: {file}")
-    table.add_column("Line", style="cyan")
-    table.add_column("Author", style="green")
-    table.add_column("Commit", style="dim")
-    for l in lines:
-        commit_short = l.get("commit", "")[:8]
-        table.add_row(str(l.get("line", "")), l.get("author", ""), commit_short)
-    console.print(table)
-
-
-@git.command(name="is-clean")
-@click.argument("repo", type=click.Path(exists=True), default=".")
-def git_is_clean(repo: str):
-    """Check if the git worktree is clean."""
-    try:
-        from coderadar._core import git_worktree_clean as _clean
-        clean = _clean(repo).get("clean", True)
-    except (ImportError, RuntimeError) as exc:
-        # Defaulting to `clean = True` here reported a clean worktree for a
-        # check that never ran — the answer a caller is most likely to act on.
-        console.print(f"[red]Could not check the worktree:[/red] {exc}")
-        raise SystemExit(1)
-
-    if clean:
-        console.print("[green]Worktree clean[/green]")
-    else:
-        console.print("[yellow]Worktree has uncommitted changes[/yellow]")
+    _git_activate(repo)
+    from . import ops
+    def _text(lines):
+        if not lines:
+            return "No blame data (git feature may be disabled)"
+        rows = [f"Blame: {file}", "  Line  Count  Author  Commit"]
+        for row in lines:
+            rows.append(
+                f"  {row.get('line', 0):>4}  {row.get('count', 1):>5}  "
+                f"{row.get('author', '')}  {str(row.get('commit', ''))[:8]}"
+            )
+        return "\n".join(rows)
+    _git_call(lambda: ops.blame(file, repo), fmt, _text)
 
 
 @git.command(name="diff")
 @click.argument("repo", type=click.Path(exists=True), default=".")
 @click.option("--old", "old_oid", default=None, help="Old commit OID")
 @click.option("--new", "new_oid", default=None, help="New commit OID (default: HEAD)")
-def git_diff(repo: str, old_oid: str | None, new_oid: str | None):
+@_format_option
+def git_diff(repo: str, old_oid: str | None, new_oid: str | None, fmt: str):
     """Show files changed between two commits."""
-    try:
-        from coderadar._core import git_changed_files as _diff
-        files = _diff(repo, old_oid, new_oid)
-    except ImportError:
-        files = []
-    except Exception as exc:  # noqa: BLE001 - R2-6: unknown revisions surface here, not as empty diff
-        console.print(f"[red]Could not diff revisions:[/red] {exc}")
-        raise SystemExit(1)
+    _git_activate(repo)
+    from . import ops
+    def _text(result):
+        files = result.get("files", [])
+        if not files:
+            return "No changed files (or git feature disabled)"
+        lines = [f"{len(files)} changed files:"]
+        lines.extend(f"  {path}" for path in files)
+        return "\n".join(lines)
+    _git_call(lambda: ops.diff(repo, old_oid, new_oid), fmt, _text)
 
-    if not files:
-        console.print("[yellow]No changed files (or git feature disabled)[/yellow]")
-        return
 
-    console.print(f"[bold]{len(files)} changed files:[/bold]")
-    for f in files:
-        console.print(f"  {f}")
+@git.command(name="branches")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--parent-ref", default=None, help="Parent ref to compare against")
+@_format_option
+def git_branches(repo: str, parent_ref: str | None, fmt: str):
+    """List local and remote-tracking branches."""
+    _git_activate(repo)
+    from . import ops
+    def _text(rows):
+        if not rows:
+            return "No branches"
+        lines = ["  Name  Tip  Ahead  Behind  Merged"]
+        for row in rows:
+            lines.append(
+                f"  {row.get('name', '')}  {str(row.get('tip', ''))[:8]}  "
+                f"{row.get('ahead', 0)}  {row.get('behind', 0)}  {row.get('merged', False)}"
+            )
+        return "\n".join(lines)
+    _git_call(lambda: ops.branches(repo, parent_ref), fmt, _text)
+
+
+@git.command(name="init")
+@click.argument("path", type=click.Path(), default=".")
+@click.option("--default-branch", default=None, help="Initial branch name (default: main)")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_init(path: str, default_branch: str | None, dry_run: bool, fmt: str):
+    """Initialize a new Git repository."""
+    _git_activate(path)
+    from . import ops
+    _git_call(lambda: ops.git_init(path, default_branch, dry_run), fmt, _git_write_text)
+
+
+@git.group(name="branch")
+def git_branch():
+    """Manage local branches."""
+
+
+@git_branch.command(name="create")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--start-point", default=None, help="Commit or ref to start from")
+@click.option("--force", is_flag=True, help="Overwrite an existing branch")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_branch_create(name: str, repo: str, start_point: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a local branch."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.branch_create(name, repo, start_point, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_branch.command(name="rename")
+@click.argument("old")
+@click.argument("new")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--force", is_flag=True, help="Overwrite the destination branch")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_branch_rename(old: str, new: str, repo: str, force: bool, dry_run: bool, fmt: str):
+    """Rename a local branch."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.branch_rename(old, new, repo, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_branch.command(name="delete")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--force", is_flag=True, help="Delete an unmerged branch")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_branch_delete(name: str, repo: str, force: bool, dry_run: bool, fmt: str):
+    """Delete a local branch."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.branch_delete(name, repo, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.group(name="tag")
+def git_tag():
+    """Manage tags."""
+
+
+@git_tag.command(name="list")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_tag_list(repo: str, fmt: str):
+    """List tags."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.tag_list(repo), fmt,
+        lambda rows: "\n".join(
+            f"{row.get('name', '')}  {str(row.get('target', ''))[:8]}" for row in rows
+        ) or "No tags",
+    )
+
+
+@git_tag.command(name="create")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--target", default=None, help="Commit or ref to tag (default: HEAD)")
+@click.option("--message", default=None, help="Annotated tag message")
+@click.option("--force", is_flag=True, help="Overwrite an existing tag")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_tag_create(name: str, repo: str, target: str | None, message: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a lightweight or annotated tag."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.tag_create(name, repo, target, message, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_tag.command(name="delete")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_tag_delete(name: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a tag."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(lambda: ops.tag_delete(name, repo, dry_run), fmt, _git_write_text)
+
+
+@git.group(name="mark")
+def git_mark():
+    """Manage Git-native marks under refs/coderadar/marks."""
+
+
+@git_mark.command(name="list")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_mark_list(repo: str, fmt: str):
+    """List marks."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.mark_list(repo), fmt,
+        lambda rows: "\n".join(
+            f"{row.get('name', '')}  {str(row.get('commit', ''))[:8]}" for row in rows
+        ) or "No marks",
+    )
+
+
+@git_mark.command(name="create")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--target", default=None, help="Commit or ref to mark (default: HEAD)")
+@click.option("--message", default=None, help="Mark message")
+@click.option("--force", is_flag=True, help="Overwrite an existing mark")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_mark_create(name: str, repo: str, target: str | None, message: str | None, force: bool, dry_run: bool, fmt: str):
+    """Create a mark."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.mark_create(name, repo, target, message, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_mark.command(name="resolve")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_mark_resolve(name: str, repo: str, fmt: str):
+    """Resolve a mark to its commit."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.mark_resolve(name, repo), fmt,
+        lambda row: f"{row.get('name', name)} -> {row.get('commit', '')}",
+    )
+
+
+@git_mark.command(name="delete")
+@click.argument("name")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_mark_delete(name: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a mark."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(lambda: ops.mark_delete(name, repo, dry_run), fmt, _git_write_text)
+
+
+@git.group(name="checkpoint")
+def git_checkpoint():
+    """Manage shadow checkpoints under refs/coderadar/checkpoints."""
+
+
+@git_checkpoint.command(name="create")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--id", default=None, help="Checkpoint id (default: cp-<millis>)")
+@click.option("--message", default=None, help="Checkpoint message")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_checkpoint_create(repo: str, id: str | None, message: str | None, dry_run: bool, fmt: str):
+    """Snapshot the worktree into a shadow checkpoint."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.checkpoint_create(repo, id, message, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_checkpoint.command(name="list")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_checkpoint_list(repo: str, fmt: str):
+    """List checkpoints, newest first."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.checkpoint_list(repo), fmt,
+        lambda rows: "\n".join(
+            f"{row.get('id', '')}  {str(row.get('commit', ''))[:8]}  "
+            f"{row.get('file_count', 0)} files"
+            for row in rows
+        ) or "No checkpoints",
+    )
+
+
+@git_checkpoint.command(name="delete")
+@click.argument("id")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_checkpoint_delete(id: str, repo: str, dry_run: bool, fmt: str):
+    """Delete a shadow checkpoint."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.checkpoint_delete(id, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_checkpoint.command(name="prune")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--keep", default=5, show_default=True, help="Number of newest checkpoints to keep")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_checkpoint_prune(repo: str, keep: int, dry_run: bool, fmt: str):
+    """Keep the newest checkpoints and delete the rest."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.checkpoint_prune(repo, keep, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="commit")
+@click.argument("message")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--path", "paths", multiple=True, help="Stage only this path (repeatable)")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_commit(message: str, repo: str, paths: tuple, dry_run: bool, fmt: str):
+    """Create a local commit from explicit paths or the index."""
+    _git_activate(repo)
+    from . import ops
+    selected = list(paths) if paths else None
+    _git_call(
+        lambda: ops.commit(message, repo, selected, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="switch")
+@click.argument("branch")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_switch(branch: str, repo: str, dry_run: bool, fmt: str):
+    """Switch to a local branch on a clean worktree."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.switch(branch, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="merge")
+@click.argument("target")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--message", default=None, help="Merge commit message")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_merge(target: str, repo: str, message: str | None, dry_run: bool, fmt: str):
+    """Merge a branch or commit into the current branch."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.merge(target, repo, message, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="reset-soft")
+@click.argument("target")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_reset_soft(target: str, repo: str, dry_run: bool, fmt: str):
+    """Move HEAD to TARGET without touching the index or worktree."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.reset_soft(target, repo, dry_run),
+        fmt, _git_write_text,
+    )
 
 
 @main.command()
@@ -1751,20 +2132,14 @@ def serve(project_path: str | None):
 
 
 def _print_sync_report(report: dict) -> None:
-    """One line per sync that did something (P5d slice B)."""
+    """One line per Git state observation."""
     head = report.get("head") or {}
     checkout = report.get("checkout") or "(detached)"
     parts = [f"{checkout}@{str(head.get('sha') or '')[:8]}"]
-    ingested = sum(i.get("commits_ingested", 0) for i in report.get("ingested", []))
-    if ingested:
-        parts.append(f"{ingested} commit(s) ingested")
-    if report.get("checkout_changed"):
-        parts.append("checkout swept")
-    observations = report.get("observations", [])
-    if observations:
-        parts.append(f"{len(observations)} observation(s)")
-    for refusal in report.get("refusals", []):
-        parts.append(f"refused {refusal['branch']}: {refusal['reason']}")
+    for event in report.get("events", []):
+        parts.append(str(event.get("kind") or event.get("type") or "event"))
+    if report.get("cache_invalidated"):
+        parts.append("cache invalidated")
     console.print("[cyan]sync[/cyan] " + " · ".join(parts))
 
 
@@ -1772,13 +2147,13 @@ def _print_sync_report(report: dict) -> None:
 @click.argument("paths", nargs=-1, type=click.Path(exists=True))
 @click.option("--debounce", default=100, help="Debounce window in ms")
 @click.option("--git", "watch_refs", is_flag=True,
-              help="Follow git refs instead of files: ingest commits and "
-                   "sweep checkouts (P5d).")
+              help="Follow git refs instead of files: poll HEAD moves and "
+                   "branch switches.")
 def watch(paths, debounce, watch_refs):
     """Watch files for changes and auto-update the code graph.
 
     PATHS: directories to watch (default: src/ tests/). With --git, a ref
-    watcher runs the commit-driven sync instead (`ops.sync_git`).
+    watcher runs `ops.sync_git` when HEAD moves or switches branches.
     """
     paths = tuple(_enter_project(*paths))
     watch_paths = list(paths) if paths else ["src/", "tests/"]

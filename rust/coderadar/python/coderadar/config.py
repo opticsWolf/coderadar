@@ -93,6 +93,11 @@ class WatchConfig:
 
 
 @dataclass
+class GitConfig:
+    allow_write: bool = False
+
+
+@dataclass
 class _OkfgraphEmbeddingConfig:
     model: str = "google/embeddinggemma-2"
     dimension: int = 512
@@ -127,6 +132,7 @@ class CodeRadarConfig:
     mutation: MutationConfig = field(default_factory=MutationConfig)
     query: QueryConfig = field(default_factory=QueryConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    git: GitConfig = field(default_factory=GitConfig)
     okfgraph: _OkfgraphConfig = field(default_factory=_OkfgraphConfig)
 
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
@@ -184,6 +190,7 @@ def _build(raw: dict[str, Any]) -> CodeRadarConfig:
         mutation=MutationConfig(**(raw.get("mutation") or {})),
         query=QueryConfig(**(raw.get("query") or {})),
         watch=WatchConfig(**(raw.get("watch") or {})),
+        git=GitConfig(**(raw.get("git") or {})),
         okfgraph=_OkfgraphConfig(
             **({
                 **(raw.get("okfgraph") or {}),
@@ -213,7 +220,8 @@ def activate_config(project_root: str = ".") -> ActivatedConfig:
 
 __all__ = [
     "ActivatedConfig", "CodeRadarConfig", "DatabaseConfig", "EmbeddingConfig",
-    "ImportGraphConfig", "LSPConfig", "LspPluginConfig", "MutationConfig", "ProjectConfig",
-    "QueryConfig", "ResolutionConfig", "RetentionConfig", "SignatureConfig",
-    "WatchConfig", "activate_config", "load_config",
+    "GitConfig", "ImportGraphConfig", "LSPConfig", "LspPluginConfig",
+    "MutationConfig", "ProjectConfig", "QueryConfig", "ResolutionConfig",
+    "RetentionConfig", "SignatureConfig", "WatchConfig", "activate_config",
+    "load_config",
 ]

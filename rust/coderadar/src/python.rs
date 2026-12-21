@@ -957,22 +957,336 @@ fn update_file(
         .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
 }
 
-fn branches_inner(graph: Option<Bound<'_, PyAny>>) -> Result<Vec<serde_json::Value>, String> {
+fn branches_inner(
+    repo: String,
+    parent_ref: Option<String>,
+    graph: Option<Bound<'_, PyAny>>,
+) -> Result<Vec<serde_json::Value>, String> {
     let graph: Option<serde_json::Value> = match &graph {
         None => None,
         Some(v) => Some(crate::pyconv::FromPy::from_py(v)?),
     };
-    let out = port::branches(graph)?;
-    Ok(out)
+    let _ = graph;
+    core_indexer::api::branches(&repo, parent_ref.as_deref())
 }
 
 /// `branches`.
 #[pyfunction]
-#[pyo3(name = "branches", signature = (*, graph=None))]
-fn branches(py: Python<'_>, graph: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
-    branches_inner(graph)
+#[pyo3(name = "branches", signature = (repo=String::from("."), parent_ref=None, *, graph=None))]
+fn branches(
+    py: Python<'_>,
+    repo: String,
+    parent_ref: Option<String>,
+    graph: Option<Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    branches_inner(repo, parent_ref, graph)
         .map_err(error)
         .and_then(|v| crate::pyconv::ToPy::to_py(&v, py))
+}
+
+/// `head`.
+#[pyfunction]
+#[pyo3(name = "head", signature = (repo=String::from(".")))]
+fn head(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_head(&repo))
+}
+
+/// `is_clean`.
+#[pyfunction]
+#[pyo3(name = "is_clean", signature = (repo=String::from(".")))]
+fn is_clean(repo: String) -> PyResult<bool> {
+    core_indexer::api::git_worktree_clean(&repo).map_err(error)
+}
+
+/// `blame`.
+#[pyfunction]
+#[pyo3(name = "blame", signature = (file, repo=String::from(".")))]
+fn blame(py: Python<'_>, file: String, repo: String) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_blame(&repo, &file))
+}
+
+/// `diff`.
+#[pyfunction]
+#[pyo3(name = "diff", signature = (repo=String::from("."), old=None, new=None))]
+fn diff(
+    py: Python<'_>,
+    repo: String,
+    old: Option<String>,
+    new: Option<String>,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_diff(&repo, old.as_deref(), new.as_deref()),
+    )
+}
+
+/// `git_status`.
+#[pyfunction]
+#[pyo3(name = "git_status", signature = (repo=String::from(".")))]
+fn git_status(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_status(&repo))
+}
+
+/// `git_init`.
+#[pyfunction]
+#[pyo3(name = "git_init", signature = (path=String::from("."), default_branch=None, dry_run=false))]
+fn git_init(
+    py: Python<'_>,
+    path: String,
+    default_branch: Option<String>,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_init(&path, default_branch.as_deref(), dry_run),
+    )
+}
+
+/// `branch_create`.
+#[pyfunction]
+#[pyo3(name = "branch_create", signature = (name, repo=String::from("."), start_point=None, force=false, dry_run=false))]
+fn branch_create(
+    py: Python<'_>,
+    name: String,
+    repo: String,
+    start_point: Option<String>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_branch_create(&repo, &name, start_point.as_deref(), force, dry_run),
+    )
+}
+
+/// `branch_rename`.
+#[pyfunction]
+#[pyo3(name = "branch_rename", signature = (old, new, repo=String::from("."), force=false, dry_run=false))]
+fn branch_rename(
+    py: Python<'_>,
+    old: String,
+    new: String,
+    repo: String,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_branch_rename(&repo, &old, &new, force, dry_run),
+    )
+}
+
+/// `branch_delete`.
+#[pyfunction]
+#[pyo3(name = "branch_delete", signature = (name, repo=String::from("."), force=false, dry_run=false))]
+fn branch_delete(
+    py: Python<'_>,
+    name: String,
+    repo: String,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_branch_delete(&repo, &name, force, dry_run),
+    )
+}
+
+/// `tag_list`.
+#[pyfunction]
+#[pyo3(name = "tag_list", signature = (repo=String::from(".")))]
+fn tag_list(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    let rows = core_indexer::api::git_tag_list(&repo).map_err(error)?;
+    json_to_py_value(py, serde_json::Value::Array(rows))
+}
+
+fn json_to_py_value(py: Python<'_>, value: serde_json::Value) -> PyResult<Py<PyAny>> {
+    crate::pyconv::ToPy::to_py(&value, py)
+}
+
+/// `tag_create`.
+#[pyfunction]
+#[pyo3(name = "tag_create", signature = (name, repo=String::from("."), target=None, message=None, force=false, dry_run=false))]
+fn tag_create(
+    py: Python<'_>,
+    name: String,
+    repo: String,
+    target: Option<String>,
+    message: Option<String>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_tag_create(
+            &repo,
+            &name,
+            target.as_deref(),
+            message.as_deref(),
+            force,
+            dry_run,
+        ),
+    )
+}
+
+/// `tag_delete`.
+#[pyfunction]
+#[pyo3(name = "tag_delete", signature = (name, repo=String::from("."), dry_run=false))]
+fn tag_delete(py: Python<'_>, name: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_tag_delete(&repo, &name, dry_run))
+}
+
+/// `mark_list`.
+#[pyfunction]
+#[pyo3(name = "mark_list", signature = (repo=String::from(".")))]
+fn mark_list(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    let rows = core_indexer::api::git_mark_list(&repo).map_err(error)?;
+    json_to_py_value(py, serde_json::Value::Array(rows))
+}
+
+/// `mark_resolve`.
+#[pyfunction]
+#[pyo3(name = "mark_resolve", signature = (name, repo=String::from(".")))]
+fn mark_resolve(py: Python<'_>, name: String, repo: String) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_mark_resolve(&repo, &name))
+}
+
+/// `mark_create`.
+#[pyfunction]
+#[pyo3(name = "mark_create", signature = (name, repo=String::from("."), target=None, message=None, force=false, dry_run=false))]
+fn mark_create(
+    py: Python<'_>,
+    name: String,
+    repo: String,
+    target: Option<String>,
+    message: Option<String>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_mark_create(
+            &repo,
+            &name,
+            target.as_deref(),
+            message.as_deref(),
+            force,
+            dry_run,
+        ),
+    )
+}
+
+/// `mark_delete`.
+#[pyfunction]
+#[pyo3(name = "mark_delete", signature = (name, repo=String::from("."), dry_run=false))]
+fn mark_delete(py: Python<'_>, name: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_mark_delete(&repo, &name, dry_run),
+    )
+}
+
+/// `checkpoint_create`.
+#[pyfunction]
+#[pyo3(name = "checkpoint_create", signature = (repo=String::from("."), id=None, message=None, dry_run=false))]
+fn checkpoint_create(
+    py: Python<'_>,
+    repo: String,
+    id: Option<String>,
+    message: Option<String>,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_checkpoint_create(&repo, id.as_deref(), message.as_deref(), dry_run),
+    )
+}
+
+/// `checkpoint_list`.
+#[pyfunction]
+#[pyo3(name = "checkpoint_list", signature = (repo=String::from(".")))]
+fn checkpoint_list(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    let rows = core_indexer::api::git_checkpoint_list(&repo).map_err(error)?;
+    json_to_py_value(py, serde_json::Value::Array(rows))
+}
+
+/// `checkpoint_delete`.
+#[pyfunction]
+#[pyo3(name = "checkpoint_delete", signature = (id, repo=String::from("."), dry_run=false))]
+fn checkpoint_delete(
+    py: Python<'_>,
+    id: String,
+    repo: String,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_checkpoint_delete(&repo, &id, dry_run),
+    )
+}
+
+/// `checkpoint_prune`.
+#[pyfunction]
+#[pyo3(name = "checkpoint_prune", signature = (repo=String::from("."), keep=5usize, dry_run=false))]
+fn checkpoint_prune(
+    py: Python<'_>,
+    repo: String,
+    keep: usize,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_checkpoint_prune(&repo, keep, dry_run),
+    )
+}
+
+/// `commit`.
+#[pyfunction]
+#[pyo3(name = "commit", signature = (message, repo=String::from("."), paths=None, dry_run=false))]
+fn commit(
+    py: Python<'_>,
+    message: String,
+    repo: String,
+    paths: Option<Vec<String>>,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_commit(&repo, &message, paths, dry_run),
+    )
+}
+
+/// `switch`.
+#[pyfunction]
+#[pyo3(name = "switch", signature = (branch, repo=String::from("."), dry_run=false))]
+fn switch(py: Python<'_>, branch: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_switch(&repo, &branch, dry_run))
+}
+
+/// `merge`.
+#[pyfunction]
+#[pyo3(name = "merge", signature = (target, repo=String::from("."), message=None, dry_run=false))]
+fn merge(
+    py: Python<'_>,
+    target: String,
+    repo: String,
+    message: Option<String>,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_merge(&repo, &target, message.as_deref(), dry_run),
+    )
+}
+
+/// `reset_soft`.
+#[pyfunction]
+#[pyo3(name = "reset_soft", signature = (target, repo=String::from("."), dry_run=false))]
+fn reset_soft(py: Python<'_>, target: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_reset_soft(&repo, &target, dry_run),
+    )
 }
 
 fn as_of_inner(
@@ -1707,20 +2021,6 @@ fn sync_git_op(
     source: String,
 ) -> PyResult<Py<PyAny>> {
     crate::port::sync_git(repo, store_path, parent_ref, catch_up, source)
-        .map_err(error)
-        .and_then(|value| crate::pyconv::ToPy::to_py(&value, py))
-}
-
-#[pyfunction]
-#[pyo3(name = "reingest_merged_commits", signature = (repo, branch=String::from("main"), dry_run=true, store_path=None))]
-fn reingest_merged_commits_op(
-    py: Python<'_>,
-    repo: String,
-    branch: String,
-    dry_run: bool,
-    store_path: Option<String>,
-) -> PyResult<Py<PyAny>> {
-    crate::port::reingest_merged_commits(repo, branch, dry_run, store_path)
         .map_err(error)
         .and_then(|value| crate::pyconv::ToPy::to_py(&value, py))
 }
@@ -2895,6 +3195,30 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create_entity, m)?)?;
     m.add_function(wrap_pyfunction!(update_file, m)?)?;
     m.add_function(wrap_pyfunction!(branches, m)?)?;
+    m.add_function(wrap_pyfunction!(head, m)?)?;
+    m.add_function(wrap_pyfunction!(is_clean, m)?)?;
+    m.add_function(wrap_pyfunction!(blame, m)?)?;
+    m.add_function(wrap_pyfunction!(diff, m)?)?;
+    m.add_function(wrap_pyfunction!(git_status, m)?)?;
+    m.add_function(wrap_pyfunction!(git_init, m)?)?;
+    m.add_function(wrap_pyfunction!(branch_create, m)?)?;
+    m.add_function(wrap_pyfunction!(branch_rename, m)?)?;
+    m.add_function(wrap_pyfunction!(branch_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_list, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_create, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(mark_list, m)?)?;
+    m.add_function(wrap_pyfunction!(mark_resolve, m)?)?;
+    m.add_function(wrap_pyfunction!(mark_create, m)?)?;
+    m.add_function(wrap_pyfunction!(mark_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_create, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_list, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_prune, m)?)?;
+    m.add_function(wrap_pyfunction!(commit, m)?)?;
+    m.add_function(wrap_pyfunction!(switch, m)?)?;
+    m.add_function(wrap_pyfunction!(merge, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_soft, m)?)?;
     m.add_function(wrap_pyfunction!(as_of, m)?)?;
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
     m.add_function(wrap_pyfunction!(changes_between, m)?)?;
@@ -3019,7 +3343,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(comment_history_op, m)?)?;
     m.add_function(wrap_pyfunction!(open_items_op, m)?)?;
     m.add_function(wrap_pyfunction!(sync_git_op, m)?)?;
-    m.add_function(wrap_pyfunction!(reingest_merged_commits_op, m)?)?;
     m.add_function(wrap_pyfunction!(activate_config_op, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_status_op, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_definition_op, m)?)?;

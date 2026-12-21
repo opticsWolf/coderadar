@@ -753,6 +753,145 @@ class CodeGraph:
         from . import ops
         return ops.history_of(file, graph=self)
 
+    # ── Git reads (pure gix) ──────────────────────────────────────────
+
+    def head(self, repo: str | None = None) -> dict[str, Any]:
+        """Current HEAD: branch, commit, detached and unborn state."""
+        from . import ops
+        return ops.head(repo or self._root or ".")
+
+    def is_clean(self, repo: str | None = None) -> bool:
+        """Whether the worktree has no modified or untracked files."""
+        from . import ops
+        return ops.is_clean(repo or self._root or ".")
+
+    def blame(self, file: str, repo: str | None = None) -> list[dict[str, Any]]:
+        """Line-range blame for one repository-relative file."""
+        from . import ops
+        return ops.blame(file, repo or self._root or ".")
+
+    def diff(self, repo: str | None = None, old: str | None = None,
+             new: str | None = None) -> dict[str, Any]:
+        """Files changed between two committed revisions."""
+        from . import ops
+        return ops.diff(repo or self._root or ".", old, new)
+
+    def branches(self, repo: str | None = None,
+                 parent_ref: str | None = None) -> list[dict[str, Any]]:
+        """Live local and remote-tracking branches with planning metadata."""
+        from . import ops
+        return ops.branches(repo or self._root or ".", parent_ref, graph=self)
+
+    def git_status(self, repo: str | None = None) -> dict[str, Any]:
+        """Rich Git diagnostics: HEAD, dirty paths, marks/checkpoints, gate."""
+        from . import ops
+        return ops.git_status(repo or self._root or ".")
+
+    def git_init(self, path: str | None = None,
+                 default_branch: str | None = None,
+                 dry_run: bool = False) -> dict[str, Any]:
+        """Initialize a repository at PATH (default: this project root)."""
+        from . import ops
+        return ops.git_init(path or self._root or ".", default_branch, dry_run)
+
+    def branch_create(self, name: str, repo: str | None = None,
+                      start_point: str | None = None, force: bool = False,
+                      dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.branch_create(name, repo or self._root or ".", start_point,
+                                 force, dry_run)
+
+    def branch_rename(self, old: str, new: str, repo: str | None = None,
+                      force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.branch_rename(old, new, repo or self._root or ".", force,
+                                 dry_run)
+
+    def branch_delete(self, name: str, repo: str | None = None,
+                      force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.branch_delete(name, repo or self._root or ".", force,
+                                 dry_run)
+
+    def tag_list(self, repo: str | None = None) -> list[dict[str, Any]]:
+        from . import ops
+        return ops.tag_list(repo or self._root or ".")
+
+    def tag_create(self, name: str, repo: str | None = None,
+                   target: str | None = None, message: str | None = None,
+                   force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.tag_create(name, repo or self._root or ".", target, message,
+                              force, dry_run)
+
+    def tag_delete(self, name: str, repo: str | None = None,
+                   dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.tag_delete(name, repo or self._root or ".", dry_run)
+
+    def mark_list(self, repo: str | None = None) -> list[dict[str, Any]]:
+        from . import ops
+        return ops.mark_list(repo or self._root or ".")
+
+    def mark_resolve(self, name: str, repo: str | None = None) -> dict[str, Any]:
+        from . import ops
+        return ops.mark_resolve(name, repo or self._root or ".")
+
+    def mark_create(self, name: str, repo: str | None = None,
+                    target: str | None = None, message: str | None = None,
+                    force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.mark_create(name, repo or self._root or ".", target,
+                               message, force, dry_run)
+
+    def mark_delete(self, name: str, repo: str | None = None,
+                    dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.mark_delete(name, repo or self._root or ".", dry_run)
+
+    def checkpoint_create(self, repo: str | None = None, id: str | None = None,
+                          message: str | None = None,
+                          dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.checkpoint_create(repo or self._root or ".", id, message,
+                                     dry_run)
+
+    def checkpoint_list(self, repo: str | None = None) -> list[dict[str, Any]]:
+        from . import ops
+        return ops.checkpoint_list(repo or self._root or ".")
+
+    def checkpoint_delete(self, id: str, repo: str | None = None,
+                          dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.checkpoint_delete(id, repo or self._root or ".", dry_run)
+
+    def checkpoint_prune(self, repo: str | None = None, keep: int = 5,
+                         dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.checkpoint_prune(repo or self._root or ".", keep, dry_run)
+
+    def commit(self, message: str, repo: str | None = None,
+               paths: list[str] | None = None,
+               dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.commit(message, repo or self._root or ".", paths, dry_run)
+
+    def switch(self, branch: str, repo: str | None = None,
+               dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.switch(branch, repo or self._root or ".", dry_run)
+
+    def merge(self, target: str, repo: str | None = None,
+              message: str | None = None,
+              dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.merge(target, repo or self._root or ".", message, dry_run)
+
+    def reset_soft(self, target: str, repo: str | None = None,
+                   dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.reset_soft(target, repo or self._root or ".", dry_run)
+
     def annotate(self, about: str, body: str) -> dict[str, Any]:
         """Mint an annotation row on a concept (P6a, no MCP surface).
 
@@ -1110,11 +1249,9 @@ class CodeGraph:
             raise CodeRadarError(str(e)) from None
 
     def sync_git(self, repo: str | None = None, **kwargs) -> dict:
-        """Bring this graph's store up to date with git (P5d slice B).
+        """Observe Git HEAD state and report head/branch change events.
 
-        Commit sync, merged-name addresses, the observation sweep and the
-        sync marks — see `coderadar.ops.sync_git`. The caller owns reloading
-        the in-memory graph after a checkout; this method writes the store.
+        See `coderadar.ops.sync_git`; the Macrame ledger sweep is gone.
         """
         from . import ops as _ops
         return _ops.sync_git(repo or self._root or ".", graph=self, **kwargs)

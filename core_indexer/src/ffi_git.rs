@@ -1,62 +1,357 @@
-// Split out of lib.rs (DR-28, P4 hygiene). Move-only: no behavior change.
+//! Pure-`gix` Git bindings for the Python `_core` extension.
 
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+
+use crate::python::json_to_py;
+
+fn error(message: String) -> PyErr {
+    let user_error = message.starts_with("InvalidRequest:")
+        || message.starts_with("GitWriteDisabled:")
+        || message.starts_with("DirtyWorktree:")
+        || message.starts_with("MergeConflict:")
+        || message.starts_with("ProtectedRef:");
+    if user_error {
+        PyValueError::new_err(message)
+    } else {
+        PyRuntimeError::new_err(message)
+    }
+}
+
+fn to_py(py: Python<'_>, result: Result<serde_json::Value, String>) -> PyResult<PyObject> {
+    let value = result.map_err(error)?;
+    json_to_py(py, &value)
+}
 
 /// `{"clean": bool}` — `git status` semantics: modified and untracked
 /// files make the tree dirty, ignored files never do. Reports clean when
 /// git cannot tell.
 #[pyfunction]
 pub fn git_worktree_clean(py: Python<'_>, repo_path: &str) -> PyResult<PyObject> {
-    let clean = crate::fs::git::is_worktree_clean(repo_path).unwrap_or(true);
+    let clean = crate::api::git_worktree_clean(repo_path).unwrap_or(true);
     let dict = PyDict::new(py);
     dict.set_item("clean", clean)?;
     Ok(dict.into())
 }
 
+#[pyfunction]
+/// Whether the worktree has no modified or untracked paths (ignored files excluded).
+pub fn git_is_clean(repo_path: &str) -> PyResult<bool> {
+    crate::api::git_worktree_clean(repo_path).map_err(error)
+}
+
+#[pyfunction]
+/// Rich Git diagnostics: HEAD, dirty paths, mark/checkpoint counts and write gate.
+pub fn git_status(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_status(repo))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, parent_ref=None))]
+/// Local and remote-tracking branches with tip/ahead/behind/merged/fork metadata.
+pub fn git_branches(py: Python<'_>, repo: &str, parent_ref: Option<&str>) -> PyResult<PyObject> {
+    let rows = crate::api::branches(repo, parent_ref).map_err(error)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
+}
+
 /// Blame for one file as run-length rows `{line, count, author, commit}`:
 /// `count` consecutive lines starting at `line` share an author and commit.
 #[pyfunction]
-pub fn git_blame(py: Python<'_>, repo_path: &str, file_path: &str) -> PyResult<Vec<PyObject>> {
-    match crate::fs::git::blame_file(repo_path, file_path) {
-        Ok(lines) => {
-            let rows: Vec<PyObject> = lines
-                .iter()
-                .map(|l| {
-                    let d = PyDict::new(py);
-                    let _ = d.set_item("line", l.line_number);
-                    let _ = d.set_item("count", l.line_count);
-                    let _ = d.set_item("author", &l.author);
-                    let _ = d.set_item("commit", &l.commit);
-                    d.into()
-                })
-                .collect();
-            Ok(rows)
-        }
-        Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "git blame failed: {:?}",
-            e
-        ))),
-    }
+pub fn git_blame(py: Python<'_>, repo_path: &str, file_path: &str) -> PyResult<PyObject> {
+    let value = crate::api::git_blame(repo_path, file_path).map_err(error)?;
+    json_to_py(py, &value)
 }
 
 /// Repo-relative paths changed between two committed revisions (any
 /// rev syntax: HEAD~1, branch, tag, oid). `new_oid=None` means HEAD.
-/// Raises `RuntimeError` on an unknown revision.
+/// Raises on an unknown revision.
 #[pyfunction]
+#[pyo3(signature = (repo_path, old_oid=None, new_oid=None))]
 pub fn git_changed_files(
-    _py: Python<'_>,
+    py: Python<'_>,
     repo_path: &str,
     old_oid: Option<&str>,
     new_oid: Option<&str>,
-) -> PyResult<Vec<String>> {
-    // R2-6: revision strings pass through unresolved; unknown ones
-    // error (UnknownRevision) instead of diffing empty.
-    match crate::fs::git::changed_files_between(repo_path, old_oid, new_oid) {
-        Ok(files) => Ok(files),
-        Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "git diff failed: {:?}",
-            e
-        ))),
-    }
+) -> PyResult<PyObject> {
+    let files = crate::api::git_changed_files(repo_path, old_oid, new_oid).map_err(error)?;
+    json_to_py(py, &serde_json::json!(files))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo_path, old_oid=None, new_oid=None))]
+/// Files changed between two revisions as `{repo, old, new, files}`.
+pub fn git_diff(
+    py: Python<'_>,
+    repo_path: &str,
+    old_oid: Option<&str>,
+    new_oid: Option<&str>,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_diff(repo_path, old_oid, new_oid))
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, default_branch=None, dry_run=false))]
+/// Initialize a Git repository with `gix::init`; dry-run reports the plan only.
+pub fn git_init(
+    py: Python<'_>,
+    path: &str,
+    default_branch: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_init(path, default_branch, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, start_point=None, force=false, dry_run=false))]
+/// Create a local branch ref (`refs/heads/<name>`); honors `dry_run` and the write gate.
+pub fn git_branch_create(
+    py: Python<'_>,
+    repo: &str,
+    name: &str,
+    start_point: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_branch_create(repo, name, start_point, force, dry_run),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, old, new, force=false, dry_run=false))]
+/// Rename a local branch ref, updating HEAD when the checked-out branch moves.
+pub fn git_branch_rename(
+    py: Python<'_>,
+    repo: &str,
+    old: &str,
+    new: &str,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_branch_rename(repo, old, new, force, dry_run),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, force=false, dry_run=false))]
+/// Delete a local branch; checked-out and unmerged branches need `force`.
+pub fn git_branch_delete(
+    py: Python<'_>,
+    repo: &str,
+    name: &str,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_branch_delete(repo, name, force, dry_run),
+    )
+}
+
+#[pyfunction]
+/// List tags (`refs/tags/*`) with target commit, annotated flag and message.
+pub fn git_tag_list(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    let rows = crate::api::git_tag_list(repo).map_err(error)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, target=None, message=None, force=false, dry_run=false))]
+/// Create a lightweight or annotated tag; `message` selects an annotated tag object.
+pub fn git_tag_create(
+    py: Python<'_>,
+    repo: &str,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_tag_create(repo, name, target, message, force, dry_run),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, dry_run=false))]
+/// Delete one tag ref; honors `dry_run` and the write gate.
+pub fn git_tag_delete(py: Python<'_>, repo: &str, name: &str, dry_run: bool) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_tag_delete(repo, name, dry_run))
+}
+
+#[pyfunction]
+/// List Git-native marks under `refs/coderadar/marks/*`.
+pub fn git_mark_list(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    let rows = crate::api::git_mark_list(repo).map_err(error)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
+}
+
+#[pyfunction]
+/// Resolve one mark name to its ref, target commit and optional metadata.
+pub fn git_mark_resolve(py: Python<'_>, repo: &str, name: &str) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_mark_resolve(repo, name))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, target=None, message=None, force=false, dry_run=false))]
+/// Create a Git-native mark ref pointing at HEAD or an explicit target commit.
+pub fn git_mark_create(
+    py: Python<'_>,
+    repo: &str,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_mark_create(repo, name, target, message, force, dry_run),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, name, dry_run=false))]
+/// Delete a mark ref and its `.coderadar/git_marks.json` metadata entry.
+pub fn git_mark_delete(
+    py: Python<'_>,
+    repo: &str,
+    name: &str,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_mark_delete(repo, name, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id=None, message=None, dry_run=false))]
+/// Snapshot the worktree into a shadow checkpoint commit without touching HEAD/index.
+pub fn git_checkpoint_create(
+    py: Python<'_>,
+    repo: &str,
+    id: Option<&str>,
+    message: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_checkpoint_create(repo, id, message, dry_run),
+    )
+}
+
+#[pyfunction]
+/// List shadow checkpoints under `refs/coderadar/checkpoints/*`, newest first.
+pub fn git_checkpoint_list(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    let rows = crate::api::git_checkpoint_list(repo).map_err(error)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id, dry_run=false))]
+/// Delete one shadow checkpoint ref; honors `dry_run` and the write gate.
+pub fn git_checkpoint_delete(
+    py: Python<'_>,
+    repo: &str,
+    id: &str,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_checkpoint_delete(repo, id, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, keep=5, dry_run=false))]
+/// Keep the newest `keep` shadow checkpoints and delete the rest.
+pub fn git_checkpoint_prune(
+    py: Python<'_>,
+    repo: &str,
+    keep: usize,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_checkpoint_prune(repo, keep, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, message, paths=None, dry_run=false))]
+/// Create a local commit from explicit `paths` or the current index and advance HEAD.
+pub fn git_commit(
+    py: Python<'_>,
+    repo: &str,
+    message: &str,
+    paths: Option<Vec<String>>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_commit(repo, message, paths, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, branch, dry_run=false))]
+/// Switch to a local branch on a clean worktree, materializing its tree and updating HEAD.
+pub fn git_switch(py: Python<'_>, repo: &str, branch: &str, dry_run: bool) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_switch(repo, branch, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, target, message=None, dry_run=false))]
+/// Fast-forward or clean three-way merge; conflicts abort before touching the worktree.
+pub fn git_merge(
+    py: Python<'_>,
+    repo: &str,
+    target: &str,
+    message: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_merge(repo, target, message, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, target, dry_run=false))]
+/// Move HEAD to a target commit without changing the index or worktree.
+pub fn git_reset_soft(
+    py: Python<'_>,
+    repo: &str,
+    target: &str,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_reset_soft(repo, target, dry_run))
+}
+
+#[pyfunction]
+/// Observe HEAD against persisted local state and invalidate the cache on moves/switches.
+pub fn git_sync_state(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_sync_state(repo))
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(git_worktree_clean, m)?)?;
+    m.add_function(wrap_pyfunction!(git_is_clean, m)?)?;
+    m.add_function(wrap_pyfunction!(git_status, m)?)?;
+    m.add_function(wrap_pyfunction!(git_branches, m)?)?;
+    m.add_function(wrap_pyfunction!(git_blame, m)?)?;
+    m.add_function(wrap_pyfunction!(git_changed_files, m)?)?;
+    m.add_function(wrap_pyfunction!(git_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(git_init, m)?)?;
+    m.add_function(wrap_pyfunction!(git_branch_create, m)?)?;
+    m.add_function(wrap_pyfunction!(git_branch_rename, m)?)?;
+    m.add_function(wrap_pyfunction!(git_branch_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(git_tag_list, m)?)?;
+    m.add_function(wrap_pyfunction!(git_tag_create, m)?)?;
+    m.add_function(wrap_pyfunction!(git_tag_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(git_mark_list, m)?)?;
+    m.add_function(wrap_pyfunction!(git_mark_resolve, m)?)?;
+    m.add_function(wrap_pyfunction!(git_mark_create, m)?)?;
+    m.add_function(wrap_pyfunction!(git_mark_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(git_checkpoint_create, m)?)?;
+    m.add_function(wrap_pyfunction!(git_checkpoint_list, m)?)?;
+    m.add_function(wrap_pyfunction!(git_checkpoint_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(git_checkpoint_prune, m)?)?;
+    m.add_function(wrap_pyfunction!(git_commit, m)?)?;
+    m.add_function(wrap_pyfunction!(git_switch, m)?)?;
+    m.add_function(wrap_pyfunction!(git_merge, m)?)?;
+    m.add_function(wrap_pyfunction!(git_reset_soft, m)?)?;
+    m.add_function(wrap_pyfunction!(git_sync_state, m)?)?;
+    Ok(())
 }

@@ -85,6 +85,28 @@ structs, defaults matching the MCP catalogue):
 
 Plus the two Rust structural reports: `cycles` and `coupling`.
 
+Git reads and writes are also typed `Project` methods (all 100% pure `gix`):
+
+- Reads: `head`, `is_clean`, `blame`, `diff`, `branches`, `history_of`.
+- Diagnostics and state: `git_status` (branch/OID, dirty paths, marks/checkpoint
+  counts, `allow_write`), `git_sync_state` (HEAD observation + cache
+  invalidation, persisted in `.coderadar/git_state.json`).
+- Writes: `git_init`, `git_branch_create`/`git_branch_rename`/`git_branch_delete`,
+  `git_tags`/`git_tag_create`/`git_tag_delete`,
+  `git_marks`/`git_mark_create`/`git_mark_resolve`/`git_mark_delete`,
+  `git_checkpoints`/`git_checkpoint_create`/`git_checkpoint_delete`/`git_checkpoint_prune`,
+  `git_commit`, `git_switch`, `git_merge`, `git_reset_soft`.
+
+Writes honor `[git].allow_write` (default `false`; `Project::open` activates the
+project's `.coderadar.toml` or configured `config_file`). Every write parameter
+struct has `dry_run: bool`; plans work while writes are disabled, and refusals
+start with `GitWriteDisabled:`, `DirtyWorktree:`, `MergeConflict:`,
+`ProtectedRef:` or `InvalidRequest:`. Moving `HEAD` records a
+`refs/coderadar/backup/<millis>` safety ref; checkpoints are shadow commits under
+`refs/coderadar/checkpoints/<id>` and marks are refs under
+`refs/coderadar/marks/<name>`, so neither is visible to ordinary `git branch`
+or `git tag`.
+
 `Project::open` returns a handle that owns a per-project engine. Opening the
 same canonical root again with a matching effective configuration reuses the
 resident engine (including Windows `\\?\` and case aliases); a different

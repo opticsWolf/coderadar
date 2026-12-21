@@ -1393,12 +1393,33 @@ pub fn normalize_timestamp(value: &str) -> Result<String, String> {
     })
 }
 
-/// Ledger branch lineages were removed with Macrame in Phase 3.
-pub fn branches() -> Result<Vec<Value>, String> {
-    Err(
-        "InvalidRequest: ledger branch lineages are unavailable — Macrame was removed in Phase 3"
-            .to_string(),
-    )
+/// Live local and remote-tracking branches with ahead/behind, fork point,
+/// parent drift and merge state. `parent_ref` defaults to `main`, then the
+/// checked-out branch, then the first local branch (plan phase 1).
+pub fn branches(repo: &str, parent_ref: Option<&str>) -> Result<Vec<Value>, String> {
+    let parent = resolve_parent_ref(repo, parent_ref)?;
+    branch_plan(repo, &parent)
+}
+
+fn resolve_parent_ref(repo: &str, parent_ref: Option<&str>) -> Result<String, String> {
+    if let Some(explicit) = parent_ref.map(str::trim).filter(|name| !name.is_empty()) {
+        return Ok(explicit.to_string());
+    }
+    let head = crate::fs::git::head_info(repo).map_err(|e| format!("git head failed: {e:?}"))?;
+    if crate::fs::git::branch_plan(repo, "main").is_ok() {
+        return Ok("main".to_string());
+    }
+    if let Some(branch) = head.branch {
+        return Ok(branch);
+    }
+    if let Some(first) = crate::fs::git::list_branches(repo)
+        .map_err(|e| format!("EngineError: git branches failed: {e:?}"))?
+        .into_iter()
+        .next()
+    {
+        return Ok(first);
+    }
+    Err("InvalidRequest: repository has no branches or commits to plan against".to_string())
 }
 
 /// The content spine of one file from Git history.
@@ -1768,56 +1789,6 @@ pub fn visible_module_concept_ids(_branch: &str) -> Result<Vec<String>, String> 
         "InvalidRequest: ledger visibility sets are unavailable — Macrame was removed in Phase 3"
             .to_string(),
     )
-}
-
-// ── Unit 8: write-side ingest ────────────────────────────────────────────
-
-fn ingest_error(e: crate::graph::ingest::IngestError) -> String {
-    use crate::graph::ingest::IngestError;
-    let user = match &e {
-        IngestError::Git(crate::fs::git::GitError::UnknownBranch(_))
-        | IngestError::Git(crate::fs::git::GitError::UnknownRevision(_))
-        | IngestError::Git(crate::fs::git::GitError::NotAncestor(_))
-        | IngestError::Git(crate::fs::git::GitError::NoCommonHistory { .. })
-        | IngestError::Git(crate::fs::git::GitError::PathNotFound { .. })
-        | IngestError::UnknownHighWater { .. }
-        | IngestError::OutOfOrder { .. }
-        | IngestError::NotDescendant { .. }
-        | IngestError::IndexNowRefused { .. }
-        | IngestError::TrunkBranchMismatch { .. }
-        | IngestError::ForkMismatch { .. }
-        | IngestError::LineageExists { .. }
-        | IngestError::InvalidLineage { .. }
-        | IngestError::TrunkRewritten { .. }
-        | IngestError::BranchNowMerged { .. }
-        | IngestError::WindowNeedsBelief { .. }
-        | IngestError::WindowEndMismatch { .. }
-        | IngestError::WindowOffChain { .. }
-        | IngestError::WindowEmpty { .. }
-        | IngestError::WindowStampsOverlap { .. } => true,
-        IngestError::Store(_) => false,
-        _ => true,
-    };
-    if user {
-        format!("InvalidRequest: {e}")
-    } else {
-        format!("EngineError: {e}")
-    }
-}
-
-/// Heal merge commits the original trunk walk skipped hollow.
-///
-/// # Errors
-/// Returns the ingest refusal or a store failure.
-pub fn reingest_merged_commits(
-    store_path: &str,
-    repo: &str,
-    branch: &str,
-    dry_run: bool,
-) -> Result<Value, String> {
-    let report = crate::graph::ingest::reingest_merged_commits(store_path, repo, branch, dry_run)
-        .map_err(ingest_error)?;
-    serde_json::to_value(report).map_err(|e| format!("EngineError: report JSON: {e}"))
 }
 
 // ── Unit 9: mutation planners and single-file sync ───────────────────────
@@ -3018,20 +2989,39 @@ pub fn ambiguous_base_details_in(snap: &ProjectedGraph) -> Vec<Value> {
 // ── Unit 14: git-sync primitives (pure Rust) ────────────────────────────
 
 pub fn branch_plan(repo: &str, parent_ref: &str) -> Result<Vec<Value>, String> {
-    let entries = crate::fs::git::branch_plan(repo, parent_ref)
+    let parent_ref = if parent_ref.trim().is_empty() {
+        resolve_parent_ref(repo, None)?
+    } else {
+        parent_ref.to_string()
+    };
+    let entries = crate::fs::git::branch_plan(repo, &parent_ref)
         .map_err(|e| format!("branch plan failed: {e:?}"))?;
     Ok(entries
         .into_iter()
-        .map(|e| json!({"name": e.name, "tip": e.tip, "merged": e.merged}))
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "tip": e.tip,
+                "merged": e.merged,
+                "ahead": e.ahead,
+                "behind": e.behind,
+                "fork_point": e.fork_point,
+                "parent_drift": e.parent_drift,
+                "remote": e.remote,
+            })
+        })
         .collect())
 }
 
 pub fn git_head(repo: &str) -> Result<Value, String> {
     let head = crate::fs::git::head_info(repo).map_err(|e| format!("git head failed: {e:?}"))?;
+    let unborn = head.sha.is_none() && head.branch.is_none();
     Ok(json!({
         "branch": head.branch,
         "sha": head.sha,
         "detached": head.branch.is_none() && head.sha.is_some(),
+        "unborn": unborn,
+        "head_ref": head.head_ref,
     }))
 }
 
@@ -3050,27 +3040,259 @@ pub fn git_blob_text(repo: &str, sha: &str, path: &str) -> Result<String, String
     String::from_utf8(bytes).map_err(|_| format!("{path} at {sha} is not UTF-8"))
 }
 
-/// Sync marks lived in the removed Macrame store; report empty marks.
-pub fn git_marks(_store_path: &str) -> Result<Value, String> {
-    Ok(json!({"checkout": null, "head": null, "dirty": "{}"}))
+fn allow_write() -> bool {
+    crate::active_config().git.allow_write
 }
 
-/// Sync marks lived in the removed Macrame store; compatibility no-op.
-pub fn record_git_marks(
-    _store_path: &str,
-    _checkout: Option<&str>,
-    _head: Option<&str>,
-    _dirty: &str,
-) -> Result<(), String> {
-    Ok(())
+fn map_write(value: Result<Value, crate::fs::git_write::GitWriteError>) -> Result<Value, String> {
+    value.map_err(|error| error.to_string())
 }
 
-/// Branch addresses lived in the removed Macrame store; compatibility no-op.
-pub fn record_branch_addresses(
-    _store_path: &str,
-    _entries: Vec<(String, String)>,
-) -> Result<usize, String> {
-    Ok(0)
+/// Rich Git diagnostics: branch/OID, dirty files, mark/checkpoint counts and
+/// the write gate state.
+pub fn git_status(repo: &str) -> Result<Value, String> {
+    map_write(crate::fs::git_write::status(repo, allow_write()))
+}
+
+/// Repository initialization via `gix::init`.
+pub fn git_init(path: &str, default_branch: Option<&str>, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::init_repo(
+        path,
+        default_branch,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_branch_create(
+    repo: &str,
+    name: &str,
+    start_point: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::create_branch(
+        repo,
+        name,
+        start_point,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_branch_rename(
+    repo: &str,
+    old_name: &str,
+    new_name: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::rename_branch(
+        repo,
+        old_name,
+        new_name,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_branch_delete(
+    repo: &str,
+    name: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::delete_branch(
+        repo,
+        name,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_tag_list(repo: &str) -> Result<Vec<Value>, String> {
+    crate::fs::git_write::list_tags(repo).map_err(|error| error.to_string())
+}
+
+pub fn git_tag_create(
+    repo: &str,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::create_tag(
+        repo,
+        name,
+        target,
+        message,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_tag_delete(repo: &str, name: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::delete_tag(
+        repo,
+        name,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_mark_list(repo: &str) -> Result<Vec<Value>, String> {
+    crate::fs::git_write::list_marks(repo).map_err(|error| error.to_string())
+}
+
+pub fn git_mark_resolve(repo: &str, name: &str) -> Result<Value, String> {
+    crate::fs::git_write::resolve_mark(repo, name).map_err(|error| error.to_string())
+}
+
+pub fn git_mark_create(
+    repo: &str,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::create_mark(
+        repo,
+        name,
+        target,
+        message,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_mark_delete(repo: &str, name: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::delete_mark(
+        repo,
+        name,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_checkpoint_create(
+    repo: &str,
+    id: Option<&str>,
+    message: Option<&str>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::create_checkpoint(
+        repo,
+        id,
+        message,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_checkpoint_list(repo: &str) -> Result<Vec<Value>, String> {
+    crate::fs::git_write::list_checkpoints(repo).map_err(|error| error.to_string())
+}
+
+pub fn git_checkpoint_delete(repo: &str, id: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::delete_checkpoint(
+        repo,
+        id,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_checkpoint_prune(repo: &str, keep: usize, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::prune_checkpoints(
+        repo,
+        keep,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_commit(
+    repo: &str,
+    message: &str,
+    paths: Option<Vec<String>>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::commit(
+        repo,
+        message,
+        paths,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_switch(repo: &str, branch: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::switch_branch(
+        repo,
+        branch,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_merge(
+    repo: &str,
+    target: &str,
+    message: Option<&str>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::merge_branch(
+        repo,
+        target,
+        message,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_reset_soft(repo: &str, target: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::reset_soft(
+        repo,
+        target,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+/// Observe Git state, emit pick-up events, invalidate the disposable cache
+/// when HEAD moved/switched and persist the snapshot (plan phase 1).
+pub fn git_sync_state(repo: &str) -> Result<Value, String> {
+    let observation = crate::fs::git_state::observe(repo)?;
+    Ok(json!({
+        "repo": repo,
+        "head": {
+            "branch": observation.head.branch,
+            "sha": observation.head.sha,
+            "detached": observation.head.branch.is_none() && observation.head.sha.is_some(),
+            "unborn": observation.head.sha.is_none() && observation.head.branch.is_none(),
+            "head_ref": observation.head.head_ref,
+        },
+        "checkout": observation.head.branch,
+        "previous": {
+            "checkout": observation.previous.head_ref.as_ref().and_then(|name| name.strip_prefix("refs/heads/")).map(str::to_string).or_else(|| observation.previous.branch.clone()),
+            "head": observation.previous.head_oid,
+            "head_ref": observation.previous.head_ref,
+        },
+        "head_moved": observation.head_moved,
+        "checkout_changed": observation.checkout_changed,
+        "events": observation.events,
+        "cache_invalidated": observation.cache_invalidated,
+        "state_path": observation.state_path.display().to_string(),
+        "dirty": observation.dirty,
+        "empty": observation.head.sha.is_none(),
+    }))
 }
 
 /// Sync one file as an observation write (source + lineage preserved).
@@ -3337,6 +3559,22 @@ pub fn git_changed_files(
 ) -> Result<Vec<String>, String> {
     crate::fs::git::changed_files_between(repo, old_oid, new_oid)
         .map_err(|e| format!("git diff failed: {e:?}"))
+}
+
+/// Dirty/untracked paths, excluding `.coderadar/` and `.git/`.
+pub fn git_dirty_paths(repo: &str) -> Result<Vec<String>, String> {
+    crate::fs::git::dirty_paths(repo).map_err(|e| format!("git status failed: {e:?}"))
+}
+
+/// Files changed between two revisions with the resolved endpoints.
+pub fn git_diff(repo: &str, old_oid: Option<&str>, new_oid: Option<&str>) -> Result<Value, String> {
+    let files = git_changed_files(repo, old_oid, new_oid)?;
+    Ok(json!({
+        "repo": repo,
+        "old": old_oid,
+        "new": new_oid,
+        "files": files,
+    }))
 }
 
 // ── Cold-start fast path ────────────────────────────────────────────────

@@ -15,7 +15,6 @@ served root, the CLI through the directory it runs in.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from collections import deque
@@ -39,17 +38,27 @@ __all__ = [
     'OpError',
     'affected',
     'as_of',
+    'blame',
     'blob_get',
+    'branch_create',
+    'branch_delete',
+    'branch_rename',
     'branches',
     'callees',
     'callers',
     'canonical_entity_id',
     'canonical_file_path',
     'changes_between',
+    'checkpoint_create',
+    'checkpoint_delete',
+    'checkpoint_list',
+    'checkpoint_prune',
+    'commit',
     'compute_embeddings',
     'create_entity',
     'dead_code',
     'diagnose',
+    'diff',
     'display_file',
     'explore',
     'find_clones',
@@ -57,7 +66,16 @@ __all__ = [
     'find_scaffolding',
     'friendly_entity_id',
     'get_smells',
+    'git_init',
+    'git_status',
+    'head',
     'history_of',
+    'is_clean',
+    'mark_create',
+    'mark_delete',
+    'mark_list',
+    'mark_resolve',
+    'merge',
     'module_children',
     'node',
     'normalize_query_spelling',
@@ -66,10 +84,10 @@ __all__ = [
     'query',
     'read_source',
     'reindex',
-    'reingest_merged_commits',
     'rename',
     'render_entity_code',
     'replace_body',
+    'reset_soft',
     'resolve',
     'resolve_names',
     'search',
@@ -78,6 +96,10 @@ __all__ = [
     'stale_files',
     'status',
     'suggest_entities',
+    'switch',
+    'tag_create',
+    'tag_delete',
+    'tag_list',
     'traverse',
     'update_file',
     'update_signature',
@@ -1174,24 +1196,185 @@ def _graph():
     return coderadar.CodeGraph()
 
 
-def branches(*, graph: Any = None) -> list[dict]:
-    """Every lineage the ledger knows, trunk first (P4, DR-40).
-
-    Returns ``[{"name", "parent" | None, "forked_at" | None,
-    "created_at"}]`` — the trunk has no parent and no fork instant; an
-    unforked database answers exactly the trunk. A listing, not a fold.
-    No MCP/CLI surface by decision (spec-conformant parity: reads go
-    through `Snapshot`/`as_of` with `branch=`, setup through the `_core`
-    `fork_branch` / `write_branch_content` instruments P5 will drive).
-    """
-    _require_index()
+def _core_git(name: str, *args: Any, **kwargs: Any) -> Any:
+    """Call one pure-`gix` `_core` binding with the op error taxonomy."""
     try:
-        from coderadar._core import branches as _branches
-        return [dict(b) for b in _branches()]
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from e
+        from coderadar import _core
+        fn = getattr(_core, name)
+    except (ImportError, AttributeError) as e:
+        raise EngineError(f"native extension unavailable: {e}") from None
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as e:
+        raise InvalidRequest(str(e)) from None
+    except RuntimeError as e:
+        raise EngineError(str(e)) from None
     except Exception as e:  # noqa: BLE001 - surfaced as EngineError
         raise EngineError(str(e)) from None
+
+
+def head(repo: str | Path = ".") -> dict:
+    """Current HEAD: ``{branch, sha, detached, unborn, head_ref}``."""
+    return dict(_core_git("git_head", str(repo)))
+
+
+def is_clean(repo: str | Path = ".") -> bool:
+    """Whether the worktree has no modified or untracked files."""
+    return bool(_core_git("git_is_clean", str(repo)))
+
+
+def blame(file: str, repo: str | Path = ".") -> list[dict]:
+    """Run-length blame rows ``{line, count, author, commit}`` for one file."""
+    if not file or not str(file).strip():
+        raise InvalidRequest("Please provide a file path to blame.")
+    rows = _core_git("git_blame", str(repo), str(file))
+    return [dict(row) for row in rows]
+
+
+def diff(repo: str | Path = ".", old: str | None = None,
+         new: str | None = None) -> dict:
+    """Files changed between two revisions (or workspace defaults)."""
+    return dict(_core_git("git_diff", str(repo), old, new))
+
+
+def branches(repo: str | Path = ".", parent_ref: str | None = None,
+             *, graph: Any = None) -> list[dict]:
+    """Live local and remote-tracking branches with planning metadata."""
+    _ = graph
+    rows = _core_git("git_branches", str(repo), parent_ref)
+    return [dict(row) for row in rows]
+
+
+def git_status(repo: str | Path = ".") -> dict:
+    """Rich Git diagnostics: HEAD, dirty paths, marks/checkpoints, gate."""
+    return dict(_core_git("git_status", str(repo)))
+
+
+def git_init(path: str | Path = ".", default_branch: str | None = None,
+             dry_run: bool = False) -> dict:
+    """Initialize a repository without the `git` CLI."""
+    return dict(_core_git("git_init", str(path), default_branch, bool(dry_run)))
+
+
+def branch_create(name: str, repo: str | Path = ".",
+                  start_point: str | None = None, force: bool = False,
+                  dry_run: bool = False) -> dict:
+    """Create a local branch (`refs/heads/<name>`)."""
+    return dict(_core_git("git_branch_create", str(repo), str(name), start_point,
+                          bool(force), bool(dry_run)))
+
+
+def branch_rename(old: str, new: str, repo: str | Path = ".",
+                  force: bool = False, dry_run: bool = False) -> dict:
+    """Rename a local branch."""
+    return dict(_core_git("git_branch_rename", str(repo), str(old), str(new),
+                          bool(force), bool(dry_run)))
+
+
+def branch_delete(name: str, repo: str | Path = ".", force: bool = False,
+                  dry_run: bool = False) -> dict:
+    """Delete a local branch (checked-out and unmerged refs are protected)."""
+    return dict(_core_git("git_branch_delete", str(repo), str(name), bool(force),
+                          bool(dry_run)))
+
+
+def tag_list(repo: str | Path = ".") -> list[dict]:
+    """List tags with their target commits."""
+    return [dict(row) for row in _core_git("git_tag_list", str(repo))]
+
+
+def tag_create(name: str, repo: str | Path = ".", target: str | None = None,
+               message: str | None = None, force: bool = False,
+               dry_run: bool = False) -> dict:
+    """Create a lightweight or annotated tag."""
+    return dict(_core_git("git_tag_create", str(repo), str(name), target,
+                          message, bool(force), bool(dry_run)))
+
+
+def tag_delete(name: str, repo: str | Path = ".",
+               dry_run: bool = False) -> dict:
+    """Delete a tag."""
+    return dict(_core_git("git_tag_delete", str(repo), str(name), bool(dry_run)))
+
+
+def mark_list(repo: str | Path = ".") -> list[dict]:
+    """List Git-native marks under ``refs/coderadar/marks/*``."""
+    return [dict(row) for row in _core_git("git_mark_list", str(repo))]
+
+
+def mark_resolve(name: str, repo: str | Path = ".") -> dict:
+    """Resolve one mark to its commit."""
+    return dict(_core_git("git_mark_resolve", str(repo), str(name)))
+
+
+def mark_create(name: str, repo: str | Path = ".", target: str | None = None,
+                message: str | None = None, force: bool = False,
+                dry_run: bool = False) -> dict:
+    """Create a Git-native mark pointing at a commit."""
+    return dict(_core_git("git_mark_create", str(repo), str(name), target,
+                          message, bool(force), bool(dry_run)))
+
+
+def mark_delete(name: str, repo: str | Path = ".",
+                dry_run: bool = False) -> dict:
+    """Delete a Git-native mark."""
+    return dict(_core_git("git_mark_delete", str(repo), str(name), bool(dry_run)))
+
+
+def checkpoint_create(repo: str | Path = ".", id: str | None = None,
+                      message: str | None = None,
+                      dry_run: bool = False) -> dict:
+    """Snapshot the worktree into a shadow checkpoint commit."""
+    return dict(_core_git("git_checkpoint_create", str(repo), id, message,
+                          bool(dry_run)))
+
+
+def checkpoint_list(repo: str | Path = ".") -> list[dict]:
+    """List shadow checkpoints, newest first."""
+    return [dict(row) for row in _core_git("git_checkpoint_list", str(repo))]
+
+
+def checkpoint_delete(id: str, repo: str | Path = ".",
+                      dry_run: bool = False) -> dict:
+    """Delete one shadow checkpoint."""
+    return dict(_core_git("git_checkpoint_delete", str(repo), str(id),
+                          bool(dry_run)))
+
+
+def checkpoint_prune(repo: str | Path = ".", keep: int = 5,
+                     dry_run: bool = False) -> dict:
+    """Keep the newest ``keep`` checkpoints and delete the rest."""
+    return dict(_core_git("git_checkpoint_prune", str(repo), int(keep),
+                          bool(dry_run)))
+
+
+def commit(message: str, repo: str | Path = ".",
+           paths: Sequence[str] | None = None,
+           dry_run: bool = False) -> dict:
+    """Create a local commit from explicit paths or the current index."""
+    selected = list(paths) if paths is not None else None
+    return dict(_core_git("git_commit", str(repo), str(message), selected,
+                          bool(dry_run)))
+
+
+def switch(branch: str, repo: str | Path = ".",
+           dry_run: bool = False) -> dict:
+    """Switch to a local branch on a clean worktree."""
+    return dict(_core_git("git_switch", str(repo), str(branch), bool(dry_run)))
+
+
+def merge(target: str, repo: str | Path = ".", message: str | None = None,
+          dry_run: bool = False) -> dict:
+    """Fast-forward or clean three-way merge; conflicts abort untouched."""
+    return dict(_core_git("git_merge", str(repo), str(target), message,
+                          bool(dry_run)))
+
+
+def reset_soft(target: str, repo: str | Path = ".",
+               dry_run: bool = False) -> dict:
+    """Move HEAD to ``target`` without touching index or worktree."""
+    return dict(_core_git("git_reset_soft", str(repo), str(target),
+                          bool(dry_run)))
 
 
 def as_of(timestamp: str, query: str = "", symbols: Sequence[str] | None = None,
@@ -1840,363 +2023,28 @@ def import_annotations(source: str | Path | dict, *,
 def sync_git(repo: str | Path, *, store_path: str | Path | None = None,
              graph: Any = None, parent_ref: str = "main",
              catch_up: bool = True, source: str = "watch") -> dict:
-    """Bring a commit-time store up to date with the repository's git state
-    (P5d slice B: A-8, D-4 a1).
+    """Observe Git state and refresh CodeRadar's local HEAD snapshot.
 
-    Four acts, in this order:
-
-    1. **Commit sync.** The trunk ingests first, then every branch whose tip
-       has commits of its own (D-6 c's selection: tips already on the trunk's
-       chain are addresses, not lineages). A refusal is reported per branch
-       (``refusals``) and never aborts the rest.
-    2. **Addresses.** Merged branch names are recorded as commit addresses
-       (``coderadar.branch.tip.{name}``), so a read of one resolves without
-       git.
-    3. **The observation sweep**, when the loaded graph can write:
-       a checkout returns the left lineage's dirty files to *its* head
-       (``source: "checkout"``) and records the carried edits on the new
-       lineage; a same-lineage sync records edits made while CodeRadar was
-       off (``source: "startup"``) and reverts, and writes nothing for a
-       file whose bytes the last sync already recorded. A detached HEAD has
-       no lineage, so its sweep is skipped with that reason, not guessed.
-    4. **Marks.** The checkout, head and dirty set (``{path: sha256}``) are
-       recorded for the next call; the dirty set is what the sweep treats as
-       the left lineage's edits next time.
-
-    The sweep writes the *store*; it does not reload the in-memory graph. A
-    checkout changes which tree the graph describes, so the caller owns the
-    reload (the daemon's ``BackgroundIndex`` is that caller).
-
-    Returns ``{"head", "checkout", "previous", "head_moved",
-    "checkout_changed", "ingested": [{"branch", "lineage",
-    "commits_ingested", "generation"}], "refusals": [{"branch", "reason"}],
-    "addresses_recorded", "observations": [{"file", "lineage", "source",
-    "observed_at" | "removed"}], "skipped": [{"file", "reason"}],
-    "dirty": [paths]}``.
+    Compares the live ``(HEAD ref, HEAD OID)`` against the persisted local
+    snapshot, emits ``head-moved`` / ``branch-switched`` events and
+    invalidates the disposable graph cache when HEAD moved or switched.
+    The former Macrame ledger ingestion, branch-address recording and
+    observation sweep were removed with the ledger.
     """
     if not repo or not str(repo).strip():
         raise InvalidRequest("Please provide a repository path.")
     if store_path is None and graph is not None:
         store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "sync_git needs a store_path (or a graph carrying one): the "
-            "commit-time store is where the marks and the observations go.")
-    import json as _json
-    from pathlib import Path as _Path
-
-    repo_s = str(repo)
-    try:
-        from coderadar._core import (
-            branch_plan as _branch_plan,
-        )
-        from coderadar._core import (
-            git_blob_text as _blob_text,
-        )
-        from coderadar._core import (
-            git_head as _head,
-        )
-        from coderadar._core import (
-            git_marks as _marks,
-        )
-        from coderadar._core import (
-            git_workdir_changes as _changes,
-        )
-        from coderadar._core import (
-            indexed_root_py as _indexed_root,
-        )
-        from coderadar._core import (
-            record_branch_addresses as _addresses,
-        )
-        from coderadar._core import (
-            record_git_marks as _write_marks,
-        )
-        from coderadar._core import (
-            remove_file as _remove,
-        )
-        from coderadar._core import (
-            update_file as _update,
-        )
-    except ImportError as e:  # pragma: no cover - extension always built in CI
-        raise EngineError(f"native extension unavailable: {e}") from None
-
-    try:
-        head = dict(_head(repo_s))
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    try:
-        branches = [dict(b) for b in _branch_plan(repo_s, str(parent_ref))]
-        marks = dict(_marks(str(store_path)))
-    except ValueError as e:
-        raise EngineError(str(e)) from None
-    except RuntimeError as e:
-        raise EngineError(str(e)) from None
-
-    report: dict = {
-        "repo": repo_s,
-        "store": str(store_path),
-        "head": head,
-        "checkout": head.get("branch"),
-        "previous": {"checkout": marks.get("checkout") or None,
-                     "head": marks.get("head") or None},
-        "head_moved": False,
-        "checkout_changed": False,
-        "ingested": [],
-        "refusals": [],
-        "addresses_recorded": 0,
-        "observations": [],
-        "skipped": [],
-        "dirty": [],
-        "empty": not head.get("sha"),
-    }
-    if not head.get("sha"):
-        # Nothing is committed: no lineage, no tree to sweep. The marks
-        # still move so the first commit is seen as a head move.
-        _write_marks(str(store_path), None, None, "{}")
-        return report
-
-    def _ingest(name: str):
-        report["refusals"].append({
-            "branch": name,
-            "reason": (
-                "ingest_history is unavailable: the Macrame commit-time "
-                "ledger was removed in Phase 3; Git history reads are "
-                "served by the Git-backed history path"
-            ),
-        })
-
-    trunk_tip = next(
-        (b["tip"] for b in branches if b["name"] == parent_ref), head["sha"])
-
-    _ingest(str(parent_ref))
-    # D-6 c: a branch with commits of its own is a lineage; local names win
-    # over a remote-tracking spelling of the same tip.
-    picked: dict[str, str] = {}
-    for branch in branches:
-        name, tip = branch["name"], branch["tip"]
-        if branch["merged"] or tip == trunk_tip or name.endswith("/HEAD"):
-            continue
-        current = picked.get(tip)
-        if current is None or ("/" in current and "/" not in name):
-            picked[tip] = name
-    for tip in sorted(picked):
-        _ingest(picked[tip])
-
-    # 2. Merged names are addresses.
-    merged = [(b["name"], b["tip"]) for b in branches if b["merged"]]
-    try:
-        report["addresses_recorded"] = int(_addresses(str(store_path), merged))
-    except Exception as e:  # noqa: BLE001 - a name that resolves nowhere is not fatal
-        report["skipped"].append({"file": "", "reason": f"addresses: {e}"})
-
-    # 3. The sweep.
-    prev_checkout = report["previous"]["checkout"]
-    prev_head = report["previous"]["head"]
-    new_checkout = head.get("branch")
-    same_lineage = (prev_checkout or "main") == (new_checkout or "main")
-    report["head_moved"] = bool(prev_head) and prev_head != head["sha"]
-    report["checkout_changed"] = bool(prev_head) and not same_lineage
-
-    try:
-        changes = [dict(c) for c in _changes(repo_s, head["sha"])]
-    except ValueError as e:
-        raise EngineError(str(e)) from None
-    from coderadar.excludes import is_excluded
-    changes = [
-        c for c in changes
-        if not is_excluded(_Path(repo_s) / c["path"], repo_s)
-    ]
-    recorded: dict[str, str | None] = {}
-    try:
-        recorded = dict(_json.loads(marks.get("dirty") or "{}"))
-    except ValueError:
-        recorded = {}
-
-    def _digest(path: str) -> str | None:
-        try:
-            return hashlib.sha256((_Path(repo_s) / path).read_bytes()).hexdigest()
-        except OSError:
-            return None
-
-    current: dict[str, str | None] = {}
-    for change in changes:
-        current[change["path"]] = (
-            _digest(change["path"]) if change["in_workdir"] else None)
-    report["dirty"] = sorted(current)
-
-    try:
-        sweep_ready = bool(_indexed_root())
-    except Exception:  # noqa: BLE001 - no loaded project, no observation writes
-        sweep_ready = False
-
-    def _observe(path: str, content: str | None, lineage: str, src: str) -> None:
-        try:
-            if content is None:
-                _remove(path, lineage=lineage)
-                report["observations"].append(
-                    {"file": path, "lineage": lineage, "source": src, "removed": True})
-            else:
-                raw = _update(path, content, source=src, lineage=lineage)
-                report["observations"].append({
-                    "file": path, "lineage": lineage, "source": src,
-                    "observed_at": raw.get("observed_at", ""),
-                    "removed": False,
-                })
-        except Exception as e:  # noqa: BLE001 - one file must not stop the sweep
-            report["skipped"].append(
-                {"file": path, "reason": f"{type(e).__name__}: {e}"})
-
-    def _committed(path: str, sha: str) -> str | None:
-        try:
-            return _blob_text(repo_s, sha, path)
-        except ValueError:
-            return None
-
-    def _working(path: str) -> str | None:
-        try:
-            return (_Path(repo_s) / path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return None
-
-    def _sweep(left: str, right: str, src: str, *, reset_all: bool) -> None:
-        if prev_head:
-            # The left lineage's recorded dirty set. On a checkout every
-            # path in it belonged to the lineage being left, so all return
-            # to the old head. Without a checkout, only the paths the tree
-            # no longer differs on were reverted while CodeRadar was off —
-            # a path still dirty is handled below, and one the commit just
-            # recorded is a no-op the write filter drops.
-            for path in sorted(recorded):
-                if not reset_all and path in current:
-                    continue
-                try:
-                    _observe(path, _committed(path, prev_head), left, src)
-                except Exception as e:  # noqa: BLE001
-                    report["skipped"].append({"file": path, "reason": str(e)})
-        for change in changes:
-            path = change["path"]
-            if change["in_workdir"]:
-                if not reset_all and path in recorded                         and recorded[path] == current.get(path):
-                    # The last sync already recorded these bytes; re-asserting
-                    # them would close and reopen an interval for nothing.
-                    continue
-                text = _working(path)
-                if text is None:
-                    report["skipped"].append(
-                        {"file": path, "reason": "not readable as UTF-8"})
-                    continue
-                _observe(path, text, right, src)
-            else:
-                _observe(path, None, right, src)
-
-    if not sweep_ready:
-        report["skipped"].append({
-            "file": "",
-            "reason": "no project loaded: the sweep writes through "
-                      "update_file/remove_file, which need the loaded graph"})
-    elif new_checkout is None:
-        report["skipped"].append({
-            "file": "",
-            "reason": "detached HEAD: there is no lineage to record the "
-                      "working tree's edits on"})
-    elif report["checkout_changed"]:
-        _sweep(prev_checkout or "main", new_checkout, "checkout",
-               reset_all=True)
-    elif catch_up or report["head_moved"]:
-        _sweep(new_checkout, new_checkout, source, reset_all=False)
-
-    # 4. Marks. A detached HEAD records no checkout: a later observation
-    # must not land on the branch the tree left.
-    _write_marks(str(store_path), new_checkout, head["sha"],
-                 _json.dumps({p: d for p, d in current.items() if d},
-                             sort_keys=True))
+    _ = (parent_ref, catch_up, source)
+    report = dict(_core_git("git_sync_state", str(repo)))
+    if store_path is not None:
+        report["store"] = str(store_path)
+    report.setdefault("ingested", [])
+    report.setdefault("refusals", [])
+    report.setdefault("observations", [])
+    report.setdefault("skipped", [])
+    report.setdefault("addresses_recorded", 0)
     return report
-
-
-def reingest_merged_commits(repo: str | Path, branch: str = "main",
-                            dry_run: bool = False,
-                            *, store_path: str | Path | None = None,
-                            graph: Any = None) -> dict:
-    """Re-ingest the trunk's merge commits the original walk skipped
-    hollow (Amendment 2 §10 item 4, K8).
-
-    A pre-0.22 trunk walk met a merge whose files the merging lineage
-    had not ingested yet: spine and bytes landed, the old shape refused
-    its own minting, and that refusal was NOT yet the D-315 adoption —
-    the module id exists on the merging branch, but the trunk spine
-    never learned it. The heal re-walks the whole first-parent chain
-    at each commit's own stamp and gives the foreign-minted ids their
-    trunk-side first version through the same adoption path a full pass
-    uses; a later trunk edit of a hollow file is its own re-assert, so
-    the healed set carries the trunk's content, not just merge-day's.
-
-    Trunk only and store required: the heal serves the temporal walk's
-    own skipped set, never a branch (branch history belongs to its
-    lineage ingest), and it opens an existing commit-time store rather
-    than creating one (INV-12).
-
-    What it does not touch: the cursor and stamp kv keys (the heal
-    never advances or rewinds any ingest cursor — its stamps come from
-    replaying the INV-11 nudge chain over the full first-parent plan,
-    so they equal a full pass's), the commit concepts and spine rows
-    the original walk wrote, and the minting branch's own rows. An id a
-    healed file drops at a commit is retired on the trunk at that
-    commit's stamp (main's own version closes); nothing already
-    readable is re-minted or re-retired, so a second run is a no-op
-    beyond accounting (``already-adopted``).
-
-    The whole first-parent chain walks (the hollow shape is per FILE,
-    not per merge). Classed from the ledger before any write: foreign
-    mint → an adoption ("adopted-first-version") when the trunk spine
-    holds nothing yet, a silent re-assert when it does; no mint
-    anywhere → "no-mint", named but never half-minted; deleted by
-    HEAD's tree → "gone-by-head", named. A failed concept flush is
-    audited and the run continues — the counts only grow with a settled
-    flush — so there is no cursor behind which a fine-grained resume is
-    possible.
-
-    ``dry_run`` names its would-heal set ("dry-run" /
-    "dry-run:no-mint" / "dry-run:already-adopted" /
-    "dry-run:gone-by-head") and writes nothing; the names mirror the
-    real run's so a dry run never promises what the real run would not
-    do.
-
-    Edges beyond the heal set are not written: the heal's own-files
-    projection cannot see the other side of a healed file's link to an
-    unchanged trunk file, so that join arrives the next time the
-    unchanged file's own ingest re-asserts it. Nothing in the report
-    JSON announces the join's absence — this doc is its stated shape.
-
-    There is deliberately no cwd default for the store, and no MCP tool
-    in the first release: a writing, migration-grade op an agent must
-    not call without knowing that.
-
-    Signature note: the store path is the FIRST native argument (the
-    heal opens a store; the ingest creates one), so pass ``store_path``
-    or a ``graph`` carrying one — never expect creation.
-    """
-    if not repo or not str(repo).strip():
-        raise InvalidRequest("Please provide a repository path.")
-    if store_path is None and graph is not None:
-        store_path = getattr(graph, "_db_path", None)
-    if store_path is None:
-        raise InvalidRequest(
-            "reingest_merged_commits needs a store_path (or a graph carrying one): "
-            "the heal opens an existing commit-time store, it never creates one.")
-    try:
-        from coderadar._core import reingest_merged_commits as _heal
-        raw = _heal(str(store_path), str(repo), str(branch), bool(dry_run))
-    except ImportError as e:
-        raise EngineError(f"native extension unavailable: {e}") from None
-    except ValueError as e:
-        raise InvalidRequest(str(e)) from None
-    except Exception as e:  # noqa: BLE001 - surfaced as EngineError
-        raise EngineError(str(e)) from None
-    try:
-        import json as _json
-        return dict(_json.loads(raw))
-    except Exception as e:  # noqa: BLE001 - a corrupt report is an engine bug
-        raise EngineError(f"reingest_merged_commits returned unparseable JSON: {e}") from None
 
 
 def migrate_to_commit_time(repo: str | Path, store: str | Path,

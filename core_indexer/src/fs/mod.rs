@@ -1,7 +1,9 @@
 // CodeRadar v3.6 — Filesystem Module
 pub mod git;
+pub mod git_state;
 #[cfg(test)]
 pub(crate) mod git_test_support;
+pub mod git_write;
 #[cfg(feature = "watcher")]
 pub mod watcher;
 

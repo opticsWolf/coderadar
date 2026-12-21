@@ -180,6 +180,17 @@ impl Project {
             config.config_file = Some(root.join(file));
         }
         let engine = Engine::open(&root, config.config_file.as_deref(), config.ensure_index)?;
+        // Git write wrappers read the process-wide active configuration (the
+        // same source every other front door uses); publish this project's
+        // effective `.coderadar.toml` so `[git].allow_write` is honored here.
+        match &config.config_file {
+            Some(file) => {
+                core_indexer::config_activation::activate_file(file)?;
+            }
+            None => {
+                core_indexer::config_activation::activate_root(&root)?;
+            }
+        }
         Ok(Project {
             target: RwLock::new(Target::Owned(engine)),
             config,
@@ -887,6 +898,214 @@ impl Project {
         })
         .map(rows)
     }
+
+    // ── Git read parity (plan phase 1) ──────────────────────────────────
+
+    fn git_root(&self) -> String {
+        self.root().to_string_lossy().into_owned()
+    }
+
+    /// HEAD branch/OID, detached and unborn state.
+    pub fn head(&self, _params: GitHeadParams) -> Result<Row, String> {
+        core_indexer::api::git_head(&self.git_root()).map(Row)
+    }
+
+    /// Whether the worktree is clean, with the dirty file list.
+    pub fn is_clean(&self, _params: GitIsCleanParams) -> Result<Row, String> {
+        let root = self.git_root();
+        let dirty = core_indexer::api::git_dirty_paths(&root)?;
+        Ok(Row(json!({"clean": dirty.is_empty(), "dirty": dirty})))
+    }
+
+    /// Blame rows for one file (`{line, count, author, commit}`).
+    pub fn blame(&self, params: GitBlameParams) -> Result<Vec<Row>, String> {
+        let value = core_indexer::api::git_blame(&self.git_root(), &params.file)?;
+        Ok(value
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(Row)
+            .collect())
+    }
+
+    /// Files changed between two revisions (or workspace defaults).
+    pub fn diff(&self, params: GitDiffParams) -> Result<Row, String> {
+        core_indexer::api::git_diff(
+            &self.git_root(),
+            params.old.as_deref(),
+            params.new.as_deref(),
+        )
+        .map(Row)
+    }
+
+    /// Live local and remote-tracking branches with planning metadata.
+    pub fn branches(&self, params: GitBranchesParams) -> Result<Vec<Row>, String> {
+        let rows = core_indexer::api::branches(&self.git_root(), params.parent_ref.as_deref())?;
+        Ok(rows.into_iter().map(Row).collect())
+    }
+
+    /// Historical content spine for one file.
+    pub fn history_of(&self, params: GitHistoryOfParams) -> Result<Row, String> {
+        let root = self.root();
+        if !core_indexer::git_graph::is_git_root(&root) {
+            return Err(
+                "EngineError: history_of needs a Git repository — the Macrame ledger was removed in Phase 3"
+                    .to_string(),
+            );
+        }
+        core_indexer::api::history_of_git(&root, &params.file).map(Row)
+    }
+
+    // ── Git writes (plan phases 2 and 4) ───────────────────────────────
+
+    /// Rich Git diagnostics: branch, dirty set, marks/checkpoints, gate.
+    pub fn git_status(&self, _params: GitStatusParams) -> Result<Row, String> {
+        core_indexer::api::git_status(&self.git_root()).map(Row)
+    }
+
+    /// Initialize a repository at a path (defaults to this project root).
+    pub fn git_init(&self, params: GitInitParams) -> Result<Row, String> {
+        let path = params.path.unwrap_or_else(|| self.git_root());
+        core_indexer::api::git_init(&path, params.default_branch.as_deref(), params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_branch_create(&self, params: GitBranchCreateParams) -> Result<Row, String> {
+        core_indexer::api::git_branch_create(
+            &self.git_root(),
+            &params.name,
+            params.start_point.as_deref(),
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_branch_rename(&self, params: GitBranchRenameParams) -> Result<Row, String> {
+        core_indexer::api::git_branch_rename(
+            &self.git_root(),
+            &params.old,
+            &params.new,
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_branch_delete(&self, params: GitBranchDeleteParams) -> Result<Row, String> {
+        core_indexer::api::git_branch_delete(
+            &self.git_root(),
+            &params.name,
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_tags(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
+        let rows = core_indexer::api::git_tag_list(&self.git_root())?;
+        Ok(rows.into_iter().map(Row).collect())
+    }
+
+    pub fn git_tag_create(&self, params: GitTagCreateParams) -> Result<Row, String> {
+        core_indexer::api::git_tag_create(
+            &self.git_root(),
+            &params.name,
+            params.target.as_deref(),
+            params.message.as_deref(),
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_tag_delete(&self, params: GitNamedDeleteParams) -> Result<Row, String> {
+        core_indexer::api::git_tag_delete(&self.git_root(), &params.name, params.dry_run).map(Row)
+    }
+
+    pub fn git_marks(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
+        let rows = core_indexer::api::git_mark_list(&self.git_root())?;
+        Ok(rows.into_iter().map(Row).collect())
+    }
+
+    pub fn git_mark_create(&self, params: GitMarkCreateParams) -> Result<Row, String> {
+        core_indexer::api::git_mark_create(
+            &self.git_root(),
+            &params.name,
+            params.target.as_deref(),
+            params.message.as_deref(),
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_mark_resolve(&self, params: GitNamedParams) -> Result<Row, String> {
+        core_indexer::api::git_mark_resolve(&self.git_root(), &params.name).map(Row)
+    }
+
+    pub fn git_mark_delete(&self, params: GitNamedDeleteParams) -> Result<Row, String> {
+        core_indexer::api::git_mark_delete(&self.git_root(), &params.name, params.dry_run).map(Row)
+    }
+
+    pub fn git_checkpoints(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
+        let rows = core_indexer::api::git_checkpoint_list(&self.git_root())?;
+        Ok(rows.into_iter().map(Row).collect())
+    }
+
+    pub fn git_checkpoint_create(&self, params: GitCheckpointCreateParams) -> Result<Row, String> {
+        core_indexer::api::git_checkpoint_create(
+            &self.git_root(),
+            params.id.as_deref(),
+            params.message.as_deref(),
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_checkpoint_delete(&self, params: GitCheckpointDeleteParams) -> Result<Row, String> {
+        core_indexer::api::git_checkpoint_delete(&self.git_root(), &params.id, params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_checkpoint_prune(&self, params: GitCheckpointPruneParams) -> Result<Row, String> {
+        core_indexer::api::git_checkpoint_prune(&self.git_root(), params.keep, params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_commit(&self, params: GitCommitParams) -> Result<Row, String> {
+        core_indexer::api::git_commit(
+            &self.git_root(),
+            &params.message,
+            params.paths,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_switch(&self, params: GitSwitchParams) -> Result<Row, String> {
+        core_indexer::api::git_switch(&self.git_root(), &params.branch, params.dry_run).map(Row)
+    }
+
+    pub fn git_merge(&self, params: GitMergeParams) -> Result<Row, String> {
+        core_indexer::api::git_merge(
+            &self.git_root(),
+            &params.target,
+            params.message.as_deref(),
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_reset_soft(&self, params: GitResetSoftParams) -> Result<Row, String> {
+        core_indexer::api::git_reset_soft(&self.git_root(), &params.target, params.dry_run).map(Row)
+    }
+
+    /// Observe Git state and invalidate the disposable cache on movement.
+    pub fn git_sync_state(&self, _params: GitSyncParams) -> Result<Row, String> {
+        core_indexer::api::git_sync_state(&self.git_root()).map(Row)
+    }
 }
 
 // ── Parameter types ──────────────────────────────────────────────────────
@@ -1436,3 +1655,178 @@ impl Default for CouplingParams {
         }
     }
 }
+
+// ── Git read/write parameter types ──────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHeadParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitIsCleanParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitBlameParams {
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitDiffParams {
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitBranchesParams {
+    pub parent_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHistoryOfParams {
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitStatusParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitInitParams {
+    pub path: Option<String>,
+    pub default_branch: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitBranchCreateParams {
+    pub name: String,
+    pub start_point: Option<String>,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitBranchRenameParams {
+    pub old: String,
+    pub new: String,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitBranchDeleteParams {
+    pub name: String,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitListParams {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitTagCreateParams {
+    pub name: String,
+    pub target: Option<String>,
+    pub message: Option<String>,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitNamedDeleteParams {
+    pub name: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitNamedParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitMarkCreateParams {
+    pub name: String,
+    pub target: Option<String>,
+    pub message: Option<String>,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCheckpointCreateParams {
+    pub id: Option<String>,
+    pub message: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCheckpointDeleteParams {
+    pub id: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCheckpointPruneParams {
+    pub keep: usize,
+    pub dry_run: bool,
+}
+
+impl Default for GitCheckpointPruneParams {
+    fn default() -> Self {
+        Self {
+            keep: 5,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCommitParams {
+    pub message: String,
+    pub paths: Option<Vec<String>>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSwitchParams {
+    pub branch: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitMergeParams {
+    pub target: String,
+    pub message: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitResetSoftParams {
+    pub target: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSyncParams {}

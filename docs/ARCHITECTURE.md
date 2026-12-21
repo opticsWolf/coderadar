@@ -45,7 +45,7 @@ Six ideas explain the design:
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
 │  Rust library: `coderadar::api::Project` (typed params/rows)      │
-│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (45 tools)│
+│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (69 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -125,13 +125,15 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     query/                     Pest grammar, executor, schema
     mutation/                  plans, apply, edit/indent, write guard, rollback
     cache.rs                   disposable `.coderadar/cache/graph.bin` (postcard)
-    git_history.rs             gix-backed history/bytes/diffs/branches
+    git_history.rs             gix commits/trees/blobs/diffs/path history
+    git_graph.rs               historical projections (`as_of`/`changes_between`)
     lexical.rs                 in-memory lexical index
     okf/                       OKFgraph bridge: client/transport/error/annotations/
                                enrich/provenance/hash/runtime
     vector_store.rs            OKFgraph entity vectors or local vectors.bin
     annotations.rs             deterministic markdown lint/repair boundary
-    fs/                        gix + watcher backends
+    fs/                        gix reads/writes/state + watcher backends
+                               (`git.rs`, `git_write.rs`, `git_state.rs`)
     ffi_*.rs                   PyO3 boundary modules (config, git, watcher, synthetic)
 rust/coderadar/                standalone binary + Rust library API + PyO3 `_native` facade
   src/{api,lifecycle,python,cli,mcp,port,render*,assets,usage,state,visualize}.rs
@@ -185,21 +187,39 @@ mutation verification uses byte spans and file hashes.
 
 ---
 
-## 4. Git history and byte reads
+## 4. Git history, bytes and repository management
 
-`git_history.rs` (`gix`) owns all history and committed-byte access:
-repository open, HEAD/commit lookup, tree listing, blob lookup, diffs/path
-history, branch/tag resolution, worktree status and blame helpers. Git object
-IDs (SHA-1 or SHA-256 depending on repository format) are opaque identifiers
-and are never compared with BLAKE3 values.
+All Git integration is **100% pure `gix`** in Rust: production code never
+shells out to the `git` CLI and never links `libgit2`/`git2`. Git object IDs
+(SHA-1 or SHA-256 depending on repository format) are opaque identifiers and
+are never compared with BLAKE3 values.
+
+Module split:
+
+- **`git_history.rs`** (`gix`) owns commits, trees, blobs, tree diffs with
+  rename/similarity handling, and per-file first-parent path history.
+- **`git_graph.rs`** projects historical entity/call graphs from a commit tree
+  or the worktree (`as_of`, `changes_between`, `history_of`), backed by the
+  disposable graph cache.
+- **`fs/git.rs`** owns live repository reads: HEAD/branch/OID (including
+  detached and unborn), worktree cleanliness and dirty paths (ignored files
+  excluded), blame, diffs, local + remote-tracking branch planning (ahead /
+  behind / merged / fork point / parent drift) and branch-switch detection.
+- **`fs/git_write.rs`** owns gated local writes, Git-native marks and shadow
+  checkpoints.
+- **`fs/git_state.rs`** owns the persisted HEAD observation snapshot.
+
+Read behavior:
 
 - **`as_of`** answers names/entities at a timestamp or `at=` commit address
-  (sha, branch, or `{branch}#{n}` generation). It reports the answer's basis
-  (`recorded`/`valid`/`git-history`) and distinguishes "not in graph at T"
-  (`None`) from "content unavailable" and "before history".
+  (sha, branch, tag, `{branch}#{n}` generation, or mark/checkpoint name). It
+  reports the answer's basis (`recorded`/`valid`/`git-history`) and
+  distinguishes "not in graph at T" (`None`) from "content unavailable" and
+  "before history".
 - **`changes_between`** computes entity diffs between two instants from
   recorded content hashes (no byte reads) or repository states with
-  `valid=true`.
+  `valid=true`; `branch="refs/coderadar/checkpoints/<id>"` (or a mark's full
+  ref) reads shadow commits.
 - **`history` / `history_of`** returns every content version of a file from
   the Git-backed history.
 - **Blob/source reads** fetch committed bytes through `gix` with raw bytes
@@ -207,13 +227,71 @@ and are never compared with BLAKE3 values.
   `ContentUnavailable` rather than fabricated data.
 - **Worktree** reads and mutations operate on the filesystem; staleness checks
   use BLAKE3 file hashes.
+- **Read parity** is uniform across fronts: typed Rust `Project` (`head`,
+  `is_clean`, `blame`, `diff`, `branches`, `history_of`), CLI `coderadar git
+  head|status|is-clean|blame|diff|branches`, MCP `coderadar_git_head` /
+  `coderadar_git_status` / `coderadar_git_is_clean` / `coderadar_git_blame` /
+  `coderadar_git_diff` / `coderadar_git_branches` plus live
+  `coderadar_branches`, and Python `ops.*` / `CodeGraph.*`.
 
-There is no persisted history-ingest ledger. `sync_git` and
-`migrate_to_commit_time` remain public compatibility entry points that return
-an explicit unavailable refusal explaining that the commit-time ledger was
-removed and Git owns history now.
+Local state and sync:
 
----
+- **`branches`** is live `gix` data (no ledger): local and remote-tracking
+  rows carry tip, merged, ahead, behind, fork point, parent drift and remote
+  flags.
+- **`sync_git`** (and `watch --git`) observes the repository against
+  `.coderadar/git_state.json` (`head_ref`, `head_oid`, `branch`,
+  `observed_unix`). When HEAD moves or the branch switches, it emits structured
+  `head-moved` / `branch-switched` events and clears the disposable graph
+  cache; unchanged HEAD only refreshes the snapshot. It performs no ledger
+  ingestion.
+- **`migrate_to_commit_time`** remains a compatibility entry point that returns
+  an explicit unavailable refusal (the commit-time ledger is gone).
+- The legacy ledger endpoints **`ingest_history`**, **`reingest_merged_commits`**
+  / `coderadar_reingest_merged_commits`, **`record_branch_addresses`** and
+  **`record_git_marks`** were removed or replaced (marks are now Git-native).
+
+Writes and safety:
+
+- **Opt-in gate.** `[git].allow_write` defaults to `false`. Every write accepts
+  `dry_run`; dry-run plans work while writes are disabled, while real writes
+  return `GitWriteDisabled:`. Structured refusals are `GitWriteDisabled:`,
+  `DirtyWorktree:`, `MergeConflict:`, `ProtectedRef:`, `InvalidRequest:`;
+  `_core` maps the structured prefixes to `ValueError` and other failures to
+  `RuntimeError`.
+- **Refs and objects (zero worktree risk):** `gix::init` repo bootstrap;
+  branch CRUD on `refs/heads/*` (checked-out branch and unmerged branches are
+  protected unless forced); tag CRUD on `refs/tags/*` (lightweight or
+  annotated); marks under `refs/coderadar/marks/<name>` with optional message
+  metadata in `.coderadar/git_marks.json`; shadow checkpoints under
+  `refs/coderadar/checkpoints/<id>` (default `cp-<millis>`) that hash the
+  worktree (honoring `.gitignore` / `[project] exclude`) into blobs → tree →
+  commit without touching HEAD, the index or worktree files. Checkpoint lists
+  sort newest first; prune keeps the newest N.
+- **Guarded mutations:** `commit` builds a tree from explicit paths or the
+  current index and advances HEAD; `switch` requires a clean worktree
+  (`DirtyWorktree:` otherwise), materializes the target tree and updates
+  index/HEAD; `merge` handles up-to-date, fast-forward and clean in-memory
+  three-way merges and aborts with `MergeConflict:` (conflicting paths listed)
+  before touching worktree/index/HEAD; `reset --soft` moves HEAD only. Before
+  any operation that moves HEAD, a safety ref
+  `refs/coderadar/backup/<millis>` records the previous commit. Pure-`gix`
+  commits do not run `.git/hooks/*` or GPG/SSH signing and report
+  `hooks_run: false`, `signed: false` in their result rows.
+- **Diagnostics:** `coderadar git status` (`coderadar_git_status`,
+  `ops.git_status`, `Project::git_status`) reports branch/OID, detached/unborn
+  state, dirty paths/count, active mark and checkpoint counts/lists, and the
+  effective `allow_write` gate.
+- **`refs/coderadar/*` namespace:** marks, checkpoints and backups are standard
+  Git refs/objects (inspectable with `git for-each-ref refs/coderadar`) but sit
+  outside `refs/heads` and `refs/tags`, so normal `git branch`/`git tag`
+  listings stay clean.
+
+Deferred explicitly (not implemented by this surface): network `push`/`clone`/
+`fetch`/`pull`; history rewriting (`rebase`, `cherry-pick`, `revert`, `stash`)
+and conflict-resolution porcelain; dirty-worktree `checkout`/`switch`,
+`reset --hard`, `clean`; and Git porcelain extensions (`.git/hooks/*`,
+commit signing, Git LFS, clean/smudge filters, submodules).
 
 ## 5. Hashing contract (BLAKE3)
 
@@ -372,6 +450,10 @@ never returns present-tense data for a failed historical lookup.
 | `TemporalUnsupported` | honestly unsupported historical operation shape |
 | `ContentUnavailable` | fact exists but bytes are not available (names context) |
 | `EngineError` / `OKF_UNAVAILABLE` | engine/bridge failure; `OKF_UNAVAILABLE` names the OKFgraph remedy |
+| `GitWriteDisabled` | real Git write attempted while `[git].allow_write = false` (dry-run plans still allowed) |
+| `DirtyWorktree` | clean-worktree operation (`switch`/`merge`) saw modified/untracked files |
+| `MergeConflict` | merge aborted with conflicting paths; worktree/index/HEAD untouched |
+| `ProtectedRef` | refusing to delete the checked-out/unmerged branch or overwrite an existing tag/mark/checkpoint |
 | `OpError` subclasses | mutation and surface-specific refusals (stale, policy, missing extension/embedding) |
 
 ---
@@ -386,11 +468,19 @@ never returns present-tense data for a failed historical lookup.
   `find_scaffolding`, `replace_body`, `update_signature`, `rename`,
   `create_entity`, `reindex`, `update_file`, `status`, `set_project`,
   `callers`, `callees`, `diagnose`.
-- **MCP:** Rust server exposes the 33 shared tools plus 12 Rust-only helpers
-  (`blob_get`, `stale_files`, `read_source`, `history_of`, `branches`,
-  `reingest_merged_commits`, `context`, `lsp_status`, `lsp_definition`,
-  `lsp_override`, `cycles`, `coupling`) = 45 tools. `coderadar_set_project` has
-  no separate CLI command; the CLI uses `-C/--project`.
+- **MCP:** Rust server exposes the 33 shared tools plus 36 Rust-only helpers
+  = 69 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
+  `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
+  `cycles`, `coupling`, plus 25 Git extras (`coderadar_git_head`, `status`,
+  `is_clean`, `blame`, `diff`, `branches`, `tags`, `tag_create`, `tag_delete`,
+  `branch_create`, `branch_rename`, `branch_delete`, `marks`, `mark_create`,
+  `mark_resolve`, `mark_delete`, `checkpoints`, `checkpoint_create`,
+  `checkpoint_delete`, `checkpoint_prune`, `commit`, `switch`, `merge`,
+  `reset_soft`, `init`). Git extras serve the active project root; all writes
+  obey `[git].allow_write`, and `coderadar_git_is_clean` returns a JSON
+  boolean. `coderadar_reingest_merged_commits` is removed.
+  `coderadar_set_project` has no separate CLI command; the CLI uses
+  `-C/--project`.
 - **CLI:** generated Click facade commands delegate to the Rust binary; hidden
   pre-0.13 aliases are gone. Local-process commands include `init`,
   `visualize`, `shell`, `git`, `exclude`, `watch`, `mcp`, `docs`, `skills`,
@@ -408,6 +498,11 @@ never returns present-tense data for a failed historical lookup.
 - **Removed in 0.17:** `ingest_history`, `ingest_status`, `verify_history`,
   `backfill_commit_index`, `backfill_commit_messages`, `archive`,
   `store-repair`, `rebuild-store` (surface, bindings, docs, assets, tests).
+- **Pure-`gix` Git cleanup:** removed `reingest_merged_commits` /
+  `coderadar_reingest_merged_commits`, `record_branch_addresses` and
+  `record_git_marks`; `branches` is live `gix` data, marks live under
+  `refs/coderadar/marks/*`, and `sync_git` is HEAD observation + cache
+  invalidation.
 - **Rust/Python parity gates:** `rust/cli_parity.py`,
   `rust/mcp_conformance.py`, `rust/import_surface.py`,
   `rust/cutover.py --verify`, `rust/audit.py` and the pytest suite pin the
@@ -423,6 +518,8 @@ init` writes a disabled template. `reindex` reports keys it could not use.
 - `[project]` — `roots`, `exclude`, path settings.
 - `[database]` — legacy `path`/blob settings accepted with deprecation and
   mapped to the cache/runtime; never opens a database.
+- `[git]` — `allow_write` (default `false`): opts into real pure-`gix` writes;
+  dry-run plans and all reads work while disabled.
 - `[embedding]` — explicit CodeRadar pins (`google/embeddinggemma-2`, 512,
   `int8`, CPU, `preprocess_version = 2`, `store = "okfgraph" | "local"`).
   Legacy `[okfgraph.embedding]` merges field by field with `[embedding]`

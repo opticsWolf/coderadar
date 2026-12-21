@@ -45,6 +45,37 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace
 
+  pure-gix:
+    name: Pure-gix Git tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # Pure-gix Git paths (reads, refs/objects writes, marks, checkpoints,
+      # HEAD state, history bytes) are platform-sensitive: run them on all
+      # three OSes. `--no-default-features` omits pyo3, so this links on macOS
+      # where the default `cargo test` cannot (`extension-module` symbols).
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.cache/tree-sitter-language-pack
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Run pure-gix repository tests
+        run: cargo test -p core_indexer --no-default-features --lib git
+
   test-python:
     name: Python tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

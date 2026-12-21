@@ -271,7 +271,7 @@ pub fn detect_branch_switch(repo_path: &str) -> Result<Option<Vec<String>>, GitE
     if head.is_unborn() || head.id().is_none() {
         return Err(GitError::NoHead);
     }
-    Ok(None)
+    crate::fs::git_state::detect_branch_switch(repo_path)
 }
 
 pub fn changed_files_between(
@@ -468,7 +468,9 @@ fn lcs_line_mapping(old: &[&[u8]], new: &[&[u8]]) -> Vec<Option<usize>> {
     mapping
 }
 
-pub fn is_worktree_clean(repo_path: &str) -> Result<bool, GitError> {
+/// Every path `git status` reports as changed or untracked, sorted.
+/// Ignored files never appear: they do not dirty the worktree.
+pub fn dirty_paths(repo_path: &str) -> Result<Vec<String>, GitError> {
     let repo = open_repo(repo_path)?;
     let platform = repo
         .status(gix::progress::Discard)
@@ -476,11 +478,25 @@ pub fn is_worktree_clean(repo_path: &str) -> Result<bool, GitError> {
         .untracked_files(gix::status::UntrackedFiles::Files)
         .dirwalk_options(|opts| opts.emit_ignored(None));
     let mut iter = platform.into_iter(Vec::new()).map_err(GitError::Status)?;
-    match iter.next() {
-        None => Ok(true),
-        Some(Ok(_)) => Ok(false),
-        Some(Err(error)) => Err(GitError::Status(error)),
+    let mut paths = Vec::new();
+    for item in iter.by_ref() {
+        let item = item.map_err(GitError::Status)?;
+        collect_status_paths(&item, &mut paths);
     }
+    paths.retain(|path| {
+        let path = path.replace('\\', "/");
+        path != ".coderadar"
+            && !path.starts_with(".coderadar/")
+            && path != ".git"
+            && !path.starts_with(".git/")
+    });
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+pub fn is_worktree_clean(repo_path: &str) -> Result<bool, GitError> {
+    Ok(dirty_paths(repo_path)?.is_empty())
 }
 
 /// One commit's ingest input (P5a.1, DR-41): the walker output an ingest
@@ -551,7 +567,9 @@ pub fn plan_ingest(
     Ok(plans)
 }
 
-/// One branch name and where it points (P5b.6, D-6 c).
+/// One branch name and where it points: its tip, whether the tip lies on
+/// `parent_ref`'s first-parent chain, and the ahead/behind/fork/drift facts
+/// used by the live `branches` surface.
 #[derive(Debug, Clone)]
 pub struct BranchPlanEntry {
     /// The name as git spells it: `feature` for a local branch,
@@ -562,6 +580,16 @@ pub struct BranchPlanEntry {
     /// True when the tip lies on `parent_ref`'s first-parent chain: the
     /// name is a commit address, not a lineage (D-6 c).
     pub merged: bool,
+    /// Commits reachable from this tip and not from `parent_ref`.
+    pub ahead: usize,
+    /// Commits reachable from `parent_ref` and not from this tip.
+    pub behind: usize,
+    /// Best common ancestor with `parent_ref`, when histories are shared.
+    pub fork_point: Option<String>,
+    /// Parent first-parent commits after the fork point.
+    pub parent_drift: usize,
+    /// True for remote-tracking branches.
+    pub remote: bool,
 }
 
 /// Every branch name the repository offers, local and remote-tracking,
@@ -581,8 +609,10 @@ pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEn
             .ok()
             .and_then(|commit| commit.parent_ids().next().map(|id| id.detach()));
     }
+    let parent_reachable = reachable_commits(&repo, parent_commit.id)?;
     let mut out = Vec::new();
     let collect = |iter: Result<gix::reference::iter::Iter<'_, '_>, gix::Error>,
+                   remote: bool,
                    out: &mut Vec<BranchPlanEntry>|
      -> Result<(), GitError> {
         for reference in iter.map_err(GitError::Branches)? {
@@ -595,10 +625,24 @@ pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEn
                 Ok(commit) => commit.id,
                 Err(_) => continue,
             };
+            let reachable = reachable_commits(&repo, tip)?;
+            let ahead = reachable.difference(&parent_reachable).count();
+            let behind = parent_reachable.difference(&reachable).count();
+            let fork_point = repo
+                .merge_base(tip, parent_commit.id)
+                .ok()
+                .flatten()
+                .map(|id| id.detach().to_string());
+            let parent_drift = parent_first_parent_drift(&repo, tip, parent_commit.id);
             out.push(BranchPlanEntry {
                 name,
                 tip: tip.to_string(),
                 merged: trunk_chain.contains(&tip),
+                ahead,
+                behind,
+                fork_point,
+                parent_drift,
+                remote,
             });
         }
         Ok(())
@@ -606,15 +650,58 @@ pub fn branch_plan(repo_path: &str, parent_ref: &str) -> Result<Vec<BranchPlanEn
     {
         let platform = repo.references().map_err(GitError::Branches)?;
         let iter = platform.local_branches().map_err(GitError::Branches)?;
-        collect(Ok(iter), &mut out)?;
+        collect(Ok(iter), false, &mut out)?;
     }
     {
         let platform = repo.references().map_err(GitError::Branches)?;
         let iter = platform.remote_branches().map_err(GitError::Branches)?;
-        collect(Ok(iter), &mut out)?;
+        collect(Ok(iter), true, &mut out)?;
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+fn reachable_commits(
+    repo: &gix::Repository,
+    tip: gix::ObjectId,
+) -> Result<HashSet<gix::ObjectId>, GitError> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![tip];
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let commit = repo.find_commit(oid).map_err(GitError::Commit)?;
+        for parent in commit.parent_ids() {
+            let parent = parent.detach();
+            if !seen.contains(&parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// Count parent first-parent commits not reachable from `tip`.
+fn parent_first_parent_drift(
+    repo: &gix::Repository,
+    tip: gix::ObjectId,
+    parent_tip: gix::ObjectId,
+) -> usize {
+    let tip_reachable = reachable_commits(repo, tip).unwrap_or_default();
+    let mut current = Some(parent_tip);
+    let mut drift = 0usize;
+    while let Some(oid) = current {
+        if tip_reachable.contains(&oid) {
+            break;
+        }
+        drift += 1;
+        current = repo
+            .find_commit(oid)
+            .ok()
+            .and_then(|commit| commit.parent_ids().next().map(|id| id.detach()));
+    }
+    drift
 }
 
 /// How many commits on `parent_ref`'s first-parent chain sit after this
@@ -685,6 +772,9 @@ pub fn fork_point(repo_path: &str, branch: &str, parent_ref: &str) -> Result<Str
 pub struct HeadInfo {
     pub branch: Option<String>,
     pub sha: Option<String>,
+    /// Full ref `HEAD` points at, including on an unborn branch; `None` when
+    /// detached or unreadable.
+    pub head_ref: Option<String>,
 }
 
 /// Read HEAD's branch and commit without checking anything out.
@@ -696,13 +786,16 @@ pub fn head_info(repo_path: &str) -> Result<HeadInfo, GitError> {
             return Ok(HeadInfo {
                 branch: None,
                 sha: None,
+                head_ref: None,
             })
         }
     };
+    let head_ref = head.referent_name().map(|name| name.to_string());
     if head.is_unborn() {
         return Ok(HeadInfo {
             branch: None,
             sha: None,
+            head_ref,
         });
     }
     let branch = if head.is_detached() {
@@ -714,7 +807,11 @@ pub fn head_info(repo_path: &str) -> Result<HeadInfo, GitError> {
             .map(|name| name.shorten().to_string())
     };
     let sha = head.id().map(|id| id.detach().to_string());
-    Ok(HeadInfo { branch, sha })
+    Ok(HeadInfo {
+        branch,
+        sha,
+        head_ref,
+    })
 }
 
 /// One path the working tree differs on, against a commit (P5d slice B).

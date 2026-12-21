@@ -51,10 +51,17 @@ service-facing probe/quiesce/close seam.
 | Clones / scaffolding | `coderadar find-clones`, `find-scaffolding` | `coderadar_find_clones`, `…_find_scaffolding` | `g.find_clones()`, `g.find_scaffolding()` |
 | Semantic / hybrid search | `coderadar search-similar`, `search-hybrid` | `coderadar_search_similar`, `…_search_hybrid` | `g.search_similar()`, `g.search_hybrid()` |
 | Build embeddings | `coderadar compute-embeddings` | `coderadar_compute_embeddings` | `g.compute_embeddings()` / `ops.compute_embeddings()` |
-| History at T / commit | `coderadar as-of T [--valid]`, `--at SHA` | `coderadar_as_of` | `g.as_of(t, valid=True)` / `g.as_of("", at=sha)` |
+| History at T / commit | `coderadar as-of T [--valid]`, `--at SHA\|TAG\|MARK\|CHECKPOINT` | `coderadar_as_of` | `g.as_of(t, valid=True)` / `g.as_of("", at=sha)` |
 | What changed T1→T2 | `coderadar changes-between --t1 T1 --t2 T2 [--valid]` | `coderadar_changes_between` | `ops.changes_between(t1, t2, valid=True)` |
 | Versions of a file | `coderadar history FILE` | `coderadar_history_of` (Rust helper) | `g.history_of("…")` |
-| Branches | — (MCP helper) | `coderadar_branches` | `ops.branches()` |
+| Git head / status / clean | `coderadar git head`, `git status`, `git is-clean` | `coderadar_git_head`, `coderadar_git_status`, `coderadar_git_is_clean` | `ops.head()`, `ops.git_status()`, `ops.is_clean()` |
+| Blame / diff | `coderadar git blame FILE`, `git diff [--old O] [--new N]` | `coderadar_git_blame`, `coderadar_git_diff` | `ops.blame(file)`, `ops.diff(old, new)` |
+| Branches (live) | `coderadar git branches [--parent-ref R]` | `coderadar_git_branches`, `coderadar_branches` | `ops.branches(repo, parent_ref)` |
+| Branch CRUD | `coderadar git branch create/rename/delete` | `coderadar_git_branch_create/rename/delete` | `ops.branch_create/rename/delete` |
+| Tag CRUD | `coderadar git tag list/create/delete` | `coderadar_git_tags`, `…_tag_create`, `…_tag_delete` | `ops.tag_list/create/delete` |
+| Git-native marks | `coderadar git mark list/create/resolve/delete` | `coderadar_git_marks`, `…_mark_create/resolve/delete` | `ops.mark_list/create/resolve/delete` |
+| Shadow checkpoints | `coderadar git checkpoint create/list/delete/prune` | `coderadar_git_checkpoints`, `…_checkpoint_create/delete/prune` | `ops.checkpoint_create/list/delete/prune` |
+| Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
 | Blob bytes | `coderadar blob-get DIGEST`* | `coderadar_blob_get` | `ops.blob_get("…")` |
 | Annotate / comment | `coderadar annotate ABOUT BODY` / `comment ABOUT BODY` | — (write proxy) | `g.annotate(…)` / `g.comment(…)` |
 | Revise / retire | `coderadar revise-annotation ID BODY` / `retire-annotation ID` | — (write proxy) | `g.revise_annotation(…)` / `g.retire_annotation(…)` |
@@ -74,7 +81,53 @@ shared surface uses `ops.blob_get` and MCP `coderadar_blob_get`. Mutations are
 **dry-run unless applied**; the written file must parse or the run fails
 loudly. Legacy CLI/Python spellings were removed in 0.13; the old store-era
 operations (`ingest-history`, `ingest-status`, `verify-history`, `archive`,
-`store-repair`, `rebuild-store`, `backfill-*`) were removed in 0.17.
+`store-repair`, `rebuild-store`, `backfill-*`) were removed in 0.17. The
+Macrame Git stubs (`reingest-merged-commits` / `coderadar_reingest_merged_commits`,
+`record_branch_addresses`, `record_git_marks`) are also gone; `sync-git` only
+observes HEAD state into `.coderadar/git_state.json` and invalidates the
+disposable cache on moves/switches.
+
+## Git (pure `gix`)
+
+All Git reads and writes use pure `gix` in Rust — no `git` CLI shell-outs and
+no `libgit2`. Reads (`head`, `status`, `is-clean`, `blame`, `diff`, `branches`,
+`as-of`, `history`, `changes-between`) are always available. Writes require
+opting in with `[git] allow_write = true` in `.coderadar.toml` (default
+`false`); every write command accepts `--dry-run` (and Rust/Python/MCP
+`dry_run=true`) and works as a plan while writes are disabled. Real writes
+refuse with structured prefixes: `GitWriteDisabled:`, `DirtyWorktree:`,
+`MergeConflict:`, `ProtectedRef:`, `InvalidRequest:`.
+
+```bash
+coderadar git status --format json          # branch/OID, dirty, marks/checkpoints, gate
+coderadar git branch create feature --start-point main
+coderadar git tag create v1 --message "release one"
+coderadar git mark create baseline --message "pre-refactor"
+coderadar git checkpoint create --id before-refactor
+coderadar git commit "add module" --path src/module.py
+coderadar git switch feature                # clean worktree required
+coderadar git merge feature                 # FF or clean 3-way; conflicts abort untouched
+coderadar git reset-soft HEAD~1             # moves HEAD only
+python -c "from coderadar import ops; print(ops.checkpoint_list())"
+```
+
+Storage conventions:
+
+- Marks: `refs/coderadar/marks/<name>` (+ optional message in
+  `.coderadar/git_marks.json`). Resolve with `as_of("", at="<name>")`.
+- Shadow checkpoints: `refs/coderadar/checkpoints/<id>` (`cp-<millis>`
+  default), commit chain queryable with `as_of("", at="<id>")` and
+  `changes_between(..., branch="refs/coderadar/checkpoints/<id>")`; creation
+  never touches `HEAD`, index or worktree files.
+- Safety backups: moving `HEAD` records `refs/coderadar/backup/<millis>` first.
+- `refs/coderadar/*` holds standard Git objects/refs, invisible to ordinary
+  `git branch`/`git tag`; inspect with `git for-each-ref refs/coderadar`.
+- Pure-`gix` commits do not run `.git/hooks/*` or GPG/SSH signing
+  (`hooks_run: false`, `signed: false`).
+
+Deferred: `push`, `clone`, `fetch`, `pull`; `rebase`/`cherry-pick`/`revert`/
+`stash` and conflict porcelain; dirty `switch`, `reset --hard`, `clean`;
+hooks, signing, LFS, clean/smudge filters and submodules.
 
 ## Optional LSP
 
@@ -128,6 +181,9 @@ db_path = "okfgraph.db"
 # url = "http://127.0.0.1:8765"
 # token_file = "okfgraph.db.serve.token"
 
+[git]
+allow_write = false                 # opt in to real pure-gix writes; dry-runs always work
+
 [mutation]
 default_dry_run = true
 ```
@@ -149,6 +205,10 @@ could not use — a silent setting is a bug, report it.
 | `InvalidRequest` on `migrate annotations` | source is not a pre-exported `coderadar.annotations.v1` JSON document, or is a legacy SQLite file → export JSON in the previous v0.16 install |
 | Embedding pin mismatch | model/dimension/precision differ from persisted vectors → align `[embedding]` or pass `recompute=true` only where supported |
 | `ContentUnavailable` | fact exists but bytes are unavailable (e.g. outside Git history) — distinct from "not in graph" |
+| `GitWriteDisabled` | real Git write attempted while `[git] allow_write = false` — use `--dry-run` or set `allow_write = true` |
+| `DirtyWorktree` | `git switch` / `git merge` refused because tracked or untracked changes exist |
+| `MergeConflict` | `git merge` aborted; conflicting paths listed; worktree/index/HEAD untouched |
+| `ProtectedRef` | refusing to delete checked-out/unmerged branch or overwrite existing tag/mark/checkpoint |
 | AttributeError / unknown command for old names | removed in 0.13 (CLI aliases) or 0.17 (store-era operations) — use `reindex`, `update-file`, `status`, `as-of`, `history` |
 
 ## Version notes
@@ -158,6 +218,12 @@ Specs, tests, dep patches: no bump. Current: **0.19.0**. OKFgraph bridge target:
 **0.20.0** (schema v12). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.
+
+The Git surface is 100% pure `gix`: read parity on `Project`/CLI/MCP/Python,
+live branch planning, HEAD observation state in `.coderadar/git_state.json`,
+and `[git] allow_write`-gated writes (branches, tags, marks, shadow
+checkpoints, commit, clean switch/merge, reset --soft; 69 MCP tools = 33 shared
++ 36 helpers).
 
 0.19.0 adds per-root `Engine` instances with published `Generation` snapshots
 and per-canonical-root write permits (typed `Project` cutover), plus the

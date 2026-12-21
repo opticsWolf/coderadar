@@ -107,8 +107,35 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_reindex"
         | "coderadar_update_file" => (false, true, false),
         "coderadar_set_project" => (false, false, true),
+        "coderadar_git_branch_create"
+        | "coderadar_git_branch_rename"
+        | "coderadar_git_branch_delete"
+        | "coderadar_git_tag_create"
+        | "coderadar_git_tag_delete"
+        | "coderadar_git_mark_create"
+        | "coderadar_git_mark_delete"
+        | "coderadar_git_checkpoint_create"
+        | "coderadar_git_checkpoint_delete"
+        | "coderadar_git_checkpoint_prune"
+        | "coderadar_git_commit"
+        | "coderadar_git_switch"
+        | "coderadar_git_merge"
+        | "coderadar_git_reset_soft"
+        | "coderadar_git_init" => (false, false, false),
         "coderadar_resolve" | "coderadar_as_of" | "coderadar_changes_between" => (true, true, true),
         "coderadar_explore"
+        | "coderadar_history_of"
+        | "coderadar_branches"
+        | "coderadar_git_head"
+        | "coderadar_git_status"
+        | "coderadar_git_is_clean"
+        | "coderadar_git_blame"
+        | "coderadar_git_diff"
+        | "coderadar_git_branches"
+        | "coderadar_git_tags"
+        | "coderadar_git_marks"
+        | "coderadar_git_mark_resolve"
+        | "coderadar_git_checkpoints"
         | "coderadar_node"
         | "coderadar_search"
         | "coderadar_affected"
@@ -968,11 +995,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 45);
+        assert_eq!(specs.len(), 69);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 45);
+        assert_eq!(names.len(), 69);
     }
 
     #[test]

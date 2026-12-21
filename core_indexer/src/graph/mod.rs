@@ -11,6 +11,21 @@ use parking_lot::RwLock;
 use crate::resolve::cache::ResolutionCache;
 use crate::types::*;
 
+/// Temporal read metadata returned alongside a historical projection. Git
+/// history reads fill these fields; the Macrame ledger that first produced
+/// this shape is gone.
+#[derive(Debug, Clone)]
+pub struct ResolvedRead {
+    pub fold_ts: String,
+    pub basis: &'static str,
+    pub sha: Option<String>,
+    pub horizon: Option<String>,
+    pub dirty_at_commit: Vec<String>,
+    pub address: bool,
+    pub parent_drift: usize,
+    pub fold_branch: String,
+}
+
 pub mod cfg;
 pub mod config;
 pub use config::*;
@@ -51,8 +66,6 @@ pub mod persistence;
 pub mod embeddings;
 
 pub mod indexing;
-
-pub mod ingest;
 
 pub mod projection_ops;
 

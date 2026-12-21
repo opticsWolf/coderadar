@@ -368,6 +368,16 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
         );
     }
 
+    if let Some(git) = section(root, "git")? {
+        take!(
+            git,
+            "allow_write",
+            "git.allow_write",
+            config.git.allow_write,
+            bool
+        );
+    }
+
     if let Some(retention) = section(root, "retention")? {
         take!(
             retention,
@@ -965,6 +975,7 @@ const WATCH_SCHEMA: &[(&str, Schema)] = &[
     ("debounce_ms", Schema::Leaf),
     ("max_file_size_bytes", Schema::Leaf),
 ];
+const GIT_SCHEMA: &[(&str, Schema)] = &[("allow_write", Schema::Leaf)];
 const OKFGRAPH_EMBEDDING_SCHEMA: &[(&str, Schema)] = &[
     ("model", Schema::Leaf),
     ("dimension", Schema::Leaf),
@@ -995,6 +1006,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("retention", Schema::Table(RETENTION_SCHEMA)),
     ("query", Schema::Table(QUERY_SCHEMA)),
     ("watch", Schema::Table(WATCH_SCHEMA)),
+    ("git", Schema::Table(GIT_SCHEMA)),
     ("okfgraph", Schema::Table(OKFGRAPH_SCHEMA)),
     (
         "analysis",
@@ -1164,6 +1176,9 @@ fn config_json(config: &graph::GraphConfig) -> Value {
         "watch": {
             "debounce_ms": config.watch.debounce_ms,
             "max_file_size_bytes": config.watch.max_file_size_bytes,
+        },
+        "git": {
+            "allow_write": config.git.allow_write,
         },
         "analysis": {
             "use_cfg_metrics": config.analysis.use_cfg_metrics,

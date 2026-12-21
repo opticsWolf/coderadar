@@ -127,10 +127,34 @@ render_entity_code = _native.render_entity_code
 create_entity = _native.create_entity
 update_file = _native.update_file
 
+blame = _native.blame
 branches = _native.branches
 as_of = _native.as_of
 history_of = _native.history_of
 changes_between = _native.changes_between
+head = _native.head
+is_clean = _native.is_clean
+diff = _native.diff
+git_status = _native.git_status
+git_init = _native.git_init
+branch_create = _native.branch_create
+branch_rename = _native.branch_rename
+branch_delete = _native.branch_delete
+tag_list = _native.tag_list
+tag_create = _native.tag_create
+tag_delete = _native.tag_delete
+mark_list = _native.mark_list
+mark_resolve = _native.mark_resolve
+mark_create = _native.mark_create
+mark_delete = _native.mark_delete
+checkpoint_create = _native.checkpoint_create
+checkpoint_list = _native.checkpoint_list
+checkpoint_delete = _native.checkpoint_delete
+checkpoint_prune = _native.checkpoint_prune
+commit = _native.commit
+switch = _native.switch
+merge = _native.merge
+reset_soft = _native.reset_soft
 
 extract_all_exports = _native.extract_all_exports
 framework_claims_reference = _native.framework_claims_reference
@@ -211,6 +235,30 @@ run_framework_extraction = _native.run_framework_extraction
 refresh_framework_file = _native.refresh_framework_file
 
 __all__ = [
+    'reset_soft',
+    'merge',
+    'switch',
+    'commit',
+    'checkpoint_prune',
+    'checkpoint_delete',
+    'checkpoint_list',
+    'checkpoint_create',
+    'mark_delete',
+    'mark_create',
+    'mark_resolve',
+    'mark_list',
+    'tag_delete',
+    'tag_create',
+    'tag_list',
+    'branch_delete',
+    'branch_rename',
+    'branch_create',
+    'git_init',
+    'git_status',
+    'diff',
+    'is_clean',
+    'head',
+    'blame',
     'affected',
     'annotation_stored',
     'annotation_versions',
@@ -452,12 +500,11 @@ annotation_history = _native.annotation_history
 comment_history = _native.comment_history
 open_items = _native.open_items
 sync_git = _native.sync_git
-reingest_merged_commits = _native.reingest_merged_commits
 
 __all__ = sorted(set(__all__) | {
     "annotate", "annotation_history", "annotations_on",
     "comment", "comment_history", "comments_on",
-    "open_items", "reingest_merged_commits", "retire_annotation",
+    "open_items", "retire_annotation",
     "revise_annotation", "sync_git",
 })
 

@@ -25,6 +25,7 @@ REFERENCE = ROOT / "py_agent" / "src" / "coderadar" / "cli.py"
 OUTPUT = ROOT / "rust" / "coderadar" / "python" / "coderadar" / "cli_commands.py"
 
 GROUPS = {"git", "exclude", "skills", "mcp"}
+DECORATOR_ROOTS = GROUPS | {"main", "git_branch", "git_tag", "git_mark", "git_checkpoint"}
 
 HEADER = '''"""The reference CLI's Click surface, delegating to the Rust binary.
 
@@ -130,7 +131,7 @@ def commands(tree: ast.Module) -> list[ast.FunctionDef]:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
             text = ast.unparse(target)
             root, _, leaf = text.partition(".")
-            if root in {"main", "git", "exclude", "skills", "mcp"} and leaf in {
+            if root in DECORATOR_ROOTS and leaf in {
                 "command",
                 "group",
             }:

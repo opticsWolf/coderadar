@@ -219,6 +219,103 @@ pub fn write_commit_file(dir: &Path, name: &str, contents: &str) {
     stage(dir, &[name]);
 }
 
+// ── Reusable Phase 0 fixtures ─────────────────────────────────────────────
+
+/// A committed repository with a clean worktree and `.coderadar/` ignored.
+pub fn committed_repo(dir: &Path) -> String {
+    init(dir);
+    write_files(
+        dir,
+        &[("a.py", "x = 1\n"), (".gitignore", ".coderadar/\n*.log\n")],
+    );
+    stage_all(dir);
+    commit_index(dir, "HEAD", "base", &[])
+}
+
+/// `committed_repo` plus a tracked modification and an untracked file.
+pub fn dirty_repo(dir: &Path) -> String {
+    let base = committed_repo(dir);
+    write_files(dir, &[("a.py", "x = 2\n"), ("untracked.py", "u = 1\n")]);
+    base
+}
+
+/// A repository with an unborn `HEAD` and an empty object database.
+pub fn unborn_repo(dir: &Path) {
+    init(dir);
+}
+
+/// Detach `HEAD` at its current commit.
+pub fn detach_head(dir: &Path) {
+    git(dir, &["checkout", "-q", "--detach", "HEAD"]);
+}
+
+/// A multi-branch repository: `base` is the fork point, `main` has one
+/// commit after it and `feature` has one commit after it. The worktree is
+/// checked out on `main`.
+pub fn fork_repo(dir: &Path) -> (String, String, String) {
+    init(dir);
+    write_files(
+        dir,
+        &[("a.py", "x = 1\n"), (".gitignore", ".coderadar/\n*.log\n")],
+    );
+    stage_all(dir);
+    let base = commit_index(dir, "refs/heads/main", "base", &[]);
+    let base_tree = tree_id(dir, &base);
+
+    read_tree(dir, &base_tree);
+    write_files(dir, &[("feature.py", "f = 1\n")]);
+    stage_all(dir);
+    let feature = commit_index(dir, "refs/heads/feature", "feature", &[&base]);
+
+    // Drop the feature-only file before staging main's tree; `read_tree`
+    // updates the index only, so an untracked leftover would otherwise be
+    // swept into main by `git add -A`.
+    let _ = std::fs::remove_file(dir.join("feature.py"));
+    read_tree(dir, &base_tree);
+    write_files(dir, &[("a.py", "x = 2\n")]);
+    stage_all(dir);
+    let main = commit_index(dir, "refs/heads/main", "main", &[&base]);
+    // Restore a clean worktree matching main (feature.py was left by the
+    // feature commit and is no longer tracked).
+    checkout(dir, "main");
+    (base, main, feature)
+}
+
+/// Two branches that edit the same line after a common base, producing a
+/// content conflict on merge. The worktree is clean on `main`.
+pub fn conflict_repo(dir: &Path) -> (String, String, String) {
+    init(dir);
+    write_files(
+        dir,
+        &[("a.py", "x = 1\n"), (".gitignore", ".coderadar/\n*.log\n")],
+    );
+    stage_all(dir);
+    let base = commit_index(dir, "refs/heads/main", "base", &[]);
+    let base_tree = tree_id(dir, &base);
+
+    read_tree(dir, &base_tree);
+    write_files(dir, &[("a.py", "x = feature\n")]);
+    stage_all(dir);
+    let feature = commit_index(dir, "refs/heads/feature", "feature", &[&base]);
+
+    read_tree(dir, &base_tree);
+    write_files(dir, &[("a.py", "x = main\n")]);
+    stage_all(dir);
+    let main = commit_index(dir, "refs/heads/main", "main", &[&base]);
+    checkout(dir, "main");
+    (base, main, feature)
+}
+
+/// Create a lock file for `refname` under `.git/` to simulate contention.
+pub fn lock_ref(dir: &Path, refname: &str) -> std::path::PathBuf {
+    let path = dir.join(".git").join(format!("{refname}.lock"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, b"locked\n").unwrap();
+    path
+}
+
 /// Create an empty merge commit whose tree is the current index and the
 /// given parents, updating `refname`.
 pub fn merge_commit(dir: &Path, refname: &str, message: &str, parents: &[&str]) -> String {

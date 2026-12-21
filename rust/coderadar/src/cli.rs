@@ -304,16 +304,6 @@ enum Command {
     },
     /// Ledger lineages
     Branches,
-    /// Heal merge commits skipped hollow by an older trunk walk
-    ReingestMergedCommits {
-        repo: PathBuf,
-        #[arg(long, default_value = "main")]
-        branch: String,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, alias = "store-path")]
-        store: Option<PathBuf>,
-    },
     /// Compute embeddings for every indexed entity
     ComputeEmbeddings {
         #[arg(long)]
@@ -787,93 +777,532 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                 print!("{text}");
             }
         },
-        "git" => match tail.first().map(String::as_str) {
-            Some("blame") => {
-                let mut file: Option<String> = None;
-                let mut index = 1;
-                while index < tail.len() {
-                    let value = &tail[index];
-                    if value == "--repo" {
-                        index += 2;
-                        continue;
-                    }
-                    if value.starts_with('-') {
-                        index += 1;
-                        continue;
-                    }
-                    if file.is_none() {
-                        file = Some(value.clone());
-                    }
+        "git" => {
+            let sub = tail
+                .first()
+                .map(String::as_str)
+                .ok_or_else(|| "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|commit|switch|merge|reset-soft".to_string())?;
+            let nested = matches!(sub, "branch" | "tag" | "mark" | "checkpoint");
+            let action = if nested {
+                tail.get(1).map(String::as_str).ok_or_else(|| {
+                    format!("usage: git {sub} create|rename|delete|list|resolve|prune")
+                })?
+            } else {
+                sub
+            };
+            let skip = if nested { 2 } else { 1 };
+            const VALUE_FLAGS: &[&str] = &[
+                "--repo",
+                "--format",
+                "--old",
+                "--new",
+                "--parent-ref",
+                "--default-branch",
+                "--start-point",
+                "--target",
+                "--message",
+                "--id",
+                "--keep",
+                "--path",
+            ];
+            let mut args: Vec<String> = Vec::new();
+            let mut index = skip;
+            while index < tail.len() {
+                let value = &tail[index];
+                if VALUE_FLAGS.contains(&value.as_str()) {
+                    index += 2;
+                    continue;
+                }
+                if value.starts_with('-') {
                     index += 1;
+                    continue;
                 }
-                let file = file.ok_or_else(|| "missing file".to_string())?;
-                let repo = external_flag("--repo").unwrap_or_else(|| ".".to_string());
-                let rows = core_indexer::api::git_blame(&repo, &file)
-                    .map_err(|e| format!("Could not check the worktree: {e}"))?;
-                let array = rows.as_array().cloned().unwrap_or_default();
-                if array.is_empty() {
-                    println!("No blame data (git feature may be disabled)");
-                } else {
-                    println!("Blame: {file}");
-                    println!("  Line  Author  Commit");
-                    for row in array {
-                        let line = row.get("line").and_then(Value::as_u64).unwrap_or(0);
-                        let author = row.get("author").and_then(Value::as_str).unwrap_or("");
-                        let commit = row.get("commit").and_then(Value::as_str).unwrap_or("");
-                        println!("  {line:>4}  {author}  {}", &commit[..commit.len().min(8)]);
-                    }
-                }
+                args.push(value.clone());
+                index += 1;
             }
-            Some("is-clean") => {
-                let repo = tail
-                    .iter()
-                    .skip(1)
-                    .find(|value| !value.starts_with('-'))
+            let format = external_format(tail)?;
+            let dry_run = tail.iter().any(|value| value == "--dry-run");
+            let force = tail.iter().any(|value| value == "--force");
+            let flag_repo = || external_flag("--repo").unwrap_or_else(|| ".".to_string());
+            let repo_or_positional = |positional: Option<&String>| {
+                positional
                     .cloned()
-                    .unwrap_or_else(|| ".".to_string());
-                let clean = core_indexer::api::git_worktree_clean(&repo)
-                    .map_err(|e| format!("Could not check the worktree: {e}"))?;
-                if clean {
-                    println!("Worktree clean");
-                } else {
-                    println!("Worktree has uncommitted changes");
+                    .or_else(|| external_flag("--repo"))
+                    .unwrap_or_else(|| ".".to_string())
+            };
+            let write_output =
+                |result: Value| -> Result<(), String> { emit(&result, &format, git_write_text) };
+            let (sub, action) = if nested {
+                (sub, action)
+            } else {
+                (action, action)
+            };
+            match (sub, action) {
+                ("head", _) => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let head = core_indexer::api::git_head(&repo)?;
+                    emit(&head, &format, |value| {
+                        if value
+                            .get("unborn")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            return "unborn HEAD".to_string();
+                        }
+                        if value
+                            .get("detached")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            return format!(
+                                "detached at {}",
+                                value.get("sha").and_then(Value::as_str).unwrap_or("")
+                            );
+                        }
+                        format!(
+                            "{} at {}",
+                            value.get("branch").and_then(Value::as_str).unwrap_or(""),
+                            value.get("sha").and_then(Value::as_str).unwrap_or("")
+                        )
+                    })?;
+                }
+                ("status", _) => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let status = core_indexer::api::git_status(&repo)?;
+                    emit(&status, &format, |value| {
+                        let state = if value.get("clean").and_then(Value::as_bool).unwrap_or(false)
+                        {
+                            "clean".to_string()
+                        } else {
+                            format!(
+                                "{} dirty",
+                                value
+                                    .get("dirty_count")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                            )
+                        };
+                        let branch = value
+                            .get("branch")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if value
+                                    .get("unborn")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    "unborn".to_string()
+                                } else {
+                                    "detached".to_string()
+                                }
+                            });
+                        let sha = value.get("sha").and_then(Value::as_str).unwrap_or("");
+                        let gate = if value
+                            .get("allow_write")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        };
+                        format!(
+                            "{branch}@{} {state}; writes {gate}; marks {}; checkpoints {}",
+                            &sha[..sha.len().min(8)],
+                            value
+                                .get("marks_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            value
+                                .get("checkpoints_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        )
+                    })?;
+                }
+                ("is-clean", _) => {
+                    let repo = repo_or_positional(args.first());
+                    core_indexer::api::activate_config(&repo);
+                    let clean = core_indexer::api::git_worktree_clean(&repo)?;
+                    emit(&Value::Bool(clean), &format, |value| {
+                        if value.as_bool().unwrap_or(false) {
+                            "Worktree clean".to_string()
+                        } else {
+                            "Worktree has uncommitted changes".to_string()
+                        }
+                    })?;
+                }
+                ("blame", _) => {
+                    let file = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git blame FILE [--repo PATH]".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let rows = core_indexer::api::git_blame(&repo, &file)?;
+                    emit(&rows, &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No blame data (git feature may be disabled)".to_string();
+                        }
+                        let mut lines = vec![
+                            format!("Blame: {file}"),
+                            "  Line  Count  Author  Commit".to_string(),
+                        ];
+                        for row in rows {
+                            let line = row.get("line").and_then(Value::as_u64).unwrap_or(0);
+                            let count = row.get("count").and_then(Value::as_u64).unwrap_or(1);
+                            let author = row.get("author").and_then(Value::as_str).unwrap_or("");
+                            let commit = row.get("commit").and_then(Value::as_str).unwrap_or("");
+                            lines.push(format!(
+                                "  {line:>4}  {count:>5}  {author}  {}",
+                                &commit[..commit.len().min(8)]
+                            ));
+                        }
+                        lines.join("\n")
+                    })?;
+                }
+                ("diff", _) => {
+                    let repo = repo_or_positional(args.first());
+                    core_indexer::api::activate_config(&repo);
+                    let old = external_flag("--old");
+                    let new = external_flag("--new");
+                    let result =
+                        core_indexer::api::git_diff(&repo, old.as_deref(), new.as_deref())?;
+                    emit(&result, &format, |value| {
+                        let files = value
+                            .get("files")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if files.is_empty() {
+                            return "No changed files (or git feature disabled)".to_string();
+                        }
+                        let mut lines = vec![format!("{} changed files:", files.len())];
+                        for file in files {
+                            lines.push(format!("  {}", file.as_str().unwrap_or_default()));
+                        }
+                        lines.join("\n")
+                    })?;
+                }
+                ("branches", _) => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let parent_ref = external_flag("--parent-ref");
+                    let rows = core_indexer::api::branches(&repo, parent_ref.as_deref())?;
+                    emit(&Value::Array(rows), &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No branches".to_string();
+                        }
+                        let mut lines = vec!["  Name  Tip  Ahead  Behind  Merged".to_string()];
+                        for row in rows {
+                            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+                            let tip = row.get("tip").and_then(Value::as_str).unwrap_or("");
+                            let ahead = row.get("ahead").and_then(Value::as_i64).unwrap_or(0);
+                            let behind = row.get("behind").and_then(Value::as_i64).unwrap_or(0);
+                            let merged =
+                                row.get("merged").and_then(Value::as_bool).unwrap_or(false);
+                            lines.push(format!(
+                                "  {name}  {}  {ahead}  {behind}  {merged}",
+                                &tip[..tip.len().min(8)]
+                            ));
+                        }
+                        lines.join("\n")
+                    })?;
+                }
+                ("init", _) => {
+                    let path = args.first().cloned().unwrap_or_else(|| ".".to_string());
+                    let default_branch = external_flag("--default-branch");
+                    core_indexer::api::activate_config(&path);
+                    let result =
+                        core_indexer::api::git_init(&path, default_branch.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
+                ("branch", "create") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git branch create NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let start = external_flag("--start-point");
+                    let result = core_indexer::api::git_branch_create(
+                        &repo,
+                        &name,
+                        start.as_deref(),
+                        force,
+                        dry_run,
+                    )?;
+                    write_output(result)?;
+                }
+                ("branch", "rename") => {
+                    let old = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git branch rename OLD NEW".to_string())?;
+                    let new = args
+                        .get(1)
+                        .cloned()
+                        .ok_or_else(|| "usage: git branch rename OLD NEW".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result =
+                        core_indexer::api::git_branch_rename(&repo, &old, &new, force, dry_run)?;
+                    write_output(result)?;
+                }
+                ("branch", "delete") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git branch delete NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result =
+                        core_indexer::api::git_branch_delete(&repo, &name, force, dry_run)?;
+                    write_output(result)?;
+                }
+                ("tag", "list") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let rows = core_indexer::api::git_tag_list(&repo)?;
+                    emit(&Value::Array(rows), &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No tags".to_string();
+                        }
+                        rows.iter()
+                            .map(|row| {
+                                let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+                                let target =
+                                    row.get("target").and_then(Value::as_str).unwrap_or("");
+                                format!("{name}  {}", &target[..target.len().min(8)])
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })?;
+                }
+                ("tag", "create") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git tag create NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let target = external_flag("--target");
+                    let message = external_flag("--message");
+                    let result = core_indexer::api::git_tag_create(
+                        &repo,
+                        &name,
+                        target.as_deref(),
+                        message.as_deref(),
+                        force,
+                        dry_run,
+                    )?;
+                    write_output(result)?;
+                }
+                ("tag", "delete") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git tag delete NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_tag_delete(&repo, &name, dry_run)?;
+                    write_output(result)?;
+                }
+                ("mark", "list") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let rows = core_indexer::api::git_mark_list(&repo)?;
+                    emit(&Value::Array(rows), &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No marks".to_string();
+                        }
+                        rows.iter()
+                            .map(|row| {
+                                let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+                                let commit =
+                                    row.get("commit").and_then(Value::as_str).unwrap_or("");
+                                format!("{name}  {}", &commit[..commit.len().min(8)])
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })?;
+                }
+                ("mark", "create") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git mark create NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let target = external_flag("--target");
+                    let message = external_flag("--message");
+                    let result = core_indexer::api::git_mark_create(
+                        &repo,
+                        &name,
+                        target.as_deref(),
+                        message.as_deref(),
+                        force,
+                        dry_run,
+                    )?;
+                    write_output(result)?;
+                }
+                ("mark", "resolve") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git mark resolve NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let row = core_indexer::api::git_mark_resolve(&repo, &name)?;
+                    emit(&row, &format, |value| {
+                        format!(
+                            "{} -> {}",
+                            value.get("name").and_then(Value::as_str).unwrap_or(&name),
+                            value.get("commit").and_then(Value::as_str).unwrap_or("")
+                        )
+                    })?;
+                }
+                ("mark", "delete") => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git mark delete NAME".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_mark_delete(&repo, &name, dry_run)?;
+                    write_output(result)?;
+                }
+                ("checkpoint", "create") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let id = external_flag("--id");
+                    let message = external_flag("--message");
+                    let result = core_indexer::api::git_checkpoint_create(
+                        &repo,
+                        id.as_deref(),
+                        message.as_deref(),
+                        dry_run,
+                    )?;
+                    write_output(result)?;
+                }
+                ("checkpoint", "list") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let rows = core_indexer::api::git_checkpoint_list(&repo)?;
+                    emit(&Value::Array(rows), &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No checkpoints".to_string();
+                        }
+                        rows.iter()
+                            .map(|row| {
+                                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                                let commit =
+                                    row.get("commit").and_then(Value::as_str).unwrap_or("");
+                                let files =
+                                    row.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+                                format!("{id}  {}  {files} files", &commit[..commit.len().min(8)])
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })?;
+                }
+                ("checkpoint", "delete") => {
+                    let id = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git checkpoint delete ID".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_checkpoint_delete(&repo, &id, dry_run)?;
+                    write_output(result)?;
+                }
+                ("checkpoint", "prune") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let keep = external_flag("--keep")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(5);
+                    let result = core_indexer::api::git_checkpoint_prune(&repo, keep, dry_run)?;
+                    write_output(result)?;
+                }
+                ("commit", _) => {
+                    let message = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git commit MESSAGE".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let paths = {
+                        let collected = external_flags("--path");
+                        if collected.is_empty() {
+                            None
+                        } else {
+                            Some(collected)
+                        }
+                    };
+                    let result = core_indexer::api::git_commit(&repo, &message, paths, dry_run)?;
+                    write_output(result)?;
+                }
+                ("switch", _) => {
+                    let branch = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git switch BRANCH".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_switch(&repo, &branch, dry_run)?;
+                    write_output(result)?;
+                }
+                ("merge", _) => {
+                    let target = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git merge TARGET".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let message = external_flag("--message");
+                    let result =
+                        core_indexer::api::git_merge(&repo, &target, message.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
+                ("reset-soft", _) => {
+                    let target = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git reset-soft TARGET".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_reset_soft(&repo, &target, dry_run)?;
+                    write_output(result)?;
+                }
+                ("branch", _) => {
+                    return Err("usage: git branch create|rename|delete".to_string());
+                }
+                ("tag", _) => {
+                    return Err("usage: git tag list|create|delete".to_string());
+                }
+                ("mark", _) => {
+                    return Err("usage: git mark list|create|resolve|delete".to_string());
+                }
+                ("checkpoint", _) => {
+                    return Err("usage: git checkpoint create|list|delete|prune".to_string());
+                }
+                _ => {
+                    return Err(
+                        "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|commit|switch|merge|reset-soft"
+                            .to_string(),
+                    );
                 }
             }
-            Some("diff") => {
-                let mut repo: Option<String> = None;
-                let mut index = 1;
-                while index < tail.len() {
-                    let value = &tail[index];
-                    if value == "--old" || value == "--new" {
-                        index += 2;
-                        continue;
-                    }
-                    if value.starts_with('-') {
-                        index += 1;
-                        continue;
-                    }
-                    if repo.is_none() {
-                        repo = Some(value.clone());
-                    }
-                    index += 1;
-                }
-                let repo = repo.unwrap_or_else(|| ".".to_string());
-                let old = external_flag("--old");
-                let new = external_flag("--new");
-                let files =
-                    core_indexer::api::git_changed_files(&repo, old.as_deref(), new.as_deref())
-                        .map_err(|e| format!("Could not diff revisions: {e}"))?;
-                if files.is_empty() {
-                    println!("No changed files (or git feature disabled)");
-                } else {
-                    println!("{} changed files:", files.len());
-                    for file in files {
-                        println!("  {file}");
-                    }
-                }
-            }
-            _ => return Err("usage: git blame|is-clean|diff".to_string()),
-        },
+        }
         "skills" => match tail.first().map(String::as_str) {
             Some("list") => {
                 println!("Bundled skills");
@@ -1446,6 +1875,40 @@ fn external_format(tail: &[String]) -> Result<String, String> {
             "usage: Invalid value for '--format': '{value}' is not one of 'text', 'json'."
         ))
     }
+}
+
+fn git_write_text(value: &Value) -> String {
+    let action = value.get("action").and_then(Value::as_str).unwrap_or("git");
+    let state = if value
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "dry-run"
+    } else {
+        "done"
+    };
+    let mut lines = vec![format!("{action}: {state}")];
+    for key in [
+        "branch", "name", "id", "commit", "tree", "ref", "backup", "path",
+    ] {
+        if let Some(field) = value.get(key)
+            && !field.is_null()
+            && field.as_str() != Some("")
+        {
+            let rendered = field
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| field.to_string());
+            lines.push(format!("  {key}: {rendered}"));
+        }
+    }
+    if let Some(message) = value.get("message").and_then(Value::as_str)
+        && !message.is_empty()
+    {
+        lines.push(format!("  message: {message}"));
+    }
+    lines.join("\n")
 }
 
 fn finish_edit(outcome: &Value, format: &str) -> Result<(), Failure> {
@@ -2151,21 +2614,6 @@ pub fn run(args: Vec<String>) -> Result<(), Failure> {
             emit(&Value::Array(rows.clone()), &cli.format, |_| {
                 render::rows(&rows)
             })?;
-        }
-        Command::ReingestMergedCommits {
-            repo,
-            branch,
-            dry_run,
-            store,
-        } => {
-            ensure_loaded(&project)?;
-            let result = port::reingest_merged_commits(
-                repo.to_string_lossy().to_string(),
-                branch,
-                dry_run,
-                store.map(|p| p.to_string_lossy().to_string()),
-            )?;
-            emit(&result, &cli.format, render::json_text)?;
         }
         Command::ComputeEmbeddings {
             model,

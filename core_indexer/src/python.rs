@@ -36,14 +36,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(git_head, m)?)?;
     m.add_function(wrap_pyfunction!(git_workdir_changes, m)?)?;
     m.add_function(wrap_pyfunction!(git_blob_text, m)?)?;
-    m.add_function(wrap_pyfunction!(git_marks, m)?)?;
-    m.add_function(wrap_pyfunction!(record_git_marks, m)?)?;
-    {
-        use crate::ffi_git::{git_blame, git_changed_files, git_worktree_clean};
-        m.add_function(wrap_pyfunction!(git_worktree_clean, m)?)?;
-        m.add_function(wrap_pyfunction!(git_blame, m)?)?;
-        m.add_function(wrap_pyfunction!(git_changed_files, m)?)?;
-    }
+    crate::ffi_git::register(m)?;
     m.add_function(wrap_pyfunction!(plan_body_replacement, m)?)?;
     m.add_function(wrap_pyfunction!(plan_signature_update, m)?)?;
     m.add_function(wrap_pyfunction!(plan_rename, m)?)?;
@@ -58,7 +51,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lookup_entity, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_timestamp, m)?)?;
     m.add_function(wrap_pyfunction!(branch_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(record_branch_addresses, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_entity_at, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_entities_at, m)?)?;
     m.add_function(wrap_pyfunction!(blob_stats, m)?)?;
@@ -74,14 +66,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(content_hashes_at, m)?)?;
     m.add_function(wrap_pyfunction!(visible_module_concept_ids, m)?)?;
     m.add_function(wrap_pyfunction!(visible_all_concept_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(branches, m)?)?;
     m.add_function(wrap_pyfunction!(list_branches, m)?)?;
     m.add_function(wrap_pyfunction!(fork_branch, m)?)?;
     m.add_function(wrap_pyfunction!(write_branch_content, m)?)?;
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
     m.add_function(wrap_pyfunction!(changes_between_git, m)?)?;
     m.add_function(wrap_pyfunction!(rename_chain, m)?)?;
-    m.add_function(wrap_pyfunction!(reingest_merged_commits, m)?)?;
     m.add_function(wrap_pyfunction!(annotate, m)?)?;
     m.add_function(wrap_pyfunction!(comment, m)?)?;
     m.add_function(wrap_pyfunction!(revise_annotation, m)?)?;
@@ -810,8 +800,8 @@ fn apply_mutation(plan_json: &str) -> PyResult<PyObject> {
     })
 }
 
-/// Convert a JSON value into Python objects for the mutation result dict.
-fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
+/// Convert a JSON value into Python objects for the bindings.
+pub(crate) fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
     use pyo3::types::{PyBool, PyList};
     match value {
         serde_json::Value::Null => Ok(py.None()),
@@ -941,11 +931,7 @@ fn entities_at(
     strict: bool,
     at: Option<&str>,
     valid: bool,
-) -> PyResult<(
-    Vec<Option<PyObject>>,
-    bool,
-    crate::graph::ingest::ResolvedRead,
-)> {
+) -> PyResult<(Vec<Option<PyObject>>, bool, crate::graph::ResolvedRead)> {
     let ts = if at.is_none() {
         normalize_timestamp(timestamp)?
     } else {
@@ -984,7 +970,7 @@ fn entities_at(
             .collect()
     };
     let entities = entity_dicts(&projection.graph);
-    let resolved = crate::graph::ingest::ResolvedRead {
+    let resolved = crate::graph::ResolvedRead {
         fold_ts: read.fold_ts.clone(),
         basis: read.basis,
         sha: read.sha.clone(),
@@ -1160,7 +1146,7 @@ fn source_refs_at_inner(
 ) -> PyResult<(
     HashMap<String, crate::storage::SourceRef>,
     bool,
-    crate::graph::ingest::ResolvedRead,
+    crate::graph::ResolvedRead,
 )> {
     let ts = if at.is_none() {
         normalize_timestamp(timestamp)?
@@ -1182,7 +1168,7 @@ fn source_refs_at_inner(
     let refs = py.allow_threads(|| {
         crate::git_graph::source_refs_for_projection(&root, &projection, entity_ids)
     });
-    let resolved = crate::graph::ingest::ResolvedRead {
+    let resolved = crate::graph::ResolvedRead {
         fold_ts: read.fold_ts.clone(),
         basis: read.basis,
         sha: read.sha.clone(),
@@ -1324,13 +1310,6 @@ fn list_branches(repo: &str) -> PyResult<Vec<String>> {
     })
 }
 
-/// Legacy ledger lineages (removed Phase 3).
-#[pyfunction]
-#[pyo3(signature = ())]
-fn branches(_py: Python<'_>) -> PyResult<PyObject> {
-    Err(ledger_removed("branches"))
-}
-
 /// Legacy ledger fork (removed Phase 3).
 #[pyfunction]
 #[pyo3(signature = (name, from_branch = "main"))]
@@ -1379,42 +1358,23 @@ fn canonical_id(entity_id: &str) -> String {
     canonical_lookup_id(entity_id)
 }
 
-/// Every branch name the repository offers, with the one fact selection
-/// needs (P5b.6, D-6 c): `{name, tip, merged}`, local and remote-tracking,
-/// sorted. `merged` means the tip already lies on the trunk's first-parent
-/// chain, so the name is an address, not a lineage. Internal: the
-/// migration's selection, and the fixture tests that pin it. A repo that
-/// will not open or a missing trunk ref is a `ValueError`.
+/// Every branch name the repository offers, with ahead/behind, fork point,
+/// parent drift and merge state, local and remote-tracking, sorted.
 #[pyfunction]
 #[pyo3(signature = (repo, parent_ref = "main"))]
 fn branch_plan(py: Python<'_>, repo: &str, parent_ref: &str) -> PyResult<PyObject> {
-    let entries = crate::fs::git::branch_plan(repo, parent_ref).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("branch plan failed: {e:?}"))
-    })?;
-    let out = PyList::empty(py);
-    for entry in entries {
-        let d = PyDict::new(py);
-        d.set_item("name", entry.name)?;
-        d.set_item("tip", entry.tip)?;
-        d.set_item("merged", entry.merged)?;
-        out.append(d)?;
-    }
-    Ok(out.into())
+    let rows = crate::api::branch_plan(repo, parent_ref)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
 }
 
-/// HEAD's branch and commit (P5d slice B): `{branch, sha, detached}`.
+/// HEAD's branch and commit: `{branch, sha, detached, unborn, head_ref}`.
 /// `branch` is `None` on a detached HEAD or an unborn repository; `sha` is
 /// `None` only when nothing is committed. Read-only; no checkout.
 #[pyfunction]
 fn git_head(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
-    let head = crate::fs::git::head_info(repo)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("git head failed: {e:?}")))?;
-    let detached = head.branch.is_none() && head.sha.is_some();
-    let d = PyDict::new(py);
-    d.set_item("branch", head.branch)?;
-    d.set_item("sha", head.sha)?;
-    d.set_item("detached", detached)?;
-    Ok(d.into())
+    let head = crate::api::git_head(repo).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    json_to_py(py, &head)
 }
 
 /// The indexable paths where the working tree differs from `sha`'s tree
@@ -1448,96 +1408,6 @@ fn git_blob_text(repo: &str, sha: &str, path: &str) -> PyResult<String> {
     String::from_utf8(bytes).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!("{path} at {sha} is not UTF-8"))
     })
-}
-
-/// Sync marks compatibility surface (Macrame store removed Phase 3).
-#[pyfunction]
-fn git_marks(py: Python<'_>, store_path: &str) -> PyResult<PyObject> {
-    let _ = store_path;
-    let d = PyDict::new(py);
-    d.set_item("checkout", py.None())?;
-    d.set_item("head", py.None())?;
-    d.set_item("dirty", "{}")?;
-    Ok(d.into())
-}
-
-/// Write sync marks compatibility no-op.
-#[pyfunction]
-#[pyo3(signature = (store_path, checkout, head, dirty))]
-fn record_git_marks(
-    store_path: &str,
-    checkout: Option<&str>,
-    head: Option<&str>,
-    dirty: &str,
-) -> PyResult<()> {
-    let _ = (store_path, checkout, head, dirty);
-    Ok(())
-}
-
-/// Branch address compatibility no-op.
-#[pyfunction]
-fn record_branch_addresses(store_path: &str, entries: Vec<(String, String)>) -> PyResult<usize> {
-    let _ = (store_path, entries);
-    Ok(0)
-}
-
-/// The K8 heal (Amendment 2 §10 item 4): re-ingest the trunk's merge
-/// commits whose files the original trunk walk skipped hollow, adopting
-/// the entity concepts at the merge commits' own stamps. No MCP tool: a
-/// long, writing, migration-grade op an agent must not call without
-/// knowing that (the H-13 shape — the wrapper docstring carries the same
-/// warning). Refusals (store missing, wrong store mode, non-trunk
-/// branch) are `ValueError`; infrastructure failures are
-/// `RuntimeError`; the report is the same `IngestReport` JSON the walk
-/// returns (adoptions = healed files; `files_failed` carries the
-/// `gone-by-head`, `no-mint` and flush-error audits). The healed set's
-/// shape is scoped: every chain commit walks and a healed file's own
-/// re-asserts land at their commits, but edges between a healed entity
-/// and entities of files outside the heal set are not written (the
-/// own-files projection cannot see the other side) — a healed file's
-/// link to an unchanged trunk file arrives the next time that file's own
-/// ingest re-asserts it.
-#[pyfunction]
-#[pyo3(signature = (store_path, repo, branch = "main", dry_run = false))]
-fn reingest_merged_commits(
-    py: Python<'_>,
-    store_path: &str,
-    repo: &str,
-    branch: &str,
-    dry_run: bool,
-) -> PyResult<String> {
-    use crate::graph::ingest::IngestError;
-    let report = py
-        .allow_threads(|| {
-            crate::graph::ingest::reingest_merged_commits(store_path, repo, branch, dry_run)
-        })
-        .map_err(|e| {
-            let msg = e.to_string();
-            let user_error = match &e {
-                IngestError::Git(ge) => {
-                    matches!(
-                        ge,
-                        crate::fs::git::GitError::UnknownBranch(_)
-                            | crate::fs::git::GitError::UnknownRevision(_)
-                            | crate::fs::git::GitError::NotAncestor(_)
-                            | crate::fs::git::GitError::NoCommonHistory { .. }
-                            | crate::fs::git::GitError::PathNotFound { .. }
-                    )
-                }
-                IngestError::IndexNowRefused { .. } | IngestError::TrunkBranchMismatch { .. } => {
-                    true
-                }
-                IngestError::Store(_) => false,
-                _ => false,
-            };
-            if user_error {
-                pyo3::exceptions::PyValueError::new_err(msg)
-            } else {
-                pyo3::exceptions::PyRuntimeError::new_err(msg)
-            }
-        })?;
-    serde_json::to_string(&report)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("report JSON: {e}")))
 }
 
 /// Mint `annotation:{about}:{n}` with a linted body through OKFgraph.

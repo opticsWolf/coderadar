@@ -1020,13 +1020,156 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
                 .ok_or_else(|| "ContentUnavailable: no source for that entity".to_string())
         }
         "coderadar_history_of" => crate::port::history_of(a.str("file"), None),
-        "coderadar_branches" => crate::port::branches(None).map(Value::Array),
-        "coderadar_reingest_merged_commits" => crate::port::reingest_merged_commits(
-            a.str("repo"),
-            a.str("branch"),
-            a.bool("dry_run"),
-            a.opt_str("store_path"),
-        ),
+        "coderadar_branches" => api_project()
+            .branches(crate::api::GitBranchesParams {
+                parent_ref: a.opt_str("parent_ref"),
+            })
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_head" => api_project()
+            .head(crate::api::GitHeadParams {})
+            .map(Value::from),
+        "coderadar_git_status" => api_project()
+            .git_status(crate::api::GitStatusParams {})
+            .map(Value::from),
+        "coderadar_git_is_clean" => {
+            let root = served_root().to_string_lossy().into_owned();
+            core_indexer::api::git_worktree_clean(&root).map(Value::Bool)
+        }
+        "coderadar_git_blame" => api_project()
+            .blame(crate::api::GitBlameParams {
+                file: a.str("file"),
+            })
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_diff" => api_project()
+            .diff(crate::api::GitDiffParams {
+                old: a.opt_str("old"),
+                new: a.opt_str("new"),
+            })
+            .map(Value::from),
+        "coderadar_git_branches" => api_project()
+            .branches(crate::api::GitBranchesParams {
+                parent_ref: a.opt_str("parent_ref"),
+            })
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_tags" => api_project()
+            .git_tags(crate::api::GitListParams {})
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_tag_create" => api_project()
+            .git_tag_create(crate::api::GitTagCreateParams {
+                name: a.str("name"),
+                target: a.opt_str("target"),
+                message: a.opt_str("message"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_tag_delete" => api_project()
+            .git_tag_delete(crate::api::GitNamedDeleteParams {
+                name: a.str("name"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_branch_create" => api_project()
+            .git_branch_create(crate::api::GitBranchCreateParams {
+                name: a.str("name"),
+                start_point: a.opt_str("start_point"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_branch_rename" => api_project()
+            .git_branch_rename(crate::api::GitBranchRenameParams {
+                old: a.str("old"),
+                new: a.str("new"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_branch_delete" => api_project()
+            .git_branch_delete(crate::api::GitBranchDeleteParams {
+                name: a.str("name"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_marks" => api_project()
+            .git_marks(crate::api::GitListParams {})
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_mark_create" => api_project()
+            .git_mark_create(crate::api::GitMarkCreateParams {
+                name: a.str("name"),
+                target: a.opt_str("target"),
+                message: a.opt_str("message"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_mark_resolve" => api_project()
+            .git_mark_resolve(crate::api::GitNamedParams {
+                name: a.str("name"),
+            })
+            .map(Value::from),
+        "coderadar_git_mark_delete" => api_project()
+            .git_mark_delete(crate::api::GitNamedDeleteParams {
+                name: a.str("name"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_checkpoints" => api_project()
+            .git_checkpoints(crate::api::GitListParams {})
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_checkpoint_create" => api_project()
+            .git_checkpoint_create(crate::api::GitCheckpointCreateParams {
+                id: a.opt_str("id"),
+                message: a.opt_str("message"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_checkpoint_delete" => api_project()
+            .git_checkpoint_delete(crate::api::GitCheckpointDeleteParams {
+                id: a.str("id"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_checkpoint_prune" => api_project()
+            .git_checkpoint_prune(crate::api::GitCheckpointPruneParams {
+                keep: a.i64("keep").max(0) as usize,
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_commit" => api_project()
+            .git_commit(crate::api::GitCommitParams {
+                message: a.str("message"),
+                paths: a.strings("paths"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_switch" => api_project()
+            .git_switch(crate::api::GitSwitchParams {
+                branch: a.str("branch"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_merge" => api_project()
+            .git_merge(crate::api::GitMergeParams {
+                target: a.str("target"),
+                message: a.opt_str("message"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_reset_soft" => api_project()
+            .git_reset_soft(crate::api::GitResetSoftParams {
+                target: a.str("target"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_init" => api_project()
+            .git_init(crate::api::GitInitParams {
+                path: a.opt_str("path"),
+                default_branch: a.opt_str("default_branch"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
         "coderadar_lsp_status" => Ok(core_indexer::api::lsp_status()),
         "coderadar_lsp_definition" => {
             let root = crate::state::root()

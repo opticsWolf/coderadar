@@ -193,6 +193,168 @@ class CodeGraph:
     ) -> Any:
         return _native.changes_between(t1, t2, scope, branch, valid=valid)
 
+    # Git reads (pure gix)
+    def head(self, repo: str | None = None) -> Any:
+        return _native.head(repo or self._root())
+
+    def is_clean(self, repo: str | None = None) -> Any:
+        return _native.is_clean(repo or self._root())
+
+    def blame(self, file: str, repo: str | None = None) -> Any:
+        return _native.blame(file, repo or self._root())
+
+    def diff(
+        self,
+        repo: str | None = None,
+        old: str | None = None,
+        new: str | None = None,
+    ) -> Any:
+        return _native.diff(repo or self._root(), old, new)
+
+    def branches(
+        self,
+        repo: str | None = None,
+        parent_ref: str | None = None,
+    ) -> Any:
+        return _native.branches(repo or self._root(), parent_ref)
+
+    def git_status(self, repo: str | None = None) -> Any:
+        return _native.git_status(repo or self._root())
+
+    def git_init(
+        self,
+        path: str | None = None,
+        default_branch: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.git_init(path or self._root(), default_branch, dry_run)
+
+    def branch_create(
+        self,
+        name: str,
+        repo: str | None = None,
+        start_point: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.branch_create(
+            name, repo or self._root(), start_point, force, dry_run
+        )
+
+    def branch_rename(
+        self,
+        old: str,
+        new: str,
+        repo: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.branch_rename(old, new, repo or self._root(), force, dry_run)
+
+    def branch_delete(
+        self,
+        name: str,
+        repo: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.branch_delete(name, repo or self._root(), force, dry_run)
+
+    def tag_list(self, repo: str | None = None) -> Any:
+        return _native.tag_list(repo or self._root())
+
+    def tag_create(
+        self,
+        name: str,
+        repo: str | None = None,
+        target: str | None = None,
+        message: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.tag_create(
+            name, repo or self._root(), target, message, force, dry_run
+        )
+
+    def tag_delete(
+        self, name: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.tag_delete(name, repo or self._root(), dry_run)
+
+    def mark_list(self, repo: str | None = None) -> Any:
+        return _native.mark_list(repo or self._root())
+
+    def mark_resolve(self, name: str, repo: str | None = None) -> Any:
+        return _native.mark_resolve(name, repo or self._root())
+
+    def mark_create(
+        self,
+        name: str,
+        repo: str | None = None,
+        target: str | None = None,
+        message: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.mark_create(
+            name, repo or self._root(), target, message, force, dry_run
+        )
+
+    def mark_delete(
+        self, name: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.mark_delete(name, repo or self._root(), dry_run)
+
+    def checkpoint_create(
+        self,
+        repo: str | None = None,
+        id: str | None = None,
+        message: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.checkpoint_create(repo or self._root(), id, message, dry_run)
+
+    def checkpoint_list(self, repo: str | None = None) -> Any:
+        return _native.checkpoint_list(repo or self._root())
+
+    def checkpoint_delete(
+        self, id: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.checkpoint_delete(id, repo or self._root(), dry_run)
+
+    def checkpoint_prune(
+        self, repo: str | None = None, keep: int = 5, dry_run: bool = False
+    ) -> Any:
+        return _native.checkpoint_prune(repo or self._root(), keep, dry_run)
+
+    def commit(
+        self,
+        message: str,
+        repo: str | None = None,
+        paths: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.commit(message, repo or self._root(), paths, dry_run)
+
+    def switch(
+        self, branch: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.switch(branch, repo or self._root(), dry_run)
+
+    def merge(
+        self,
+        target: str,
+        repo: str | None = None,
+        message: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.merge(target, repo or self._root(), message, dry_run)
+
+    def reset_soft(
+        self, target: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.reset_soft(target, repo or self._root(), dry_run)
+
     # Annotations / comments
     def annotate(self, about: str, body: str) -> Any:
         return _native.annotate(about, body)
@@ -305,15 +467,6 @@ class CodeGraph:
             kwargs.get("catch_up", True),
             kwargs.get("source", "watch"),
         )
-
-    def reingest_merged_commits(
-        self,
-        repo: str,
-        branch: str = "main",
-        dry_run: bool = True,
-        store_path: str | None = None,
-    ) -> Any:
-        return _native.reingest_merged_commits(repo, branch, dry_run, store_path)
 
     # Facade state and renderer-shaped APIs with op-shaped Rust wrappers
     def stats(self) -> Any:
@@ -753,13 +906,13 @@ class GitWatcher:
 
     def poll_once(self) -> Any:
         try:
-            head = _native.git_head(self._repo)
+            head = _native.head(self._repo)
             if head == self._head:
                 return None
             self._head = head
             if not self._catch_up:
                 return None
-            report = _native.sync_git_op(
+            report = _native.sync_git(
                 self._repo,
                 self._store_path,
                 "main",
@@ -776,7 +929,7 @@ class GitWatcher:
     def start(self) -> "GitWatcher":
         if self._thread is not None:
             return self
-        self._head = _native.git_head(self._repo)
+        self._head = _native.head(self._repo)
 
         def loop() -> None:
             while not self._stop.wait(self._poll_ms / 1000.0):
