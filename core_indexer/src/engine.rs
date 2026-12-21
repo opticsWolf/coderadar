@@ -741,6 +741,7 @@ impl Engine {
             .graph
             .set_embeddings_bulk(entries.clone())
             .map_err(|error| error.to_string())?;
+        let post_snap = state.graph.snapshot();
         self.publish_locked(writer.as_ref());
         let persist_entries: Vec<(String, String)> = entries
             .iter()
@@ -752,7 +753,7 @@ impl Engine {
             &self.root,
             &model,
             &persist_entries,
-            &snap,
+            &post_snap,
         )?;
         let persisted = persisted_value
             .get("persisted")
