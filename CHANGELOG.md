@@ -4,6 +4,54 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.20.0 (2026-12-21) — Issue & PR Intelligence: offline PR briefs, policy gates and issue drafts
+
+Adds offline, forge-agnostic PR and issue workflows built from the code graph
+and pure-`gix` history. No GitHub/GitLab tokens or network clients live in
+CodeRadar; `gh`/`glab` posting stays an outer pipe.
+
+- **Semantic PR brief (`pr brief` / `coderadar_pr_brief`).** Diffs graph
+  states from the merge-base to `HEAD` or the dirty worktree (`--worktree`).
+  Classifies added/modified/renamed/deleted entities, flags public-surface
+  signature/removal changes, ranks blast radius by fan-in (LSP `1.0` vs
+  heuristic `0.5`), and reports new cross-module edges, new file cycles,
+  confidence drops and newly unresolved calls. Reviewer suggestions combine
+  entity-span blame with rename-aware path history (30-day half-life, bots
+  excluded unless requested, emails only with `--include-emails`).
+- **Pre-PR policy gate (`pr check` / `coderadar_pr_check`).** Evaluates
+  `[pr.check]` from `.coderadar.toml`: `max_new_unresolved` (default `0`),
+  `allow_public_breaks` (`false`), `blast_radius_warn_threshold` (`5.0`; `0`
+  disables), `forbid_new_cycles` (`true`), and `mode = "warn" | "fail"`
+  (default `"warn"`). Findings carry rule, severity, `file:line:col`, entity
+  id and related ids; `--strict` or `mode = "fail"` exits `1` in the CLI.
+- **Symbol-anchored issue drafts (`issue draft` / `coderadar_issue_draft`).**
+  Anchors to canonical ids, unique names, `file:line[:col]`, paths or
+  Python/JS/TS/Rust/Go/C/C++/Java stack frames (`--trace`, file or `-` stdin).
+  Returns depth-bounded callers/callees with provenance, rename-aware churn,
+  exact entity-span ownership, a pure environment/LSP-config snapshot,
+  related files, optional policy finding and compact Markdown. Missing
+  targets raise `NotFound`; no symbol is fabricated.
+- **Findings-to-issue export (`issue from-diff`).** Converts each `pr check`
+  finding into an `IssueDraft` with `policy_finding`, explicit
+  `drafts_total`/`truncated` metadata (`--max-drafts`), and honest empty-target
+  drafts for removed/deleted entities.
+- **Uniform surfaces and contracts.** All four results share
+  `schema_version = 1`, deterministic ordering and explicit truncation
+  counters, rendered consistently by typed Rust `Project`, CLI, MCP and
+  Python (`ops`, `CodeGraph` and the Rust facade). MCP gains
+  `coderadar_pr_brief`, `coderadar_pr_check` and `coderadar_issue_draft`
+  (83 tools total: 33 shared + 50 Rust-only helpers).
+- **Docs and CI.** New `docs/CI.md` with a reusable GitHub Actions gate +
+  sticky PR brief comment recipe and a GitLab example; updated README,
+  architecture, quick reference, install, library, JSON schema and bundled
+  CLI/MCP skills.
+- **Verification.** Golden fixtures for all four contracts; core workflow
+  tests, `rust/coderadar/tests/workflow_api.rs`, and
+  `tests/test_workflow_intelligence.py` covering Python ops/facade, Rust CLI,
+  reference Click CLI, MCP tools, truncation/compact mode, config modes and
+  exit codes. Full workspace tests, clippy, ruff, CLI parity, MCP conformance,
+  import surface, cutover verify and the full pytest suite pass.
+
 ## 0.19.0 (2026-12-21) — One engine per Project: per-root instances, generation publication, typed cutover
 
 Closes the multi-project gap planned in `docs/plan-multi-project-engine.md`

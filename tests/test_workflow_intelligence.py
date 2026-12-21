@@ -444,7 +444,6 @@ print(json.dumps({"schema": brief["schema_version"], "status": check["status"]})
 
 def test_reference_click_cli_pr_and_issue(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from click.testing import CliRunner
-
     from coderadar import _core
     from coderadar.cli import main
 
