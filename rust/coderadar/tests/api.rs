@@ -905,3 +905,32 @@ fn project_lsp_methods_own_pool_and_shutdown_on_drop() {
     assert_process_gone(pid);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn project_lsp_status_reports_resolved_compile_database() {
+    let root = fresh_root("project-lsp-compile-db");
+    std::fs::create_dir_all(root.join("build")).expect("build dir");
+    write(&root.join("main.c"), "int main(void) { return 0; }\n");
+    write(&root.join("build/compile_commands.json"), "[]\n");
+    write(
+        &root.join(".coderadar.toml"),
+        "[resolution.lsp]\nenabled = false\nservers = { c = \"clangd\", cpp = \"clangd\" }\n",
+    );
+    let project = Project::open(&root, ProjectConfig::default()).expect("open project");
+    let status = project
+        .lsp_status(LspStatusParams::default())
+        .expect("lsp status");
+    assert_eq!(status["enabled"], false, "{status:?}");
+    assert_eq!(status["compile_database"]["source"], "build", "{status:?}");
+    assert!(
+        std::path::Path::new(
+            status["compile_database"]["path"]
+                .as_str()
+                .expect("compile database path")
+        )
+        .ends_with(std::path::Path::new("build").join("compile_commands.json")),
+        "{status:?}"
+    );
+    drop(project);
+    let _ = std::fs::remove_dir_all(root);
+}

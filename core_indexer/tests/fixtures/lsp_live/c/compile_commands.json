@@ -1,0 +1,17 @@
+[
+  {
+    "directory": "__WORKSPACE__",
+    "file": "__WORKSPACE__/main.c",
+    "arguments": ["clang", "-std=c11", "-I__WORKSPACE__", "-c", "__WORKSPACE__/main.c"]
+  },
+  {
+    "directory": "__WORKSPACE__",
+    "file": "__WORKSPACE__/math.c",
+    "arguments": ["clang", "-std=c11", "-I__WORKSPACE__", "-c", "__WORKSPACE__/math.c"]
+  },
+  {
+    "directory": "__WORKSPACE__",
+    "file": "__WORKSPACE__/shared.h",
+    "arguments": ["clang", "-x", "c", "-std=c11", "-I__WORKSPACE__", "-c", "__WORKSPACE__/shared.h"]
+  }
+]

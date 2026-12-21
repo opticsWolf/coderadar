@@ -99,6 +99,8 @@ class TestConfigLoading:
         assert cfg.servers["python"] == "pyright-langserver --stdio"
         assert cfg.servers["typescript"] == "typescript-language-server --stdio"
         assert cfg.servers["rust"] == "rust-analyzer"
+        assert cfg.servers["c"] == "clangd"
+        assert cfg.servers["cpp"] == "clangd"
 
     def test_embedding_config_dimensions(self):
         """Embedding config pins Gemma-2 512d, the one model both paths load.

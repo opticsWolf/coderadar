@@ -707,6 +707,7 @@ impl Pools {
         let Some(route) = resolve_route(cfg, language, path) else {
             return Ok(None);
         };
+        let command = effective_server_command(&route, workspace);
         // A zero timeout would make every request fail immediately rather than
         // block forever, so keep it at one millisecond.
         let timeout = Duration::from_millis(cfg.timeout_ms.max(1));
@@ -729,7 +730,7 @@ impl Pools {
             line,
             column,
             hash,
-            route.command,
+            command,
             route.language_id
         );
         let now = Instant::now();
@@ -737,7 +738,7 @@ impl Pools {
             return Ok(Some(value));
         }
         self.evict_idle(Duration::from_secs(cfg.idle_timeout_s));
-        let slot = self.server_for(&route.command, workspace, timeout)?;
+        let slot = self.server_for(&command, workspace, timeout)?;
         slot.touch();
         let mut server = lock_unpoisoned(&slot.server);
         // A freshly spawned server may answer null while it is still loading
@@ -827,8 +828,9 @@ impl Pools {
         let Some(route) = resolve_route(cfg, "", path) else {
             return;
         };
+        let command = effective_server_command(&route, workspace);
         let workspace_key = crate::engine::root_key(workspace);
-        let key = format!("{workspace_key}\n{}", route.command);
+        let key = format!("{workspace_key}\n{command}");
         let slot = {
             let servers = lock_unpoisoned(&self.servers);
             servers.get(&key).cloned()
@@ -966,7 +968,7 @@ impl LspContext {
 
     /// Report the configured LSP surface without starting a server.
     pub fn status(&self) -> Value {
-        status_for(&self.config)
+        status_for(&self.config, &self.root)
     }
 
     /// Ask this context's own pool for a definition.
@@ -1031,6 +1033,204 @@ fn content_hash(text: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Split a configured command line enough to inspect flags without invoking
+/// a shell. Quotes group spaces and may appear inside a token.
+fn command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in command.chars() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                has_token = true;
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    has_token = true;
+                } else if ch.is_whitespace() {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_clangd_command(command: &str) -> bool {
+    let Some(program) = command_tokens(command).into_iter().next() else {
+        return false;
+    };
+    let name = Path::new(&program)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.strip_suffix(".exe").unwrap_or(&name) == "clangd"
+}
+
+fn clangd_compile_commands_dir(command: &str) -> Option<String> {
+    let tokens = command_tokens(command);
+    let mut tokens = tokens.iter().skip(1);
+    while let Some(token) = tokens.next() {
+        if let Some(value) = token.strip_prefix("--compile-commands-dir=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        } else if token == "--compile-commands-dir" {
+            let value = tokens.next()?.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompileDatabase {
+    path: PathBuf,
+    directory: PathBuf,
+    source: &'static str,
+}
+
+fn absolute_from_workspace(workspace: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    crate::fs::strip_verbatim_prefix(joined)
+}
+
+fn compile_database_in(directory: &Path, source: &'static str) -> Option<CompileDatabase> {
+    let path = directory.join("compile_commands.json");
+    path.is_file().then(|| CompileDatabase {
+        path,
+        directory: directory.to_path_buf(),
+        source,
+    })
+}
+
+/// Resolve `compile_commands.json` in the documented deterministic order:
+/// explicit `--compile-commands-dir`, workspace root, `build/`, `out/`, then
+/// the most recently modified file under `cmake-build-*` (path order breaks
+/// equal mtimes).
+fn find_compile_database(
+    workspace: &Path,
+    clangd_command: Option<&str>,
+) -> Result<CompileDatabase, String> {
+    if let Some(configured) = clangd_command.and_then(clangd_compile_commands_dir) {
+        let directory = absolute_from_workspace(workspace, Path::new(&configured));
+        let path = directory.join("compile_commands.json");
+        if path.is_file() {
+            return Ok(CompileDatabase {
+                path,
+                directory,
+                source: "explicit",
+            });
+        }
+        return Err(format!(
+            "configured --compile-commands-dir has no compile_commands.json at {}",
+            path.display()
+        ));
+    }
+    for (relative, source) in [("", "workspace"), ("build", "build"), ("out", "out")] {
+        let directory = if relative.is_empty() {
+            workspace.to_path_buf()
+        } else {
+            workspace.join(relative)
+        };
+        let directory = crate::fs::strip_verbatim_prefix(directory);
+        if let Some(database) = compile_database_in(&directory, source) {
+            return Ok(database);
+        }
+    }
+    let mut cmake_candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(workspace) {
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("cmake-build-") {
+                continue;
+            }
+            let directory = crate::fs::strip_verbatim_prefix(entry.path());
+            let path = directory.join("compile_commands.json");
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = metadata
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            cmake_candidates.push((modified, path, directory));
+        }
+    }
+    cmake_candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.to_string_lossy().cmp(&right.1.to_string_lossy()))
+    });
+    if let Some((_, path, directory)) = cmake_candidates.into_iter().next() {
+        return Ok(CompileDatabase {
+            path,
+            directory,
+            source: "cmake-build",
+        });
+    }
+    Err(
+        "no compile_commands.json found in workspace root, build/, out/ or cmake-build-*"
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn quote_command_argument(value: &str) -> String {
+    format!("\"{value}\"")
+}
+
+#[cfg(not(windows))]
+fn quote_command_argument(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Append the auto-discovered compile database for clangd unless the user
+/// already passed `--compile-commands-dir`. Other servers stay untouched.
+fn effective_server_command(route: &LspRoute, workspace: &Path) -> String {
+    if !is_clangd_command(&route.command) || clangd_compile_commands_dir(&route.command).is_some() {
+        return route.command.clone();
+    }
+    let Ok(database) = find_compile_database(workspace, None) else {
+        return route.command.clone();
+    };
+    format!(
+        "{} --compile-commands-dir={}",
+        route.command,
+        quote_command_argument(&database.directory.to_string_lossy())
+    )
 }
 
 fn is_script_language_id(language_id: &str) -> bool {
@@ -1123,7 +1323,7 @@ fn config() -> crate::graph::LSPConfig {
     crate::active_config().resolution.lsp.clone()
 }
 
-fn status_for(cfg: &crate::graph::LSPConfig) -> Value {
+fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
     let languages: Vec<Value> = cfg
         .servers
         .iter()
@@ -1135,19 +1335,40 @@ fn status_for(cfg: &crate::graph::LSPConfig) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut status = json!({
         "enabled": cfg.enabled,
         "result_ttl_s": cfg.result_ttl_s,
         "idle_timeout_s": cfg.idle_timeout_s,
         "timeout_ms": cfg.timeout_ms,
         "override_threshold": cfg.override_threshold,
         "languages": languages,
-    })
+    });
+    if let Some(command) = cfg
+        .servers
+        .values()
+        .find(|command| is_clangd_command(command))
+    {
+        let compile_database = match find_compile_database(workspace, Some(command)) {
+            Ok(database) => json!({
+                "path": database.path.display().to_string(),
+                "directory": database.directory.display().to_string(),
+                "source": database.source,
+            }),
+            Err(warning) => json!({
+                "path": Value::Null,
+                "directory": Value::Null,
+                "source": Value::Null,
+                "warning": warning,
+            }),
+        };
+        status["compile_database"] = compile_database;
+    }
+    status
 }
 
 /// The configured LSP surface, without starting any server.
 pub fn status() -> Value {
-    status_for(&config())
+    status_for(&config(), &crate::indexed_root())
 }
 
 /// Whether a confidence is low enough to consult LSP for an explicit config.
@@ -1289,7 +1510,7 @@ pub fn definition(
 /// Parse the CLI `lsp` surface in the engine so the app stays thin.
 pub fn cli(args: &[String], workspace: &std::path::Path) -> Result<Value, String> {
     match args.first().map(String::as_str) {
-        Some("status") => Ok(status()),
+        Some("status") => Ok(status_for(&config(), workspace)),
         Some("definition") if args.len() >= 5 => {
             let line = args[3]
                 .parse::<u32>()
@@ -1555,6 +1776,229 @@ mod tests {
             Some("typescript-language-server --stdio")
         );
         assert_eq!(command("go"), Some("gopls"));
+        assert_eq!(command("c"), Some("clangd"));
+        assert_eq!(command("cpp"), Some("clangd"));
+        assert!(value.get("compile_database").is_some());
+    }
+
+    #[test]
+    fn command_helpers_recognize_clangd_and_explicit_compile_dir() {
+        assert!(is_clangd_command("clangd"));
+        assert!(is_clangd_command("\"/opt/LLVM/bin/clangd\" --stdio"));
+        assert!(is_clangd_command("/opt/llvm/bin/clangd.exe --stdio"));
+        assert!(!is_clangd_command("rust-analyzer"));
+        assert!(!is_clangd_command("my-clangd"));
+        assert_eq!(
+            clangd_compile_commands_dir("clangd --compile-commands-dir \"build dir\""),
+            Some("build dir".to_string())
+        );
+        assert_eq!(
+            clangd_compile_commands_dir("clangd --compile-commands-dir=build"),
+            Some("build".to_string())
+        );
+        assert_eq!(clangd_compile_commands_dir("clangd --stdio"), None);
+    }
+
+    #[test]
+    fn compile_database_discovery_uses_deterministic_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let write_db = |relative: &str| {
+            let path = workspace.join(relative).join("compile_commands.json");
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("db dir");
+            std::fs::write(&path, "[]").expect("compile database");
+            path
+        };
+        let set_modified = |path: &std::path::Path, seconds: u64| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open db");
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .expect("set mtime");
+        };
+
+        let missing = find_compile_database(&workspace, None).expect_err("no database yet");
+        assert!(missing.contains("no compile_commands.json"), "{missing}");
+
+        let root = write_db("");
+        let build = write_db("build");
+        let out = write_db("out");
+        assert_eq!(
+            find_compile_database(&workspace, None).expect("root").path,
+            root
+        );
+        std::fs::remove_file(&root).expect("remove root db");
+        assert_eq!(
+            find_compile_database(&workspace, None).expect("build").path,
+            build
+        );
+        std::fs::remove_file(&build).expect("remove build db");
+        assert_eq!(
+            find_compile_database(&workspace, None).expect("out").path,
+            out
+        );
+        std::fs::remove_file(&out).expect("remove out db");
+
+        let alpha = write_db("cmake-build-alpha");
+        let zeta = write_db("cmake-build-zeta");
+        set_modified(&alpha, 100);
+        set_modified(&zeta, 200);
+        let recent = find_compile_database(&workspace, None).expect("cmake recent");
+        assert_eq!(recent.source, "cmake-build");
+        assert_eq!(recent.path, zeta);
+        set_modified(&alpha, 300);
+        assert_eq!(
+            find_compile_database(&workspace, None)
+                .expect("cmake newest")
+                .path,
+            alpha
+        );
+        set_modified(&alpha, 400);
+        set_modified(&zeta, 400);
+        assert_eq!(
+            find_compile_database(&workspace, None)
+                .expect("cmake tie")
+                .path,
+            alpha
+        );
+
+        let explicit = write_db("custom");
+        let resolved =
+            find_compile_database(&workspace, Some("clangd --compile-commands-dir=custom"))
+                .expect("explicit database");
+        assert_eq!(resolved.source, "explicit");
+        assert_eq!(resolved.path, explicit);
+        let separate =
+            find_compile_database(&workspace, Some("clangd --compile-commands-dir \"custom\""))
+                .expect("separate flag database");
+        assert_eq!(separate.path, explicit);
+        let missing_explicit =
+            find_compile_database(&workspace, Some("clangd --compile-commands-dir=missing"))
+                .expect_err("missing explicit database");
+        assert!(
+            missing_explicit.contains("configured --compile-commands-dir"),
+            "{missing_explicit}"
+        );
+    }
+
+    #[test]
+    fn lsp_status_reports_compile_database_or_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("build")).expect("build dir");
+        std::fs::write(workspace.join("build/compile_commands.json"), "[]")
+            .expect("compile database");
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert("c".to_string(), "clangd".to_string());
+        servers.insert("cpp".to_string(), "clangd".to_string());
+        let mut cfg = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 300,
+            idle_timeout_s: 600,
+            timeout_ms: 5000,
+            override_threshold: 0.90,
+            servers,
+        };
+
+        let status = status_for(&cfg, &workspace);
+        assert_eq!(status["compile_database"]["source"], "build");
+        assert!(Path::new(
+            status["compile_database"]["path"]
+                .as_str()
+                .expect("database path")
+        )
+        .ends_with(Path::new("build").join("compile_commands.json")));
+        assert!(status["compile_database"].get("warning").is_none());
+
+        std::fs::remove_file(workspace.join("build/compile_commands.json"))
+            .expect("remove database");
+        let warning = status_for(&cfg, &workspace);
+        assert_eq!(warning["compile_database"]["path"], Value::Null);
+        assert_eq!(warning["compile_database"]["source"], Value::Null);
+        assert!(warning["compile_database"]["warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("no compile_commands.json")));
+
+        std::fs::create_dir_all(workspace.join("out")).expect("out dir");
+        std::fs::write(workspace.join("out/compile_commands.json"), "[]").expect("out database");
+        cfg.servers.insert(
+            "c".to_string(),
+            "clangd --compile-commands-dir=out".to_string(),
+        );
+        cfg.servers.insert(
+            "cpp".to_string(),
+            "clangd --compile-commands-dir=out".to_string(),
+        );
+        let explicit = status_for(&cfg, &workspace);
+        assert_eq!(explicit["compile_database"]["source"], "explicit");
+        assert!(Path::new(
+            explicit["compile_database"]["path"]
+                .as_str()
+                .expect("explicit database path")
+        )
+        .ends_with(Path::new("out").join("compile_commands.json")));
+
+        cfg.servers.clear();
+        cfg.servers.insert(
+            "python".to_string(),
+            "pyright-langserver --stdio".to_string(),
+        );
+        assert!(status_for(&cfg, &workspace)
+            .get("compile_database")
+            .is_none());
+    }
+
+    #[test]
+    fn clangd_command_appends_discovered_compile_database_only_when_needed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("build")).expect("build dir");
+        std::fs::write(workspace.join("build/compile_commands.json"), "[]")
+            .expect("compile database");
+        let route = LspRoute {
+            config_key: "c".to_string(),
+            command: "clangd --background-index".to_string(),
+            language_id: "c".to_string(),
+        };
+        let command = effective_server_command(&route, &workspace);
+        assert!(
+            command.starts_with("clangd --background-index --compile-commands-dir="),
+            "{command}"
+        );
+        assert!(
+            command.contains(&workspace.join("build").to_string_lossy().to_string()),
+            "{command}"
+        );
+
+        let explicit = LspRoute {
+            config_key: "cpp".to_string(),
+            command: "clangd --compile-commands-dir=custom".to_string(),
+            language_id: "cpp".to_string(),
+        };
+        assert_eq!(
+            effective_server_command(&explicit, &workspace),
+            explicit.command
+        );
+        let python = LspRoute {
+            config_key: "python".to_string(),
+            command: "pyright-langserver --stdio".to_string(),
+            language_id: "python".to_string(),
+        };
+        assert_eq!(
+            effective_server_command(&python, &workspace),
+            python.command
+        );
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).expect("empty workspace");
+        let plain = LspRoute {
+            config_key: "c".to_string(),
+            command: "clangd".to_string(),
+            language_id: "c".to_string(),
+        };
+        assert_eq!(effective_server_command(&plain, &empty), "clangd");
     }
 
     #[test]
@@ -2237,6 +2681,60 @@ mod tests {
                 "javascriptreact"
             ]
         );
+        assert_eq!(methods(&entries, "textDocument/definition").len(), 4);
+    }
+
+    #[test]
+    fn shared_command_serves_c_cpp_and_headers_with_distinct_language_ids() {
+        let fixture = FakeFixture::new("location");
+        for (file, text) in [
+            ("main.c", "int main(void) { return 0; }\n"),
+            ("main.cpp", "int main() { return 0; }\n"),
+            ("shared.h", "int value;\n"),
+        ] {
+            std::fs::write(fixture.workspace.join(file), text).expect("c fixture");
+        }
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert("c".to_string(), fixture.command());
+        servers.insert("cpp".to_string(), fixture.command());
+        let cfg = crate::graph::LSPConfig {
+            enabled: true,
+            result_ttl_s: 0,
+            idle_timeout_s: 60,
+            timeout_ms: 2000,
+            override_threshold: 0.90,
+            servers,
+        };
+        let pools = Pools::default();
+        for (language, file) in [
+            ("", "main.c"),
+            ("", "main.cpp"),
+            ("", "shared.h"),
+            ("c", "shared.h"),
+        ] {
+            pools
+                .definition(&cfg, language, &fixture.workspace, Path::new(file), 0, 0)
+                .unwrap_or_else(|error| panic!("{language} {file}: {error}"))
+                .unwrap_or_else(|| panic!("{language} {file} returned no location"));
+        }
+        let entries = wait_for_log(&fixture.log, "four c/c++ definitions", |entries| {
+            methods(entries, "textDocument/definition").len() == 4
+        });
+        assert_eq!(
+            started_pids(&entries).len(),
+            1,
+            "clangd command must share one server process for C and C++"
+        );
+        let language_ids: Vec<&str> = methods(&entries, "textDocument/didOpen")
+            .iter()
+            .filter_map(|message| message["params"]["textDocument"]["languageId"].as_str())
+            .collect();
+        assert_eq!(
+            language_ids,
+            vec!["c", "cpp", "cpp", "c"],
+            "default header falls back to cpp; explicit c hint reopens it as c"
+        );
+        assert_eq!(methods(&entries, "textDocument/didClose").len(), 1);
         assert_eq!(methods(&entries, "textDocument/definition").len(), 4);
     }
 

@@ -46,11 +46,73 @@ fn copy_tree(source: &Path, target: &Path) {
     }
 }
 
-fn temp_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
+fn temp_fixture_at(name: &str, folder: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let workspace = dir.path().join(name);
+    let workspace = dir.path().join(folder);
     copy_tree(&fixture_dir(name), &workspace);
     (dir, workspace)
+}
+
+fn temp_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
+    temp_fixture_at(name, name)
+}
+
+fn clangd_pids_for(workspace: &Path) -> Vec<u32> {
+    let path = workspace.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let escaped = path.replace('\'', "''");
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='clangd.exe'\" | Where-Object {{ $_.CommandLine -like '*{escaped}*' }} | ForEach-Object {{ $_.ProcessId }}"
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let output = Command::new("ps").args(["-eo", "pid=,args="]).output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains("clangd") && line.contains(path.as_ref()))
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
+            .collect()
+    }
+}
+
+fn wait_for_clangd_pids(workspace: &Path, expect_running: bool) -> Vec<u32> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let pids = clangd_pids_for(workspace);
+        if pids.is_empty() != expect_running {
+            return pids;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for clangd workspace {:?} running={expect_running}; pids={pids:?}",
+                workspace
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn materialize_compile_database(workspace: &Path) {
+    let path = workspace.join("compile_commands.json");
+    let template = std::fs::read_to_string(&path).expect("read compile database template");
+    let root = workspace.to_string_lossy().replace('\\', "/");
+    std::fs::write(&path, template.replace("__WORKSPACE__", &root))
+        .expect("materialize compile database");
 }
 
 fn executable_available(binary: &str) -> bool {
@@ -162,8 +224,8 @@ fn position_in_file(workspace: &Path, file: &str, needle: &str, offset: u32) -> 
     (line, column)
 }
 
-fn definition(language: &str, workspace: &Path, file: &str, needle: &str) -> Value {
-    let (line, column) = position_in_file(workspace, file, needle, 1);
+fn definition_at(language: &str, workspace: &Path, file: &str, needle: &str, offset: u32) -> Value {
+    let (line, column) = position_in_file(workspace, file, needle, offset);
     let workspace = workspace.to_string_lossy();
     let value = core_indexer::api::lsp_definition(language, workspace.as_ref(), file, line, column)
         .unwrap_or_else(|error| panic!("live LSP {language} definition failed: {error}"));
@@ -172,6 +234,48 @@ fn definition(language: &str, workspace: &Path, file: &str, needle: &str) -> Val
     };
     eprintln!("LIVE LSP {language} definition result: {value}");
     value
+}
+
+fn definition(language: &str, workspace: &Path, file: &str, needle: &str) -> Value {
+    definition_at(language, workspace, file, needle, 1)
+}
+
+fn assert_edge_override(
+    workspace: &Path,
+    language: &str,
+    file: &str,
+    needle: &str,
+    expected_suffixes: &[&str],
+) {
+    let (line, column) = position_in_file(workspace, file, needle, 1);
+    let overridden = core_indexer::api::lsp_override_edges(
+        &workspace.to_string_lossy(),
+        &json!([{
+            "language": language,
+            "file": file,
+            "line": line,
+            "column": column,
+            "confidence": 0.5,
+            "target_id": "old",
+            "method": "name",
+        }]),
+    )
+    .unwrap_or_else(|error| panic!("live {language} edge override failed: {error}"));
+    assert_eq!(overridden["checked"], 1, "{overridden}");
+    assert_eq!(overridden["applied"], 1, "{overridden}");
+    assert_eq!(overridden["edges"][0]["method"], "lsp", "{overridden}");
+    assert_eq!(overridden["edges"][0]["provenance"], "lsp", "{overridden}");
+    assert_eq!(overridden["edges"][0]["confidence"], 1.0, "{overridden}");
+    let target_id = overridden["edges"][0]["target_id"]
+        .as_str()
+        .expect("override target id")
+        .replace('\\', "/");
+    assert!(
+        expected_suffixes
+            .iter()
+            .any(|suffix| target_id.contains(suffix)),
+        "override target {target_id:?} should match one of {expected_suffixes:?}"
+    );
 }
 
 fn assert_targets(location: &Value, suffixes: &[&str], label: &str) {
@@ -183,6 +287,32 @@ fn assert_targets(location: &Value, suffixes: &[&str], label: &str) {
         suffixes.iter().any(|suffix| uri.ends_with(suffix)),
         "live LSP {label} returned {uri:?}, expected one of {suffixes:?}"
     );
+}
+
+fn definition_matching(
+    language: &str,
+    workspace: &Path,
+    file: &str,
+    needle: &str,
+    suffixes: &[&str],
+    label: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let location = definition(language, workspace, file, needle);
+        let uri = location
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if suffixes.iter().any(|suffix| uri.ends_with(suffix)) {
+            return location;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live LSP {label} stayed at {uri:?}, expected one of {suffixes:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn live_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -318,10 +448,33 @@ fn live_c_definition() {
     };
     report_version("c", "clangd", &["--version"]);
     eprintln!("LIVE LSP c command: {command}");
-    configure(json!({"c": command}));
-    let (_dir, workspace) = temp_fixture("c");
+    configure(json!({"c": command.clone(), "cpp": command}));
+    let (_dir, workspace) = temp_fixture_at("c", "c space café");
+    materialize_compile_database(&workspace);
     let location = definition("c", &workspace, "main.c", "add(");
     assert_targets(&location, &["math.c", "math.h"], "c");
+    assert_edge_override(&workspace, "c", "main.c", "add(", &["/math.c#", "/math.h#"]);
+
+    // compile_commands.json compiles shared.h as C (`-x c`), which wins over
+    // the default cpp languageId fallback for a header file.
+    let header = definition_at("", &workspace, "shared.h", "return shared_mode(", 8);
+    assert_eq!(
+        header["range"]["start"]["line"], 8,
+        "compile database should select the C branch: {header}"
+    );
+    let from_declaration = definition_matching(
+        "c",
+        &workspace,
+        "math.h",
+        "add(",
+        &["math.c"],
+        "c header declaration to definition",
+    );
+    assert_targets(
+        &from_declaration,
+        &["math.c"],
+        "c header declaration to definition",
+    );
 }
 
 #[test]
@@ -339,4 +492,78 @@ fn live_cpp_definition() {
     let (_dir, workspace) = temp_fixture("cpp");
     let location = definition("cpp", &workspace, "main.cpp", "add(");
     assert_targets(&location, &["math.cpp", "math.hpp"], "cpp");
+    assert_edge_override(
+        &workspace,
+        "cpp",
+        "main.cpp",
+        "add(",
+        &["/math.cpp#", "/math.hpp#"],
+    );
+}
+
+#[test]
+fn live_shared_header_compile_flags_and_no_database_fallback() {
+    let Some(_guard) = live_guard() else {
+        return;
+    };
+    let Some(command) = server_command("CODERADAR_LIVE_LSP_C_COMMAND", "clangd") else {
+        eprintln!("SKIP live shared-header LSP: clangd is not on PATH");
+        return;
+    };
+    eprintln!("LIVE LSP shared-header clangd command: {command}");
+
+    // No compile_commands.json and no compile_flags.txt: clangd's generic
+    // header fallback parses the C++ branch.
+    configure(json!({"cpp": command.clone()}));
+    let (_dir_cpp, workspace_cpp) = temp_fixture("header");
+    let cpp_header = definition_at("", &workspace_cpp, "shared.h", "return shared_mode(", 8);
+    assert_eq!(
+        cpp_header["range"]["start"]["line"], 4,
+        "no-DB cpp fallback should select the C++ branch: {cpp_header}"
+    );
+
+    // compile_flags.txt is enough to select the C branch without a compile
+    // database; the configured cpp key still carries the fallback languageId.
+    configure(json!({"c": command.clone(), "cpp": command}));
+    let (_dir_flags, workspace_flags) = temp_fixture("header_flags");
+    let c_flags_header = definition_at("", &workspace_flags, "shared.h", "return shared_mode(", 8);
+    assert_eq!(
+        c_flags_header["range"]["start"]["line"], 8,
+        "compile_flags -x c should select the C branch: {c_flags_header}"
+    );
+}
+
+#[test]
+fn live_clangd_context_shutdown_cleans_up_process() {
+    let Some(_guard) = live_guard() else {
+        return;
+    };
+    let Some(command) = server_command("CODERADAR_LIVE_LSP_C_COMMAND", "clangd") else {
+        eprintln!("SKIP live clangd cleanup: clangd is not on PATH");
+        return;
+    };
+    let (_dir, workspace) = temp_fixture_at("c", "c cleanup café");
+    materialize_compile_database(&workspace);
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert("c".to_string(), command.clone());
+    servers.insert("cpp".to_string(), command);
+    let cfg = core_indexer::graph::LSPConfig {
+        enabled: true,
+        result_ttl_s: 0,
+        idle_timeout_s: 60,
+        timeout_ms: 5000,
+        override_threshold: 0.90,
+        servers,
+    };
+    let context = core_indexer::lsp::LspContext::new(&workspace, cfg);
+    let (line, column) = position_in_file(&workspace, "main.c", "add(", 1);
+    let location = context
+        .definition("c", Path::new("main.c"), line, column)
+        .expect("clangd definition")
+        .expect("clangd location");
+    assert_targets(&location, &["math.c", "math.h"], "clangd cleanup");
+    let pids = wait_for_clangd_pids(&workspace, true);
+    assert!(!pids.is_empty());
+    context.shutdown();
+    wait_for_clangd_pids(&workspace, false);
 }

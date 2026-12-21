@@ -129,13 +129,13 @@ tested matrix (`core_indexer/src/lsp.rs`, `core_indexer/tests/live_lsp.rs`):
 | Pyright language server | 1.1.414 | `python` → `pyright-langserver --stdio` |
 | rust-analyzer | 1.100.0 | `rust` → `rust-analyzer` |
 | TypeScript Language Server + TypeScript | 6.1.0 + 6.0.3 | `typescript` → `typescript-language-server --stdio` |
-| `clangd` | pending Phase 3 | `c` / `cpp` (no built-in default yet) |
+| `clangd` | 22.1.1 | `c` / `cpp` → `clangd` |
 | `gopls` | built-in default, not in the live matrix | `go` → `gopls` |
 
 `servers = { ... }` in `.coderadar.toml` replaces the built-in default map, so
 `coderadar lsp status` shows only the configured keys when a project config
 sets `servers`. With no project override, `coderadar lsp status` lists
-`python`, `rust`, `typescript` and `go`.
+`c`, `cpp`, `go`, `python`, `rust` and `typescript`.
 
 ### TypeScript / JavaScript prerequisites
 
@@ -163,7 +163,48 @@ the workspace root; for monorepos open the root that owns the relevant
 `tsconfig`/project references, or open a package directory separately if it
 needs its own server root.
 
-On Windows the command is run through `cmd.exe /D /S /C` because Rust's
+### C / C++ prerequisites and compile databases
+
+`c` and `cpp` both default to `clangd` and share one server process because
+the pool is keyed by `(workspace, resolved command)`. Verified with
+`clangd` 22.1.1 (installed on the live CI matrix with
+`python -m pip install clangd==22.1.1`):
+
+```bash
+python -m pip install clangd==22.1.1
+clangd --version
+coderadar lsp status --format json
+```
+
+CodeRadar resolves a `compile_commands.json` in this deterministic order:
+
+1. an explicit `--compile-commands-dir` argument in the configured `clangd`
+   command (for example `c = "clangd --compile-commands-dir=build"`),
+2. workspace root,
+3. `build/`,
+4. `out/`,
+5. the most recently modified `cmake-build-*/compile_commands.json`
+   (lexicographic path order breaks equal mtimes).
+
+When auto-discovered, the resolved directory is appended to the `clangd`
+command as `--compile-commands-dir=<dir>` so `build/`, `out/` and
+`cmake-build-*` databases are actually used. `lsp status` includes a
+`compile_database` object with `path`, `directory`, `source`
+(`explicit`/`workspace`/`build`/`out`/`cmake-build`) or a `warning` when none
+is found. Without a compile database, `clangd` still reads a nearby
+`compile_flags.txt` (for example `-std=c11`, `-I.`, or `-x` / `c` to force C
+headers) or falls back to its defaults.
+
+The live fixtures cover C and C++ cross-file definitions, low-confidence
+edge overrides, a C++ method call, `compile_commands.json` and
+`compile_flags.txt`, spaced/UTF-8 workspace paths, clangd cold startup within
+the default 5000 ms timeout/retry budget, and process-tree shutdown on context
+drop. `.h` headers route to the `cpp` config key/languageId by default and to
+`c` when overridden; `clangd`'s compile database or `compile_flags.txt`
+remains the authority for whether a shared header is parsed as C or C++
+(generic fallback without flags parses headers as C++).
+
+On Windows commands are run through `cmd.exe /D /S /C` because Rust's
 `Command` cannot execute npm's `.cmd` shims directly. A hung server is killed
 with its process tree (`taskkill /T /F`), bounded by
 `[resolution.lsp].timeout_ms`. Other servers configured with commands under

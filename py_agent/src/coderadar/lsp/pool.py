@@ -55,6 +55,8 @@ class LSPPool:
             "typescript": "typescript-language-server --stdio",
             "rust": "rust-analyzer",
             "go": "gopls",
+            "c": "clangd",
+            "cpp": "clangd",
         }
 
         self._servers: dict[str, ManagedServer] = {}

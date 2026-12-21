@@ -131,6 +131,8 @@ impl Default for LSPConfig {
         );
         servers.insert("rust".into(), "rust-analyzer".into());
         servers.insert("go".into(), "gopls".into());
+        servers.insert("c".into(), "clangd".into());
+        servers.insert("cpp".into(), "clangd".into());
         Self {
             enabled: false,
             result_ttl_s: 300,

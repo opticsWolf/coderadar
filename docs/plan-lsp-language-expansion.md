@@ -1,7 +1,7 @@
 # Plan — LSP language expansion (TypeScript, C/C++)
 
-Status: reviewed; decisions resolved. Phases 0–2 are implemented on branch
-`dev_lsp` (base v0.19.0 `88df2e7`); Phases 3–5 are pending (Phase 5 adds the
+Status: reviewed; decisions resolved. Phases 0–3 are implemented on branch
+`dev_lsp` (base v0.19.0 `88df2e7`); Phases 4–5 are pending (Phase 5 adds the
 declarative LSP plugin registry).
 
 ## 1. What exists today
@@ -29,7 +29,7 @@ Built-in default commands are:
 | `rust` | `rust-analyzer` | rust-analyzer 1.100.0 |
 | `typescript` | `typescript-language-server --stdio` | verified in Phase 2: `typescript-language-server` 6.1.0 + TypeScript 6.0.3 |
 | `go` | `gopls` | built-in default and status/routing only; not live-verified |
-| `c`, `cpp` | **absent** | — |
+| `c`, `cpp` | `clangd` | verified in Phase 3: `clangd` 22.1.1 |
 
 `coderadar lsp status` reports the configured `servers` map (including `go`
 when defaults are in effect). A project `[resolution.lsp].servers` table
@@ -257,6 +257,20 @@ installed on the local verification machine.
 
 ### Phase 3 — C/C++ support
 
+Implemented: added built-in `c = "clangd"` and `cpp = "clangd"` defaults (one
+shared command-keyed process); deterministic compile-database discovery
+(explicit `--compile-commands-dir` in the clangd command → workspace root →
+`build/` → `out/` → newest `cmake-build-*/compile_commands.json` with path
+tie-break) with auto-appended `--compile-commands-dir` for clangd and
+`compile_database` path/source/warning reporting in `lsp status` (including
+typed `Project`); fixtures cover C and C++ cross-file definitions, method
+calls, low-confidence edge overrides, `compile_commands.json` and
+`compile_flags.txt`, shared `.h` compile-DB/flags/no-DB behavior, spaced UTF-8
+paths and process-tree shutdown; documented clangd 22.1.1 prerequisites,
+compile DB/flags and `.h` authority in `docs/INSTALL.md`; live workflow pins
+`clangd==22.1.1`. `clangd` cold startup and cross-file background-index
+definition fit the default 5000 ms timeout/retry budget in the live fixture.
+
 1. Add default config keys:
    `c = "clangd"`, `cpp = "clangd"` (shared process via command-keyed pool).
 2. Compile-database discovery: auto-discover standard/common layouts
@@ -383,8 +397,9 @@ hardcoded `match` arms.
 | Rust | rust-analyzer 1.100.0 | Cargo fixture definition | low-confidence call → LSP target | fake-server tests | nightly + pre-release |
 | TypeScript | `typescript-language-server` 6.1.0 + TypeScript 6.0.3 (Node.js 22.22.2+) | `.ts`, `.tsx`, `.js`, `.jsx` definitions, mixed JS/TS and explicit `javascript` override | low-confidence call → LSP target | fake-server tests (incl. provisional import retry) | nightly + pre-release |
 | Go | `gopls` (built-in default only; not live-verified) | status lists `go` unless project `servers` overrides; routing unit test | — | routing/status tests | not scheduled |
-| C | clangd (record exact version) | `compile_flags.txt`/`compile_commands.json` fixture | call → definition | fake-server tests | nightly + pre-release |
-| C++ | clangd (shared with C) | class method/header fixture | call → definition | fake-server tests | nightly + pre-release |
+| C | clangd 22.1.1 | `compile_commands.json` C fixture + override | call → definition | fake-server tests | nightly + pre-release |
+| C++ | clangd 22.1.1 (shared with C) | class method + `compile_flags.txt` fixture | call → definition | fake-server tests | nightly + pre-release |
+| Shared `.h` | clangd 22.1.1 | compile DB / compile flags / no-DB branch selection; no-DB route fallback in fake tests | — | routing/languageId tests | nightly + pre-release |
 
 Plugin registry acceptance (Phase 5): a Zig-like plugin added through
 `.coderadar.toml` or `lsp.d/*.toml` routes definitions and appears in
@@ -463,3 +478,9 @@ Exit criteria:
   return the import binding in the source file before tsserver finishes
   loading. The client recognizes that same-file import result during initial
   warming and retries within the existing timeout budget (fake-server tested).
+- **clangd header authority:** `.h` routing still uses the `cpp` config
+  key/languageId by default and `c` when overridden, but `clangd` 22.1.1's
+  generic header fallback parses `.h` as C++ even when `languageId` is `c`.
+  Compile commands (`-x c` in `compile_commands.json`) and `compile_flags.txt`
+  are the parse-language authority; CodeRadar's own header route/languageId
+  fallback remains covered by deterministic fake-server and routing tests.

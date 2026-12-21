@@ -37,16 +37,19 @@ jobs:
 
       - name: Install language servers (ubuntu)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clangd
+          python -m pip install clangd==22.1.1
+          echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
           rustup component add rust-analyzer
 
       - name: Install language servers (windows)
         if: runner.os == 'Windows'
+        shell: bash
         run: |
-          choco install llvm --no-progress -y
+          python -m pip install clangd==22.1.1
+          echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
           rustup component add rust-analyzer
 
