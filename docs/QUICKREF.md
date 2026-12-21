@@ -1,6 +1,6 @@
 # CodeRadar Quick Reference
 
-> v0.18.0 · Full design: `ARCHITECTURE.md` · Agent skills:
+> v0.19.0 · Full design: `ARCHITECTURE.md` · Agent skills:
 > `coderadar/skills/coderadar-{mcp,cli}/SKILL.md` (bundled; install with
 > `coderadar skills install`) · Query language:
 > `coderadar docs query-language` (generated — read it, don't guess fields).
@@ -128,7 +128,7 @@ could not use — a silent setting is a bug, report it.
 ## Version notes
 
 +0.0.1 per feature (`pyproject` + workspace `Cargo.toml`, one bump commit).
-Specs, tests, dep patches: no bump. Current: **0.18.0**. OKFgraph bridge target:
+Specs, tests, dep patches: no bump. Current: **0.19.0**. OKFgraph bridge target:
 **0.20.0** (schema v12). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.

@@ -204,7 +204,7 @@ jobs:
             the primary product install.
 
             Verify with `SHA256SUMS.txt`, then `coderadar --version`
-            (expected: `coderadar 0.18.0 (spec v3.6)`).
+            (expected: `coderadar 0.19.0 (spec v3.6)`).
 
             The Python wheel is now the Rust-backed shim (`coderadar._native`);
             it is for callers that need `import coderadar`, not the CLI.

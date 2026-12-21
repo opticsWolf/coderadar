@@ -87,11 +87,93 @@ Reticule owns a registry shared by its RPC and node handlers, plus the ten-minut
 
 ## Memory and eviction sizing
 
-On this checkout, neither `D:/User/Documents/Rust/coderadar/.coderadar/cache/graph.bin` nor `D:/User/Documents/Python/Weave/.coderadar/cache/graph.bin` exists. Read-only `coderadar status --format json` reported `loaded: false` and `store: null` for both. CodeRadar's checkout has a legacy `.coderadar/store/coderadar.db` of 152,743,936 bytes (146 MiB), which the Phase 3 runtime does not open as the graph. That size cannot be used as a resident-memory estimate. No index was created for this investigation.
+On the base checkout, neither `D:/User/Documents/Rust/coderadar/.coderadar/cache/graph.bin` nor `D:/User/Documents/Python/Weave/.coderadar/cache/graph.bin` existed. Read-only `coderadar status --format json` reported `loaded: false` and `store: null` for both. CodeRadar's checkout has a legacy `.coderadar/store/coderadar.db` of 152,743,936 bytes (146 MiB), which the Phase 3 runtime does not open as the graph. That size cannot be used as a resident-memory estimate.
 
-`graph.bin` serializes per-file fragments and synthetic entries in postcard (`core_indexer/src/cache.rs:110–145,270–287`). The live graph additionally assembles maps, copied keys and resolved relations, and the cache can include historical fragments absent from the live worktree. There is no reliable conversion multiplier. For planning, a 50,000-entity and 150,000-edge project at illustrative allowances of 1 KiB/entity and 200 B/edge across indexes is about **77 MiB for graph data**, before BM25, import/resolution structures, Git blobs, vectors, pending writes, allocator overhead or subprocesses. These are sizing assumptions, not measurements of either repo. Twenty thousand 512-dimensional vectors alone add about 39 MiB as f32 or 78 MiB as f64. Reindex peak also includes the old graph plus build scratch, and a long read can pin the old generation after publish. Duration and count of old generations matter alongside the number of loaded roots.
+`graph.bin` serializes per-file fragments and synthetic entries in postcard (`core_indexer/src/cache.rs:110–145,270–287`). The live graph additionally assembles maps, copied keys and resolved relations, and the cache can include historical fragments absent from the live worktree. There is no reliable conversion multiplier.
 
-Start with §10.2's ten-minute idle default. Before choosing a resident-byte cap, index both repos in designated scratch/worktrees and record cache bytes, graph/entity/edge counts and isolated process RSS/private bytes at baseline, after open, after representative queries, during reindex and after dropping each root. Measure with embeddings off, local vectors on and remote vectors enabled separately. Attribute LSP and OKF child RSS separately. Track retained snapshots, cache/queue bytes and reload latency. Use those observations to justify any size-based eviction in addition to the idle timer.
+### Measured on 0.19.0 (2026-12-21)
+
+Measured in isolated processes on Windows with a debug probe built against
+`coderadar` (`--no-default-features --features embed`), from `git archive HEAD`
+scratch copies of this repo (`a627db3`/`205ec93`) and Weave (`1ca87bb`);
+neither original checkout was indexed and the scratch copies were removed
+after the run. Each process opened the coderadar root first, then the Weave
+root, ran representative reads (`search`, `query` over all functions,
+`explore`, `get-smells`, `dead-code`, `find-clones`), reindexed root A while
+root B stayed resident, dropped B then A, and measured a warm reopen. Config
+overrides disabled `[resolution.lsp]`; the local run used
+`CODERADAR_DETERMINISTIC_EMBEDDINGS=1` and `[embedding] store = "local"`; the
+remote run set `[embedding] store = "okfgraph"` and `[okfgraph] enabled = true`
+without starting an `okf serve` owner. "RSS" is working set and "private" is
+private commit (`PagefileUsage`) from `GetProcessMemoryInfo`; MiB = 1,048,576
+bytes.
+
+| Root | Files | Modules | Classes | Functions | Imports | Constants | Entities (sum) | Call edges | `graph.bin` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| coderadar scratch | 448 | 448 | 859 | 6,179 | 3,058 | 479 | 11,023 | 13,619 | 12,142,347 B (11.6 MiB) |
+| Weave scratch | 285 | 285 | 1,019 | 6,536 | 2,575 | 104 | 10,519 | 14,628 | 15,465,506 B (14.8 MiB) |
+
+Process memory (MiB, one process holding both roots):
+
+| Mode / stage | coderadar RSS / private | both loaded RSS / private | Peak during A reindex RSS / private | after drop A RSS / private |
+|---|---:|---:|---:|---:|
+| baseline before open | 9.2 / 2.4 | — | — | — |
+| off: after A open | 138.1 / 114.5 | — | — | — |
+| off: after A queries | 139.6 / 112.3 | — | — | — |
+| off: after B open | — | 252.9 / 219.0 | — | — |
+| off: after B queries | — | 263.1 / 228.8 | 310.6 / 276.6 | — |
+| off: after B drop / A drop | — | 223.0 / 194.2 | — | 90.7 / 53.5 |
+| local: after A open / embeddings / queries | 128.0 / 101.9 → 163.0 / 137.6 → 173.6 / 147.5 | — | — | — |
+| local: after B open / embeddings / queries | — | 298.4 / 266.5 → 324.4 / 296.3 → 324.4 / 300.0 | 388.8 / 358.0 | — |
+| local: after B drop / A drop | — | 213.0 / 179.4 | — | 88.6 / 49.4 |
+| remote: after A open / queries | 137.5 / 113.6 → 140.0 / 113.1 | — | — | — |
+| remote: after B open / queries | — | 256.0 / 221.5 → 277.8 / 254.7 | 312.0 / 282.0 | — |
+| remote: after B drop / A drop | — | 221.0 / 186.0 | — | 90.2 / 55.4 |
+
+- **Per-root cost.** After open, private commit was 114.5 MiB for coderadar
+  and added 111.8 MiB for Weave (218.96 MiB both loaded, or about
+  **10.4–11.1 KiB/entity** including paths, adjacency maps and resolution
+  indexes). The local run's 512-d deterministic vectors (~11,021 and ~10,519
+  rows) added ~35 MiB private per root after queries, about **3.2–3.4
+  KiB/vector** in process; the disposable JSON `vectors.bin` was 24,878,245 B
+  (23.7 MiB) and 23,758,318 B (22.7 MiB), ~2.2 KiB/row on disk. Computing the
+  vectors peaked transiently at 350.7 MiB private for A (11,023 targets,
+  1,616 ms) and 485.0 MiB for B (10,519 targets, 1,565 ms) because the batch,
+  graph clone and JSON encode coexist.
+- **Reindex overlap.** Reindexing A (3.2–3.7 s) while B stayed resident raised
+  private commit by roughly 27–58 MiB above the steady two-root process and
+  returned close to the previous level after publish (old generation plus
+  build scratch). Reads captured before publish keep their old generation by
+  design; a long read pins that generation in addition to this peak.
+- **Drop and reload.** Dropping both engines returned working set to ~90 MiB
+  and private to ~49–58 MiB, not the 2.3 MiB baseline: allocator high-water
+  and lazy process tables remain. Warm reopen of coderadar took 3.1–3.5 s and
+  ~134–136 MiB private, versus 20–24 s cold build in the debug probe (~7×
+  faster reload); old/new generation retention must therefore be counted by
+  generation, not just loaded roots.
+- **Remote vectors and children.** With remote vectors configured but no
+  owner, the client held no vector rows (private stayed at graph-only
+  levels) and `search_similar` returned the explicit `OKF_UNAVAILABLE`
+  diagnosis naming `okf serve`. LSP was disabled for these runs and no LSP
+  child existed; no OKF owner child was started, so child RSS for both is 0
+  here and belongs to their owning processes (the repository's tracked
+  `.coderadar.toml` enables `rust-analyzer`/`pyright-langserver`; count those
+  separately when a deployment enables them).
+- **Decision.** Keep §10.2's ten-minute idle eviction; these numbers do not
+  yet justify a resident-byte cap. One root of ~10–11k entities costs roughly
+  110 MiB private (plus ~35 MiB with full local vectors), so a service holding
+  a handful of roots is dominated by root count and pinned generations, not
+  cache file size. Re-measure a release build with a real local model, an OKF
+  owner and LSP children before choosing any byte budget; use the idle timer
+  and reload latency above as the first eviction policy.
+
+These are sizing observations, not a guarantee for larger repositories. The
+earlier illustrative allowance still stands for planning much larger roots: a
+50,000-entity and 150,000-edge project at 1 KiB/entity and 200 B/edge across
+indexes is about 77 MiB of graph data before BM25, import/resolution
+structures, Git blobs, vectors, pending writes, allocator overhead or
+subprocesses, and twenty thousand 512-dimensional vectors alone add about
+39 MiB as f32 or 78 MiB as f64.
 
 ## Migration and targeted tests
 

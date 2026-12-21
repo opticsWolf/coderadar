@@ -1,4 +1,4 @@
-# CodeRadar as a Rust library (0.18.0)
+# CodeRadar as a Rust library (0.19.0)
 
 `coderadar` is usable as a plain Rust crate (`coderadar::api`) without pyo3 or
 ONNX Runtime in the dependency tree.
@@ -11,13 +11,25 @@ ONNX Runtime in the dependency tree.
 | `embed` | in-process ONNX embeddings via `embroider` / `ort` | yes |
 | `cli` | the `coderadar` CLI binary (`clap`) | yes |
 | `mcp` | the MCP stdio server (`coderadar mcp serve`) | yes |
+| `watcher` | forwards `core_indexer/watcher` (notify primitives); managed per-engine watchers arrive in Weave milestone M4 | no |
 
-The default build keeps today's product: all four features on. A plugin such
-as Reticule builds the library without Python or the CLI:
+The default build keeps today's product: the four original features on. A
+plugin such as Reticule builds the library without Python or the CLI:
 
 ```bash
 cargo build -p coderadar --no-default-features --features embed
 ```
+
+The `watcher` route lets a service build opt into the notify primitives while
+staying pyo3-free:
+
+```bash
+cargo build -p coderadar --no-default-features --features embed,watcher
+```
+
+Neither build links pyo3. Managed watcher ownership, provenance retry
+destinations and leased transports are deferred to milestone M4; 0.19 exposes
+the `watcher` feature and lifecycle seam they will bind to.
 
 `core_indexer` exposes the lower-level engine features:
 `default = ["watcher", "python"]`, `python`, `watcher`, `embed`,
@@ -47,7 +59,9 @@ let report = project.update_file(UpdateFileParams {
 `ProjectConfig` has:
 
 - `config_file: Option<PathBuf>` — activate this TOML instead of
-  `<root>/.coderadar.toml` (relative paths resolve against the root).
+  `<root>/.coderadar.toml` (relative paths resolve against the root). Owned
+  engines honor the override consistently for graph build, cache fingerprint
+  and mutations; changing it invalidates that root's cache.
 - `ensure_index: bool` — build or refresh the disposable index during open
   (default `true`).
 
@@ -71,9 +85,15 @@ structs, defaults matching the MCP catalogue):
 
 Plus the two Rust structural reports: `cycles` and `coupling`.
 
-`set_project` switches the process engine (and the handle) to another root;
-`Project::open` returns a handle for a root. The CLI, MCP server and Python
-bindings are thin layers over this API.
+`Project::open` returns a handle that owns a per-project engine. Opening the
+same canonical root again with a matching effective configuration reuses the
+resident engine (including Windows `\\?\` and case aliases); a different
+effective configuration gets its own engine while still sharing that root's
+write permit. `set_project` swaps this handle's target atomically: in-flight
+operations keep their original target and generation, and a failed switch
+leaves the current target untouched. The CLI, MCP server and Python bindings
+are thin layers over this API and use an attached handle bound to the process
+default adapter.
 
 ### Mutations, session id and dry run
 
@@ -85,9 +105,29 @@ passes its conversation id); `None` keeps the process/session default.
 ### Concurrency
 
 `Project` is `Send + Sync`. It can be shared across threads (for example in an
-`Arc`): reads take the shared gate and run concurrently; mutations and
-reindexes take a per-project mutex keyed by the canonical root, so writes to
-one project are serialized while other reads keep running.
+`Arc`). Each read captures one published generation under a short publication
+lock and then runs without holding it, so reads on different roots run
+concurrently and a read on a root being reindexed keeps serving the old
+generation until the new one publishes. Writers for one canonical root —
+reindex, `update_file`, mutations, embeddings and attached front-end writes —
+serialize behind that root's write permit. Reindex builds its graph privately
+and publishes once; a failed open or rebuild keeps the previous publication.
+
+One exclusion applies to semantic search: a shared local embedding model
+still takes turns behind its inference mutex, so concurrent semantic searches
+using the same local model may serialize. Graph reads (navigation, query,
+traversal, history, analysis) remain independent; Reticule should use the
+HTTP embedding lane, or separate model sessions, for concurrent semantic
+reads.
+
+### Lifecycle seam
+
+`coderadar::lifecycle::ProjectLifecycle` is the narrow service-facing handle
+outside `coderadar::api` for services such as Reticule: `attach(&project)`,
+`probe_writer()` (non-blocking `Idle`/`Busy`/`Closed`), `quiesce()` and
+`close()`. In 0.19 `close` drains the root writer permit; managed watcher,
+provenance and LSP teardown join this seam with the M4 registry. `Project`'s
+`Drop` remains a best-effort fallback for ordinary library handles.
 
 ## External embeddings over HTTP
 

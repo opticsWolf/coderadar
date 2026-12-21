@@ -4,6 +4,59 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.19.0 (2026-12-21) — One engine per Project: per-root instances, generation publication, typed cutover
+
+Closes the multi-project gap planned in `docs/plan-multi-project-engine.md`
+(steps 1–4): one engine per `Project`, no reload when alternating roots, and a
+long read on one root never blocks a read on another root or a read during a
+same-root reindex. Public `coderadar::api` signatures, serde payloads and
+CLI/MCP/Python output are unchanged.
+
+- **Config and paths (step 1).** `config_activation` gains a pure
+  `LoadedConfig` / `load_file_config` / `load_root_config` /
+  `json_for_config` path and the cache exposes explicit-fingerprint load/write.
+  Owned handles honor `ProjectConfig::config_file` consistently for graph
+  build, cache fingerprint and mutation policy.
+- **Per-root engines and explicit read inputs (step 2).** New
+  `core_indexer::engine::{Engine, Generation}` owns a canonical root, effective
+  config/fingerprint, one published generation, a private writer graph and a
+  root-keyed write permit. Same-root opens with matching effective config
+  reuse the resident engine through a weak registry; different configs get
+  separate engines that share the root permit (Windows `\\?\`/case aliases are
+  normalized). Graph, mutation, smells, clones, scaffolding, dead-code, OKF
+  and vector/HTTP embedding paths take explicit root/config/fingerprint inputs
+  so rows, sources, edges and cache files stay local; legacy process-global
+  wrappers remain for the default adapter.
+- **Writer serialization and generation publication (step 3).** Reindex builds
+  a private graph under the root permit and publishes once; readers captured
+  earlier keep the old generation, and failed opens/rebuilds preserve it.
+  Mutations, embeddings, synthetic routes and attached front-end writes use
+  the same permit; mutation plans are per engine.
+- **Typed cutover, default sessions and lifecycle seam (step 4).**
+  `Project::open` owns an engine and typed reads capture one generation plus an
+  explicit port context; attached CLI/MCP/Python handles read the default
+  adapter. `set_project` swaps the handle target atomically without disturbing
+  in-flight reads. New `coderadar::lifecycle::ProjectLifecycle` exposes
+  `probe_writer`, `quiesce` and `close` outside `coderadar::api`.
+  `coderadar` gains a `watcher` feature forwarding `core_indexer/watcher`;
+  `--no-default-features --features embed` and `embed,watcher` remain
+  pyo3-free. Managed per-engine watchers, provenance retry ownership and the
+  leased transport/registry (steps 5–6) remain deferred to Weave milestone M4.
+- **Memory measurements.** Isolated-process measurements for this repo and
+  Weave are recorded in `docs/plan-multi-project-engine.md`: graph cache is
+  12.1 MB / 11,023 entities (coderadar) and 15.5 MB / 10,519 entities
+  (Weave), working private bytes about 114 MB and 112 MB per root after open
+  (~10.5–11 KiB/entity including indexes), and local 512-d vectors add
+  ~3.3 KiB/row (~24 MB per repo). The 10-minute idle eviction stays; no byte
+  budget is justified yet.
+- **Verification.** `rust/coderadar/tests/api.rs` race/barrier tests pass 8/8
+  (warm alternating roots without reload, cross-root and same-root read
+  progress during parked reads/reindex, old/new generation boundaries, atomic
+  switch, same-root reuse and shared write permit, Windows alias, alternate
+  config invalidation, root-local IDs/sources/edges). Targeted Rust/Python
+  tests, CLI parity, MCP conformance, import surface and cutover verify pass;
+  `cargo fmt --check` and clippy are clean.
+
 ## 0.18.0 (2026-12-20) — Rust library API, feature flags, per-project concurrency, HTTP embeddings
 
 Makes CodeRadar usable as a plain Rust library (for Reticule and other Rust
