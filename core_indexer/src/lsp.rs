@@ -613,10 +613,19 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Transport failures from a dead or broken server pipe; one respawn is safe.
+fn is_crash_error(error: &str) -> bool {
+    error.contains("closed stdout")
+        || error.contains("disconnected")
+        || error.contains("LSP read")
+        || error.contains("LSP write")
+}
+
 #[derive(Default)]
 struct Pools {
     servers: Mutex<HashMap<String, Arc<ServerSlot>>>,
     cache: Mutex<HashMap<String, (Instant, Value)>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Pools {
@@ -629,6 +638,34 @@ impl Pools {
 
     fn cache_insert(&self, cache_key: String, now: Instant, value: Value) {
         lock_unpoisoned(&self.cache).insert(cache_key, (now, value));
+    }
+
+    fn record_error(&self, error: &str) {
+        *lock_unpoisoned(&self.last_error) = Some(error.to_string());
+    }
+
+    fn clear_error(&self) {
+        *lock_unpoisoned(&self.last_error) = None;
+    }
+
+    fn last_error(&self) -> Option<String> {
+        lock_unpoisoned(&self.last_error).clone()
+    }
+
+    fn active_servers(&self) -> usize {
+        lock_unpoisoned(&self.servers).len()
+    }
+
+    fn remove_server(&self, workspace: &Path, command: &str, slot: &Arc<ServerSlot>) {
+        let workspace_key = crate::engine::root_key(workspace);
+        let key = format!("{workspace_key}\n{command}");
+        let mut servers = lock_unpoisoned(&self.servers);
+        if servers
+            .get(&key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        {
+            servers.remove(&key);
+        }
     }
 
     fn evict_idle(&self, idle: Duration) {
@@ -692,6 +729,92 @@ impl Pools {
         Ok(slot)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn request_definition_on_server(
+        server: &mut ManagedServer,
+        route: &LspRoute,
+        absolute: &Path,
+        text: &str,
+        line: u32,
+        column: u32,
+        timeout: Duration,
+        budget: Duration,
+    ) -> Result<Value, String> {
+        // A freshly spawned server may answer null while it is still loading
+        // its workspace. Only that first lookup gets the null retry budget;
+        // every later "no definition" is an answer, not a 20-second wait.
+        let warming = server.documents.is_empty();
+        let uri = file_uri(absolute);
+        server.sync_document(&uri, &route.language_id, text)?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": column },
+        });
+        // rust-analyzer loads Cargo metadata after initialize; an immediate
+        // definition can legitimately be null, an empty array, or a transient
+        // `-32801 content modified` before that work finishes. A per-request
+        // timeout can also fire while the server is busy. Retry all four
+        // until a location appears or the overall budget expires; the budget
+        // is what makes a server that never answers an error, not a hang.
+        let deadline = Instant::now() + budget;
+        let mut attempt = server.request("textDocument/definition", params.clone(), timeout);
+        let mut location = Value::Null;
+        let mut transient_error = None;
+        loop {
+            match attempt {
+                Ok(result) => {
+                    let candidate = first_location(&result);
+                    if !candidate.is_null() {
+                        // typescript-language-server answers its first
+                        // definition while tsserver is still loading the
+                        // project: the result is then the import binding in
+                        // the source file (a same-file non-null location).
+                        // Treat that as warming and retry until the project
+                        // resolves it or the retry budget expires.
+                        if warming
+                            && is_script_language_id(&route.language_id)
+                            && is_provisional_script_definition(&candidate, absolute, text)
+                        {
+                            location = candidate;
+                        } else {
+                            location = candidate;
+                            transient_error = None;
+                            break;
+                        }
+                    } else if !warming {
+                        transient_error = None;
+                        break;
+                    }
+                }
+                Err(error) if error.contains("content modified") || error.contains("timed out") => {
+                    transient_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250).min(remaining));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            attempt = server.request(
+                "textDocument/definition",
+                params.clone(),
+                timeout.min(remaining),
+            );
+        }
+        if location.is_null() {
+            if let Some(error) = transient_error {
+                server.terminate();
+                return Err(error);
+            }
+        }
+        Ok(location)
+    }
+
     fn definition(
         &self,
         cfg: &crate::graph::LSPConfig,
@@ -737,91 +860,59 @@ impl Pools {
         if let Some(value) = self.cache_get(&cache_key, cfg.result_ttl_s, now) {
             return Ok(Some(value));
         }
-        self.evict_idle(Duration::from_secs(cfg.idle_timeout_s));
-        let slot = self.server_for(&command, workspace, timeout)?;
-        slot.touch();
-        let mut server = lock_unpoisoned(&slot.server);
-        // A freshly spawned server may answer null while it is still loading
-        // its workspace. Only that first lookup gets the null retry budget;
-        // every later "no definition" is an answer, not a 20-second wait.
-        let warming = server.documents.is_empty();
-        let uri = file_uri(&absolute);
-        server.sync_document(&uri, &route.language_id, &text)?;
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": column },
-        });
-        // rust-analyzer loads Cargo metadata after initialize; an immediate
-        // definition can legitimately be null, an empty array, or a transient
-        // `-32801 content modified` before that work finishes. A per-request
-        // timeout can also fire while the server is busy. Retry all four
-        // until a location appears or the overall budget expires; the budget
-        // is what makes a server that never answers an error, not a hang.
         let budget = Duration::from_millis(cfg.timeout_ms.saturating_mul(4).max(10_000));
-        let deadline = Instant::now() + budget;
-        let mut attempt = server.request("textDocument/definition", params.clone(), timeout);
-        let mut location = Value::Null;
-        let mut transient_error = None;
-        loop {
-            match attempt {
-                Ok(result) => {
-                    let candidate = first_location(&result);
-                    if !candidate.is_null() {
-                        // typescript-language-server answers its first
-                        // definition while tsserver is still loading the
-                        // project: the result is then the import binding in
-                        // the source file (a same-file non-null location).
-                        // Treat that as warming and retry until the project
-                        // resolves it or the retry budget expires.
-                        if warming
-                            && is_script_language_id(&route.language_id)
-                            && is_provisional_script_definition(&candidate, &absolute, &text)
-                        {
-                            location = candidate;
-                        } else {
-                            location = candidate;
-                            transient_error = None;
-                            break;
-                        }
-                    } else if !warming {
-                        transient_error = None;
-                        break;
+        for attempt_index in 0..2 {
+            self.evict_idle(Duration::from_secs(cfg.idle_timeout_s));
+            let slot = match self.server_for(&command, workspace, timeout) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    self.record_error(&error);
+                    return Err(error);
+                }
+            };
+            slot.touch();
+            let result = {
+                let mut server = lock_unpoisoned(&slot.server);
+                Self::request_definition_on_server(
+                    &mut server,
+                    &route,
+                    &absolute,
+                    &text,
+                    line,
+                    column,
+                    timeout,
+                    budget,
+                )
+            };
+            match result {
+                Ok(location) => {
+                    self.clear_error();
+                    self.cache_insert(cache_key.clone(), now, location.clone());
+                    slot.touch();
+                    return Ok(if location.is_null() {
+                        None
+                    } else {
+                        Some(location)
+                    });
+                }
+                Err(error) => {
+                    self.record_error(&error);
+                    let crashed = is_crash_error(&error);
+                    let dead = {
+                        let mut server = lock_unpoisoned(&slot.server);
+                        server.child.try_wait().ok().flatten().is_some()
+                    };
+                    if crashed || dead {
+                        self.remove_server(workspace, &command, &slot);
                     }
+                    if crashed && attempt_index == 0 {
+                        continue;
+                    }
+                    return Err(error);
                 }
-                Err(error) if error.contains("content modified") || error.contains("timed out") => {
-                    transient_error = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250).min(remaining));
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            attempt = server.request(
-                "textDocument/definition",
-                params.clone(),
-                timeout.min(remaining),
-            );
-        }
-        if location.is_null() {
-            if let Some(error) = transient_error {
-                server.terminate();
-                return Err(error);
             }
         }
-        drop(server);
-        self.cache_insert(cache_key, now, location.clone());
-        slot.touch();
-        Ok(if location.is_null() {
-            None
-        } else {
-            Some(location)
-        })
+        unreachable!("definition retry loop returns on both attempts")
     }
 
     fn close_file(&self, cfg: &crate::graph::LSPConfig, workspace: &Path, path: &Path) {
@@ -968,7 +1059,12 @@ impl LspContext {
 
     /// Report the configured LSP surface without starting a server.
     pub fn status(&self) -> Value {
-        status_for(&self.config, &self.root)
+        status_with_pools(&self.config, &self.root, &self.pools)
+    }
+
+    /// Probe configured binaries/versions plus this context's pool state.
+    pub fn doctor(&self) -> Value {
+        doctor_for(&self.config, &self.root, &self.pools)
     }
 
     /// Ask this context's own pool for a definition.
@@ -1366,9 +1462,97 @@ fn status_for(cfg: &crate::graph::LSPConfig, workspace: &Path) -> Value {
     status
 }
 
+fn status_with_pools(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) -> Value {
+    let mut status = status_for(cfg, workspace);
+    status["active_servers"] = json!(pools.active_servers());
+    status["last_error"] = match pools.last_error() {
+        Some(error) => Value::String(error),
+        None => Value::Null,
+    };
+    status
+}
+
+fn executable_available(program: &str) -> bool {
+    let quoted = quote_command_argument(program);
+    let probe = if cfg!(windows) {
+        format!("where {quoted}")
+    } else {
+        format!("command -v {quoted}")
+    };
+    let mut command = shell_command(&probe);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn probe_server_version(program: &str) -> Option<String> {
+    let name = Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let version_flag = if name.strip_suffix(".exe").unwrap_or(&name) == "gopls" {
+        "version"
+    } else {
+        "--version"
+    };
+    let command_line = format!("{} {version_flag}", quote_command_argument(program));
+    let output = shell_command(&command_line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = if output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stderr)
+    } else {
+        String::from_utf8_lossy(&output.stdout)
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn doctor_for(cfg: &crate::graph::LSPConfig, workspace: &Path, pools: &Pools) -> Value {
+    let mut report = status_with_pools(cfg, workspace, pools);
+    let checks: Vec<Value> = cfg
+        .servers
+        .iter()
+        .map(|(language, command)| {
+            let program = command_tokens(command).into_iter().next();
+            let available = program.as_deref().is_some_and(executable_available);
+            let version = if available {
+                program.as_deref().and_then(probe_server_version)
+            } else {
+                None
+            };
+            json!({
+                "language": language,
+                "command": command,
+                "available": available,
+                "version": version,
+            })
+        })
+        .collect();
+    report["servers"] = Value::Array(checks);
+    report
+}
+
 /// The configured LSP surface, without starting any server.
 pub fn status() -> Value {
-    status_for(&config(), &crate::indexed_root())
+    status_with_pools(&config(), &crate::indexed_root(), pools())
+}
+
+/// Probe configured binaries/versions plus live pool state.
+pub fn doctor(workspace: &Path) -> Value {
+    doctor_for(&config(), workspace, pools())
 }
 
 /// Whether a confidence is low enough to consult LSP for an explicit config.
@@ -1510,7 +1694,8 @@ pub fn definition(
 /// Parse the CLI `lsp` surface in the engine so the app stays thin.
 pub fn cli(args: &[String], workspace: &std::path::Path) -> Result<Value, String> {
     match args.first().map(String::as_str) {
-        Some("status") => Ok(status_for(&config(), workspace)),
+        Some("status") => Ok(status_with_pools(&config(), workspace, pools())),
+        Some("doctor") => Ok(doctor(workspace)),
         Some("definition") if args.len() >= 5 => {
             let line = args[3]
                 .parse::<u32>()
@@ -1548,7 +1733,7 @@ pub fn cli(args: &[String], workspace: &std::path::Path) -> Result<Value, String
             .unwrap_or(Value::Null))
         }
         _ => Err(
-            "usage: lsp status | lsp definition LANGUAGE FILE LINE COL | lsp override LANGUAGE FILE LINE COL CONFIDENCE"
+            "usage: lsp status | lsp doctor | lsp definition LANGUAGE FILE LINE COL | lsp override LANGUAGE FILE LINE COL CONFIDENCE"
                 .to_string(),
         ),
     }
@@ -1779,6 +1964,60 @@ mod tests {
         assert_eq!(command("c"), Some("clangd"));
         assert_eq!(command("cpp"), Some("clangd"));
         assert!(value.get("compile_database").is_some());
+        assert_eq!(value["active_servers"], 0);
+        assert_eq!(value["last_error"], Value::Null);
+    }
+
+    #[test]
+    fn doctor_probes_server_versions_and_reports_pool_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "python".to_string(),
+            format!("{} --stdio", python_executable()),
+        );
+        servers.insert(
+            "missing".to_string(),
+            "definitely-missing-coderadar-lsp --stdio".to_string(),
+        );
+        let cfg = crate::graph::LSPConfig {
+            enabled: false,
+            result_ttl_s: 300,
+            idle_timeout_s: 600,
+            timeout_ms: 5000,
+            override_threshold: 0.90,
+            servers,
+        };
+        let pools = Pools::default();
+        let report = doctor_for(&cfg, &workspace, &pools);
+        assert_eq!(report["active_servers"], 0, "{report}");
+        assert_eq!(report["last_error"], Value::Null, "{report}");
+        let checks = report["servers"].as_array().expect("doctor servers");
+        let python = checks
+            .iter()
+            .find(|row| row["language"] == "python")
+            .expect("python check");
+        assert_eq!(python["available"], true, "{python}");
+        assert!(python["version"]
+            .as_str()
+            .is_some_and(|version| version.to_ascii_lowercase().contains("python")));
+        let missing = checks
+            .iter()
+            .find(|row| row["language"] == "missing")
+            .expect("missing check");
+        assert_eq!(missing["available"], false, "{missing}");
+        assert_eq!(missing["version"], Value::Null, "{missing}");
+
+        pools.record_error("boom");
+        let status = status_with_pools(&cfg, &workspace, &pools);
+        assert_eq!(status["last_error"], "boom");
+        pools.clear_error();
+        assert_eq!(
+            status_with_pools(&cfg, &workspace, &pools)["last_error"],
+            Value::Null
+        );
     }
 
     #[test]
@@ -2233,9 +2472,42 @@ mod tests {
             error.contains("closed stdout") || error.contains("disconnected"),
             "{error}"
         );
-        wait_for_log(&fixture.log, "definition before crash", |entries| {
-            methods(entries, "textDocument/definition").len() == 1
+        wait_for_log(&fixture.log, "two crashed attempts", |entries| {
+            methods(entries, "textDocument/definition").len() == 2
         });
+        assert_eq!(pools.active_servers(), 0);
+        assert!(
+            pools.last_error().is_some_and(
+                |error| error.contains("closed stdout") || error.contains("disconnected")
+            )
+        );
+    }
+
+    #[test]
+    fn crash_once_respawns_and_returns_definition() {
+        let fixture = FakeFixture::new("crash-once");
+        let pools = Pools::default();
+        let cfg = fixture.config(300, 60, 2000);
+        let result = pools
+            .definition(
+                &cfg,
+                "python",
+                &fixture.workspace,
+                Path::new("main.py"),
+                0,
+                0,
+            )
+            .expect("crash-once should respawn")
+            .expect("respawned server location");
+        assert_eq!(result["range"]["start"]["line"], 10);
+        let entries = wait_for_log(&fixture.log, "respawn definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 2
+        });
+        assert_eq!(started_pids(&entries).len(), 2);
+        assert_eq!(pools.active_servers(), 1);
+        assert_eq!(pools.last_error(), None);
+        pools.evict_all();
+        assert_eq!(pools.active_servers(), 0);
     }
 
     #[test]
@@ -2620,6 +2892,7 @@ mod tests {
             started_pids(entries).len() == 1
         });
         let pid = started_pids(&entries)[0];
+        assert_eq!(context.status()["active_servers"], 1);
         context.close_file(Path::new("main.py"));
         let entries = wait_for_log(&fixture.log, "didClose on removal", |entries| {
             methods(entries, "textDocument/didClose").len() == 1
@@ -2629,6 +2902,7 @@ mod tests {
             .expect("closed uri");
         assert!(closed.ends_with("/main.py"), "{closed}");
         context.shutdown();
+        assert_eq!(context.status()["active_servers"], 0);
         assert_process_gone(pid);
     }
 

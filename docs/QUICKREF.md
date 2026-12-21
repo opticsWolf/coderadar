@@ -45,6 +45,7 @@ service-facing probe/quiesce/close seam.
 | Impact of change | `coderadar affected ID` | `coderadar_affected` | `g.affected(id)` |
 | Resolve import/route | `coderadar resolve "a.b.c"` | `coderadar_resolve` | `g.resolve("…")` |
 | Structured query | `coderadar query "functions where …"` | `coderadar_query` | `g.query("…")` |
+| LSP status / definition / override | `coderadar lsp status`, `doctor`, `definition LANG FILE LINE COL`, `override LANG FILE LINE COL CONF` | `coderadar_lsp_status`, `coderadar_lsp_definition`, `coderadar_lsp_override` | `coderadar.lsp_status()`, `lsp_definition(…)`, `lsp_override_edges(…)` |
 | Smells / dead code | `coderadar get-smells`, `dead-code` | `coderadar_get_smells`, `…_dead_code` | `g.get_smells()`, `g.dead_code()` |
 | Cycles / coupling | `coderadar cycles [--level file]`, `coupling` | `coderadar_cycles`, `coderadar_coupling` | — (Rust CLI/MCP) |
 | Clones / scaffolding | `coderadar find-clones`, `find-scaffolding` | `coderadar_find_clones`, `…_find_scaffolding` | `g.find_clones()`, `g.find_scaffolding()` |
@@ -74,6 +75,18 @@ shared surface uses `ops.blob_get` and MCP `coderadar_blob_get`. Mutations are
 loudly. Legacy CLI/Python spellings were removed in 0.13; the old store-era
 operations (`ingest-history`, `ingest-status`, `verify-history`, `archive`,
 `store-repair`, `rebuild-store`, `backfill-*`) were removed in 0.17.
+
+## Optional LSP
+
+`coderadar lsp status` is pure (never spawns a server): it lists configured
+servers, `active_servers`, `last_error`, and for clangd the resolved
+`compile_database` path/source or warning. `coderadar lsp doctor` additionally
+probes each configured binary for availability and version. `lsp definition`
+and `lsp override` accept config keys, aliases (`py`, `rs`, `ts`, `tsx`, `js`,
+`jsx`, `c++`, `cxx`) or infer the language from the file extension when the
+language is blank; override rows use the row's `file` extension when
+`language` is omitted. Built-in server defaults cover Python, TypeScript/JS,
+Rust, Go, C and C++; see `INSTALL.md` for prerequisites.
 
 ## Query language (essentials)
 

@@ -162,7 +162,9 @@ docs/                          architecture, install, quickref, migration plan, 
      Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router,
      React Router).
    - L4 embedding fallback (Python) when configured.
-   - L5 LSP override remains planned; LSP helpers exist as separate surfaces.
+   - L5 optional LSP override on low-confidence call edges when
+     `[resolution.lsp] enabled = true`; definitions are cached and failures
+     keep the original edge.
 4. **ProjectedGraph** lives in memory with reverse call/import/inheritance
    indexes, MRO/subclass/override maps, CFG and centrality data. Reads query
    this graph directly.
@@ -430,9 +432,10 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   `token_file`. Disabled by default.
 - `[languages.*]`, `[resolution]`, `[resolution.lsp]`, `[smells]`,
   `[excludes]`, `[mutation]`, `[watch]`, `[query]`, `[retention]` — retained
-  configuration sections as described in `docs/INSTALL.md`. `retention`
-  archive actions no longer have a runtime effect after the 0.17 store
-  removal.
+  configuration sections as described in `docs/INSTALL.md`. `[resolution.lsp]`
+  is read by the optional LSP override pass and its status/doctor/definition
+  helpers; `retention` archive actions no longer have a runtime effect after
+  the 0.17 store removal.
 
 Environment knobs and install/build matrix are documented in
 [`docs/INSTALL.md`](INSTALL.md); day-to-day command syntax is in

@@ -352,11 +352,14 @@ not assume the cwd is the project:
 | L2 | Signature Match | 0.40–0.79 | All |
 | L3 | Framework Resolvers | 0.80–1.00 | Python, Go, Rust |
 | L4 | Embedding (Python) | 0.20–0.39 | Python |
-| L5 | LSP Override | — | **Planned** — not wired into the cascade |
+| L5 | LSP Override | 1.00 | Python, TypeScript/JS, Rust, C/C++ (optional, post-pass) |
 
-> **L5 (LSP Override) is planned, not shipped.** LSP helper surfaces exist, but
-> production resolution still runs L1–L4 only. The row is kept because the
-> layer numbering is referenced throughout the specs.
+> **L5 (LSP Override) is optional and off by default.** With
+> `[resolution.lsp] enabled = true`, low-confidence call edges are rechecked
+> after the L1–L4 cascade; a definition hit overwrites the edge with LSP
+> provenance/confidence, while a missing server or failed lookup keeps the
+> original edge. Helper surfaces (`lsp status`, `lsp doctor`, `lsp definition`,
+> `lsp override`) share the same routing table.
 
 > **Stack Graphs (L1 in the v3.3 spec) was deferred to post-v1.** Compiler-grade
 > scope disambiguation is not required for MCP agent use cases.
@@ -560,8 +563,9 @@ min_confidence = 0.3
 ```
 
 `[resolution.signature]` and `[query]` are accepted and stored but not yet read
-on any live path. `[resolution.lsp]` configures optional language-server
-helpers and is deliberately absent from the starter file.
+on any live path. `[resolution.lsp]` configures the optional LSP override pass
+and its helpers; it is deliberately absent from the starter file. Built-in
+server defaults cover Python, TypeScript/JS, Rust, Go, C and C++.
 
 ## License
 

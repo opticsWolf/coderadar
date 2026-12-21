@@ -137,6 +137,19 @@ tested matrix (`core_indexer/src/lsp.rs`, `core_indexer/tests/live_lsp.rs`):
 sets `servers`. With no project override, `coderadar lsp status` lists
 `c`, `cpp`, `go`, `python`, `rust` and `typescript`.
 
+### LSP status, doctor and aliases
+
+`coderadar lsp status` never starts a server. It reports the configured
+servers, `active_servers`, `last_error`, and (when clangd is configured) the
+resolved `compile_database` or its warning. `coderadar lsp doctor` probes every
+configured command for availability and version (`servers` array) in addition
+to the status fields; use it to diagnose missing binaries. `lsp definition`
+and `lsp override` accept config keys or aliases (`py`, `rs`, `ts`, `tsx`,
+`js`, `jsx`, `c++`, `cxx`) and infer from the file extension when `language`
+is blank; override rows fall back to the row's `file` extension. A crashed
+server is respawned once on transport failure; idle eviction and typed
+`Project` shutdown terminate the whole process tree.
+
 ### TypeScript / JavaScript prerequisites
 
 `typescript-language-server` 6.1.0 requires Node.js 22.22.2 or newer and a

@@ -187,6 +187,15 @@ def main():
                     continue
                 elif mode == "crash-on-definition":
                     os._exit(3)
+                elif mode == "crash-once":
+                    marker = log_path + ".crashed"
+                    if not os.path.exists(marker):
+                        with open(marker, "w", encoding="utf-8"):
+                            pass
+                        os._exit(3)
+                    send_message(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": [location(uri, 10, 4)]}
+                    )
                 else:
                     send_message({"jsonrpc": "2.0", "id": msg_id, "result": None})
             elif method == "shutdown" and msg_id is not None:

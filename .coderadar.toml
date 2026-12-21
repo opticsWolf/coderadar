@@ -71,12 +71,8 @@ min_confidence = 0.3
 max_import_depth = 3
 include_same_package = true
 
-# ── Carried, not yet read ──────────────────────────────────────────────────
-# These are accepted and stored, but no live path consults them. They are
-# kept rather than cut because the decision about the code that would read
-# them — signature.rs, the query cache — is a separate one.
-# Setting them changes nothing today, except [resolution.lsp], which the
-# Rust pool now reads.
+# Resolution settings. [resolution.lsp] is read by the optional LSP override
+# pass and its status/doctor/definition/override helpers.
 
 [resolution.lsp]
 enabled = true
@@ -85,8 +81,13 @@ idle_timeout_s = 600
 timeout_ms = 5000
 override_threshold = 0.90
 # Commands are shell-expanded by the Rust pool, so npm's Windows `.cmd`
-# shim works just as it does from a shell.
+# shim works just as it does from a shell. This repo opts into Python and Rust
+# only; built-in defaults also include typescript, go, c and cpp (`clangd`),
+# and setting `servers` replaces the built-in map.
 servers = { python = "pyright-langserver --stdio", rust = "rust-analyzer" }
+
+# [resolution.signature] and [query] are accepted and stored, but no live path
+# consults them yet; only [resolution.lsp] is read below.
 
 [resolution.signature]
 min_score = 0.5

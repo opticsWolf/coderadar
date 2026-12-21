@@ -1,8 +1,8 @@
 # Plan — LSP language expansion (TypeScript, C/C++)
 
-Status: reviewed; decisions resolved. Phases 0–3 are implemented on branch
-`dev_lsp` (base v0.19.0 `88df2e7`); Phases 4–5 are pending (Phase 5 adds the
-declarative LSP plugin registry).
+Status: reviewed; decisions resolved. Phases 0–4 are implemented on branch
+`dev_lsp` (base v0.19.0 `88df2e7`); Phase 5 (declarative LSP plugin registry)
+is pending.
 
 ## 1. What exists today
 
@@ -291,6 +291,14 @@ definition fit the default 5000 ms timeout/retry budget in the live fixture.
 5. Verify Windows process-tree cleanup and UTF-8/spaced paths with clangd.
 
 ### Phase 4 — Robustness, front doors and docs
+
+Implemented: pure `lsp status` now includes `active_servers` and `last_error`
+(plus the compile database); added CLI `coderadar lsp doctor` probing each
+configured binary's availability/version; crash-once respawn on transport
+failure with fake-server coverage; alias/extension inference verified across
+routing and override rows (front-door schemas unchanged to preserve 45-tool
+parity); updated `README.md`, `docs/ARCHITECTURE.md`, `docs/QUICKREF.md`,
+`docs/INSTALL.md` and `.coderadar.toml` wording and matrix.
 
 1. `status` reports configured servers plus binary availability/version (or
    add `lsp doctor`), resolved compile database, active server count and last
