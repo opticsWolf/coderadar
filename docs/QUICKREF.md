@@ -25,6 +25,12 @@ The live graph is in-memory with a disposable `.coderadar/cache/graph.bin`;
 history and bytes are read from `.git` through `gix`. There is no runtime
 SQLite database.
 
+Library callers get one per-root `Engine` per `Project` with published
+`Generation` snapshots: alternating roots reuse resident engines, a same-root
+reindex publishes a new generation without blocking old readers, and writers
+serialize per canonical root. `coderadar::lifecycle::ProjectLifecycle` is the
+service-facing probe/quiesce/close seam.
+
 ## Everyday operations (CLI · MCP · Python)
 
 | Task | CLI | MCP | Python |
@@ -132,3 +138,8 @@ Specs, tests, dep patches: no bump. Current: **0.19.0**. OKFgraph bridge target:
 **0.20.0** (schema v12). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.
+
+0.19.0 adds per-root `Engine` instances with published `Generation` snapshots
+and per-canonical-root write permits (typed `Project` cutover), plus the
+`watcher` feature route and `ProjectLifecycle` probe/quiesce/close seam;
+managed watchers, provenance retry ownership and leased transports remain M4.

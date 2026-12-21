@@ -41,10 +41,15 @@ if I changed X?" **and** "apply that change safely."
 `coderadar` can be linked as a plain Rust library without Python or ONNX
 Runtime: `Project::open(root, ProjectConfig::default())` returns a
 thread-safe handle with typed, serde-serializable parameters and rows for the
-33 shared operations plus `cycles` and `coupling`. Mutations accept typed
-`session_id` and `dry_run` parameters. Build with
+33 shared operations plus `cycles` and `coupling`. Each `Project` owns a
+per-root engine with one published graph generation; matching same-root opens
+reuse the resident engine, alternating roots do not reload, and writers
+serialize per canonical root without blocking reads on other roots. Mutations
+accept typed `session_id` and `dry_run` parameters. `coderadar::lifecycle::ProjectLifecycle`
+exposes the service-facing probe/quiesce/close seam. Build with
 `--no-default-features --features embed` (or `--no-default-features`) for a
-non-Python library. See [`docs/library.md`](docs/library.md) for the feature
+non-Python library; `--features embed,watcher` opts into notify primitives
+without pyo3. See [`docs/library.md`](docs/library.md) for the feature
 matrix, API guide and the external HTTP embedding configuration.
 
 ## Architecture
@@ -60,6 +65,7 @@ Surfaces (Rust library: `Project` API; standalone binary: CLI + MCP; Python shim
 Rust workspace: rust/coderadar (facade/CLI/MCP/library API/tests) + core_indexer
         │
 core_indexer
+  Engine:   per-root Engine, published Generation, shared root write permit
   Extract:  single-pass tree-sitter, 41 grammars
   Resolve:  import → signature → framework → embedding cascade
   Live:     in-memory ProjectedGraph, sub-ms queries, mutations, smells/clones
@@ -88,7 +94,7 @@ committed bytes come from `.git` through `gix`.
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
 | **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
-| **Surfaces** | CLI · MCP 45 tools (33 shared + 12 Rust-only helpers) · Python shim `coderadar` |
+| **Surfaces** | Rust library `Project` API · CLI · MCP 45 tools (33 shared + 12 Rust-only helpers) · Python shim `coderadar` |
 | **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
@@ -469,6 +475,7 @@ core_indexer/               # Rust core library (PyO3 `coderadar._core` + rlib)
     smells/ clones/ scaffold/
     query/                  # Pest grammar, execution, schema
     cache.rs                # disposable graph.bin (postcard + BLAKE3 fingerprint)
+    engine.rs               # per-root Engine, published Generation, write permits
     git_history.rs          # gix-backed Git history reads and byte lookup
     okf/                    # OKFgraph HTTP bridge: annotations, enrich, provenance, hash, runtime
     vector_store.rs         # OKFgraph vectors or disposable local vectors.bin
@@ -481,6 +488,7 @@ core_indexer/               # Rust core library (PyO3 `coderadar._core` + rlib)
 rust/coderadar/
   src/
     api.rs                  # typed Rust library API (`Project`, params, rows)
+    lifecycle.rs            # ProjectLifecycle probe/quiesce/close seam
     python.rs               # PyO3 facade bindings (feature `python`)
     cli.rs mcp.rs ...       # standalone binary front ends
   python/coderadar/         # installed wheel shim package, bundled skills/docs

@@ -78,6 +78,31 @@ and refreshes incrementally. There is no daemon; multi-project work is one
 server plus `coderadar_set_project` (CLI: `-C/--project`), never two writers on
 one OKFgraph database.
 
+### Engine and generation model (0.19)
+
+- **One engine per root/config.** `core_indexer::engine::Engine` owns a
+  canonical root, its effective config and cache fingerprint, a published
+  `Generation` behind a short publication lock, a writer-owned `CodeGraph` and
+  a root-keyed write permit. Same-root opens with matching effective config
+  reuse the resident engine through a weak registry; different configs get
+  separate engines sharing that root's permit.
+- **Readers capture a generation.** A read takes one `Arc<Generation>` and runs
+  without holding a long-lived lock. Reindex builds privately and publishes
+  once; failed opens/rebuilds preserve the prior generation, and old readers
+  keep the old generation until they finish. A long read on one root never
+  blocks reads on another root or reads during a same-root reindex.
+- **Writers serialize per root.** Reindex, `update_file`, mutations,
+  embeddings and attached front-end writes take the root write permit. Typed
+  `Project::set_project` swaps the handle target atomically; in-flight
+  operations keep their original target and generation.
+- **Service lifecycle seam.** `coderadar::lifecycle::ProjectLifecycle`
+  (`attach`, `probe_writer`, `quiesce`, `close`) is the narrow service-facing
+  handle outside `coderadar::api`. Managed watchers, provenance retry
+  ownership and leased transports are deferred to Weave milestone M4.
+- **Semantic-search exclusion.** A shared local embedding model still
+  serializes inference behind its mutex; graph reads remain independent. Use
+  the HTTP embedding lane for concurrent semantic reads across roots.
+
 ---
 
 ## 2. Repository layout
@@ -89,6 +114,7 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     lib.rs                     pure engine root; feature-gated PyO3 re-exports
     python.rs                  PyO3 bindings + high-level entry points (feature `python`)
     api.rs                     Pure-Rust operations façade
+    engine.rs                  per-root Engine, published Generation, write permits
     http_embed.rs              OpenAI-compatible `/v1/embeddings` HTTP lane
     extract/                   single-pass walker/tagger/spans/docstrings/decorators
     resolve/                   import, signature, framework and embedding cascade
@@ -108,7 +134,7 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     fs/                        gix + watcher backends
     ffi_*.rs                   PyO3 boundary modules (config, git, watcher, synthetic)
 rust/coderadar/                standalone binary + Rust library API + PyO3 `_native` facade
-  src/{api,python,cli,mcp,port,render*,assets,usage,state,visualize}.rs
+  src/{api,lifecycle,python,cli,mcp,port,render*,assets,usage,state,visualize}.rs
   python/coderadar/            wheel shim package + bundled skills/docs
 py_agent/src/coderadar/        reference Python package (tests/diff only)
 tests/                         Python test suite + checked-in fixtures
