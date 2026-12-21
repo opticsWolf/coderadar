@@ -339,10 +339,114 @@ fn same_root_read_finishes_during_parked_reindex_and_sees_old_generation() {
     );
     reader.join().expect("reader thread");
 
+    // A second open of the same warm root/config must not queue behind the
+    // root write permit held by the parked reindex.
+    let open_root = root.clone();
+    let (open_tx, open_rx) = std::sync::mpsc::channel();
+    let opener = std::thread::spawn(move || {
+        let opened = Project::open(&open_root, ProjectConfig::default())
+            .expect("open warm root during parked reindex");
+        let _ = open_tx.send((
+            coderadar::test_hooks::engine_identity(&opened),
+            query_names(&opened),
+        ));
+    });
+    let (opened_identity, opened_names) = wait_for(open_rx, "second open during parked reindex");
+    assert_eq!(
+        opened_identity,
+        coderadar::test_hooks::engine_identity(&project),
+        "a warm same-root open must reuse the resident engine"
+    );
+    assert!(
+        opened_names.contains(&"alpha".to_string()),
+        "{opened_names:?}"
+    );
+    assert!(
+        !opened_names.contains(&"gamma".to_string()),
+        "a warm open during reindex must see the published old generation: {opened_names:?}"
+    );
+    opener.join().expect("opener thread");
+
     release_tx.send(()).expect("release reindex");
     reindex.join().expect("reindex thread");
     let after = query_names(&project);
     assert!(after.contains(&"gamma".to_string()), "{after:?}");
+    coderadar::test_hooks::clear_root(&root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reindex_reports_real_counts_and_full_bypasses_cache() {
+    let root = fresh_root("reindex-report");
+    std::fs::create_dir_all(root.join(".coderadar")).expect("marker");
+    write(
+        &root.join("mod.py"),
+        "def alpha():\n    return 1\n\n\ndef beta():\n    return alpha()\n",
+    );
+    let project = Project::open(&root, ProjectConfig::default()).expect("open");
+    let cache_path = root.join(".coderadar/cache/graph.bin");
+    assert!(cache_path.is_file(), "open writes the disposable cache");
+
+    let incremental = project
+        .reindex(ReindexParams {
+            with_embeddings: false,
+            full: false,
+        })
+        .expect("incremental reindex");
+    assert!(
+        incremental["files_indexed"].as_u64().unwrap_or(0) > 0,
+        "incremental reindex must report real file counts: {incremental:?}"
+    );
+    assert!(
+        incremental["entities_extracted"].as_u64().unwrap_or(0) > 0,
+        "incremental reindex must report real entity counts: {incremental:?}"
+    );
+    assert_eq!(
+        incremental["extraction_failures"],
+        json!([]),
+        "clean fixture must report an empty failure list: {incremental:?}"
+    );
+    assert_eq!(incremental["coldstart"]["path"], "load");
+    assert_eq!(incremental["coldstart"]["reason"], "warm-cache");
+
+    // Age the cache so a rewrite is observable; full=true must bypass the
+    // cached per-file fragments and rewrite the cache with fresh parses.
+    let old_stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(90);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_path)
+        .expect("open cache for mtime")
+        .set_modified(old_stamp)
+        .expect("age cache");
+
+    let full = project
+        .reindex(ReindexParams {
+            with_embeddings: false,
+            full: true,
+        })
+        .expect("full reindex");
+    assert!(
+        full["files_indexed"].as_u64().unwrap_or(0) > 0,
+        "full reindex must report real file counts: {full:?}"
+    );
+    assert!(
+        full["entities_extracted"].as_u64().unwrap_or(0) > 0,
+        "full reindex must report real entity counts: {full:?}"
+    );
+    assert_eq!(full["extraction_failures"], json!([]), "{full:?}");
+    assert_eq!(full["coldstart"]["path"], "analyze");
+    assert_eq!(full["coldstart"]["reason"], "full");
+    assert_ne!(
+        full["coldstart"]["reason"], incremental["coldstart"]["reason"],
+        "full reindex must not report the incremental cache path"
+    );
+    let rewritten = std::fs::metadata(&cache_path)
+        .and_then(|meta| meta.modified())
+        .expect("cache mtime after full");
+    assert!(
+        rewritten > old_stamp + std::time::Duration::from_secs(30),
+        "full reindex must rewrite the cache after bypassing it"
+    );
     coderadar::test_hooks::clear_root(&root);
     let _ = std::fs::remove_dir_all(root);
 }

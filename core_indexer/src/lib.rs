@@ -289,15 +289,15 @@ pub(crate) fn path_excluded(
 // ── analyze() ──────────────────────────────────────────────────────────────
 
 /// What `analyze_inner` has to say once it is done.
-struct AnalyzeOutcome {
-    files_indexed: usize,
-    total_entities: usize,
-    failures: Vec<String>,
-    panicked_workers: usize,
-    blobs_stored: u64,
-    blobs_skipped_oversize: u64,
-    blobs_skipped_excluded: u64,
-    blobs_bytes: u64,
+pub(crate) struct AnalyzeOutcome {
+    pub(crate) files_indexed: usize,
+    pub(crate) total_entities: usize,
+    pub(crate) failures: Vec<String>,
+    pub(crate) panicked_workers: usize,
+    pub(crate) blobs_stored: u64,
+    pub(crate) blobs_skipped_oversize: u64,
+    pub(crate) blobs_skipped_excluded: u64,
+    pub(crate) blobs_bytes: u64,
 }
 
 pub(crate) fn analyze_inner(
@@ -341,6 +341,27 @@ pub(crate) fn analyze_graph(
     config: &graph::GraphConfig,
     fingerprint: [u8; 32],
 ) -> Result<(CodeGraph, AnalyzeOutcome), String> {
+    analyze_graph_with_options(
+        root,
+        create_store,
+        extra_excludes,
+        config,
+        fingerprint,
+        true,
+    )
+}
+
+/// Like [`analyze_graph`], with an explicit choice whether to reuse the
+/// disposable per-file extraction cache. `reuse_cache = false` re-extracts
+/// every file and rewrites the cache with the freshly parsed fragments.
+pub(crate) fn analyze_graph_with_options(
+    root: &str,
+    create_store: bool,
+    extra_excludes: &[String],
+    config: &graph::GraphConfig,
+    fingerprint: [u8; 32],
+    reuse_cache: bool,
+) -> Result<(CodeGraph, AnalyzeOutcome), String> {
     use crate::types::Language;
     use std::fs;
 
@@ -373,12 +394,23 @@ pub(crate) fn analyze_graph(
     };
     let cache_allowed =
         root_path.is_dir() && (git_hist.is_some() || root_path.join(".coderadar").exists());
-    let mut cache_payload = if cache_allowed {
+    let loaded_payload = if cache_allowed {
         crate::cache::load_with_fingerprint(root_path, fingerprint).unwrap_or_default()
     } else {
         crate::cache::CachePayload::default()
     };
-    let mut cache_changed = false;
+    let mut cache_payload = if reuse_cache {
+        loaded_payload
+    } else {
+        // Full analyze bypasses per-file fragments while keeping synthetic
+        // framework routes/edges (they are not extraction cache entries).
+        crate::cache::CachePayload {
+            files: std::collections::BTreeMap::new(),
+            routes: loaded_payload.routes,
+            synthetic_edges: loaded_payload.synthetic_edges,
+        }
+    };
+    let mut cache_changed = !reuse_cache;
 
     if root_path.is_dir() {
         // Phase 1: Collect file paths + source content for all indexable files.

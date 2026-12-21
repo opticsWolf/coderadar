@@ -3469,7 +3469,7 @@ fn indexable_file(path: &std::path::Path) -> bool {
             .is_some_and(|ext| INDEXABLE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-fn stale_cold_files(
+pub(crate) fn stale_cold_files(
     root: &std::path::Path,
     db_stamp: std::time::SystemTime,
     excludes: &[String],

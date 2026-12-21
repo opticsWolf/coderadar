@@ -119,6 +119,11 @@ pub fn write_permit_for(root: &Path) -> Arc<Mutex<()>> {
     root_write_permit(&root_key(root))
 }
 
+fn find_engine(key: &EngineKey) -> Option<Arc<Engine>> {
+    let map = engine_registry().lock();
+    map.get(key).and_then(Weak::upgrade)
+}
+
 impl Engine {
     /// Open (or reuse) the resident engine for `root`.
     ///
@@ -145,34 +150,40 @@ impl Engine {
         };
         let key_root = root_key(&root);
         let key = (key_root.clone(), loaded.fingerprint);
+
+        // Warm fast path: an engine that already published its generation
+        // needs no root write permit, so opening a warm root does not queue
+        // behind a running reindex or mutation on that root.
+        if let Some(existing) = find_engine(&key) {
+            if existing.capture().is_some() {
+                return Ok(existing);
+            }
+        }
+
         let permit = root_write_permit(&key_root);
         let _permit_guard = permit.lock();
+        if let Some(existing) = find_engine(&key) {
+            existing.ensure_loaded_locked(ensure_index, &loaded)?;
+            return Ok(existing);
+        }
 
-        let existing = {
-            let map = engine_registry().lock();
-            map.get(&key).and_then(Weak::upgrade)
-        };
-        let engine = match existing {
-            Some(engine) => engine,
-            None => {
-                let engine = Arc::new(Engine {
-                    root: root.clone(),
-                    config: Arc::clone(&loaded.config),
-                    config_json: loaded.effective_json.clone(),
-                    fingerprint: loaded.fingerprint,
-                    store_path: crate::cache::cache_path(&root),
-                    publication: RwLock::new(None),
-                    writer: Mutex::new(None),
-                    write_permit: Arc::clone(&permit),
-                    plans: Mutex::new(HashMap::new()),
-                    config_file,
-                });
-                let mut map = engine_registry().lock();
-                map.retain(|_, weak| weak.strong_count() > 0);
-                map.insert(key, Arc::downgrade(&engine));
-                engine
-            }
-        };
+        let engine = Arc::new(Engine {
+            root: root.clone(),
+            config: Arc::clone(&loaded.config),
+            config_json: loaded.effective_json.clone(),
+            fingerprint: loaded.fingerprint,
+            store_path: crate::cache::cache_path(&root),
+            publication: RwLock::new(None),
+            writer: Mutex::new(None),
+            write_permit: Arc::clone(&permit),
+            plans: Mutex::new(HashMap::new()),
+            config_file,
+        });
+        {
+            let mut map = engine_registry().lock();
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.insert(key, Arc::downgrade(&engine));
+        }
         // The root permit is already held: load without re-locking it.
         engine.ensure_loaded_locked(ensure_index, &loaded)?;
         Ok(engine)
@@ -288,18 +299,150 @@ impl Engine {
             .ok_or_else(|| "No graph loaded — run coderadar init first".to_string())
     }
 
+    fn analyze_reindex_report(
+        &self,
+        reuse_cache: bool,
+        reason: &str,
+        load_error: Option<String>,
+    ) -> Result<(CodeGraph, Option<i64>, Value), String> {
+        let root_text = self.root.to_string_lossy().to_string();
+        let (graph, outcome) = crate::analyze_graph_with_options(
+            &root_text,
+            false,
+            &[],
+            &self.config,
+            self.fingerprint,
+            reuse_cache,
+        )?;
+        let mut report = json!({
+            "path": "analyze",
+            "reason": reason,
+            "root": root_text,
+            "store": self.store_path.to_string_lossy(),
+            "files_indexed": outcome.files_indexed,
+            "entities_extracted": outcome.total_entities,
+            "extraction_failures": outcome.failures.clone(),
+            "panicked_workers": outcome.panicked_workers,
+            "blobs_stored": outcome.blobs_stored,
+            "blobs_skipped_oversize": outcome.blobs_skipped_oversize,
+            "blobs_skipped_excluded": outcome.blobs_skipped_excluded,
+            "blobs_bytes": outcome.blobs_bytes,
+        });
+        if let Some(error) = load_error {
+            report["load_error"] = json!(error);
+        }
+        Ok((graph, None, report))
+    }
+
+    fn warm_reindex_report(&self) -> Result<(CodeGraph, Option<i64>, Value), String> {
+        let projection = crate::git_graph::projection_for_worktree_with_config(
+            &self.root,
+            &self.config,
+            self.fingerprint,
+        )?;
+        let graph = CodeGraph::new_with_root((*self.config).clone(), self.root.clone());
+        graph.commit_projection((*projection.graph).clone());
+
+        let stale = match std::fs::metadata(&self.store_path).and_then(|meta| meta.modified()) {
+            Ok(stamp) => {
+                crate::api::stale_cold_files(&self.root, stamp, &self.config.project.exclude)
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
+        let mut failures = Vec::new();
+        for path in &stale {
+            match graph.update_file(path, None, None) {
+                Ok(outcome) => {
+                    let quality = match outcome.parse_quality {
+                        crate::types::ParseQuality::Clean => "clean",
+                        crate::types::ParseQuality::Partial => "partial",
+                        crate::types::ParseQuality::Tainted => "tainted",
+                        crate::types::ParseQuality::Deferred => "deferred",
+                    };
+                    updated.push(json!({
+                        "path": path,
+                        "fully_applied": outcome.parse_errors == 0,
+                        "parse_quality": quality,
+                    }));
+                }
+                Err(error) => {
+                    failures.push(format!("{path}: {error}"));
+                    failed.push(json!({"path": path, "error": error}));
+                }
+            }
+        }
+        let snap = graph.snapshot();
+        let stats = api::stats(&snap);
+        let count = |key: &str| stats.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let files_indexed = count("file_count");
+        let entities_extracted = [
+            "functions",
+            "classes",
+            "imports",
+            "constants",
+            "type_aliases",
+        ]
+        .iter()
+        .map(|key| count(key))
+        .sum::<u64>();
+        let report = json!({
+            "path": "load",
+            "reason": "warm-cache",
+            "root": self.root.to_string_lossy(),
+            "store": self.store_path.to_string_lossy(),
+            "fresh": stale.is_empty(),
+            "stale": stale,
+            "updated": updated,
+            "failed": failed,
+            "stats": stats,
+            "files_indexed": files_indexed,
+            "entities_extracted": entities_extracted,
+            "extraction_failures": failures,
+        });
+        Ok((graph, None, report))
+    }
+
+    fn reindex_graph_report(&self, full: bool) -> Result<(CodeGraph, Option<i64>, Value), String> {
+        if full {
+            return self.analyze_reindex_report(false, "full", None);
+        }
+        if !self.store_path.is_file() {
+            return self.analyze_reindex_report(true, "no-cache", None);
+        }
+        let bytes = match std::fs::read(&self.store_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return self.analyze_reindex_report(
+                    true,
+                    "cache-load-failed",
+                    Some(error.to_string()),
+                );
+            }
+        };
+        match crate::cache::decode(&bytes, self.fingerprint, crate::cache::EXTRACTOR_VERSION) {
+            Ok(_) => self.warm_reindex_report(),
+            Err(crate::cache::CacheError::FingerprintMismatch) => {
+                self.analyze_reindex_report(true, "config-changed", None)
+            }
+            Err(error) => {
+                self.analyze_reindex_report(true, "cache-load-failed", Some(error.to_string()))
+            }
+        }
+    }
+
     /// Replace the graph with a freshly built worktree projection. The build
     /// runs privately under the writer permit; readers keep serving the old
     /// generation until publication swaps once.
     pub fn reindex_with_hook(
         &self,
         with_embeddings: bool,
-        _full: bool,
+        full: bool,
         before_publish: impl FnOnce(),
     ) -> Result<Value, String> {
-        let cache_existed = self.store_path.is_file();
         let _permit = self.write_permit.lock();
-        let (graph, revision) = self.build_worktree_graph()?;
+        let (graph, revision, report) = self.reindex_graph_report(full)?;
         before_publish();
         let stats = api::stats(&graph.snapshot());
         {
@@ -309,21 +452,11 @@ impl Engine {
         }
         drop(_permit);
         let mut value = json!({
-            "files_indexed": 0,
-            "entities_extracted": 0,
-            "extraction_failures": 0,
+            "files_indexed": report.get("files_indexed").cloned().unwrap_or(json!(0)),
+            "entities_extracted": report.get("entities_extracted").cloned().unwrap_or(json!(0)),
+            "extraction_failures": report.get("extraction_failures").cloned().unwrap_or(json!(0)),
             "stats": stats,
-            "coldstart": {
-                "path": "load",
-                "reason": if cache_existed { "warm-cache" } else { "no-cache" },
-                "root": self.root.to_string_lossy(),
-                "store": self.store_path.to_string_lossy(),
-                "fresh": true,
-                "stale": [],
-                "updated": [],
-                "failed": [],
-                "stats": stats,
-            },
+            "coldstart": report,
         });
         if with_embeddings {
             value["embeddings"] = self.compute_embeddings(None, 32, false)?;
@@ -687,9 +820,6 @@ impl Engine {
         let mut writer = self.writer.lock();
         let state = Self::require_state(&mut writer)?;
         let snap = state.graph.snapshot();
-        if recompute {
-            state.graph.clear_all_embeddings();
-        }
         let targets = embedding_targets_for(&snap, &pins.model);
         let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
         let bodies: Vec<String> = targets.iter().map(|(_, body, _)| body.clone()).collect();
@@ -737,10 +867,26 @@ impl Engine {
                 entries.push((ids[*index].clone(), vector.clone(), hashes[*index].clone()));
             }
         }
-        let (applied, missing) = state
-            .graph
-            .set_embeddings_bulk(entries.clone())
-            .map_err(|error| error.to_string())?;
+        // Recompute clears old vectors only once the new batch is in hand; if
+        // installing it fails, restore the previous embeddings so a later
+        // unrelated write never publishes an accidentally cleared graph.
+        let (applied, missing) = if recompute {
+            let previous = embedding_entries_from_snapshot(&snap);
+            state.graph.clear_all_embeddings();
+            match state.graph.set_embeddings_bulk(entries.clone()) {
+                Ok(result) => result,
+                Err(error) => {
+                    state.graph.clear_all_embeddings();
+                    let _ = state.graph.set_embeddings_bulk(previous);
+                    return Err(error.to_string());
+                }
+            }
+        } else {
+            state
+                .graph
+                .set_embeddings_bulk(entries.clone())
+                .map_err(|error| error.to_string())?
+        };
         let post_snap = state.graph.snapshot();
         self.publish_locked(writer.as_ref());
         let persist_entries: Vec<(String, String)> = entries
@@ -881,6 +1027,36 @@ impl Engine {
 
 fn mutation_error(e: impl std::fmt::Debug) -> String {
     format!("MutationFailed: {e:?}")
+}
+
+/// Collect every currently stored embedding as `(id, vector, hash)` for
+/// rollback after a failed recompute.
+fn embedding_entries_from_snapshot(snap: &ProjectedGraph) -> Vec<(String, Vec<f64>, String)> {
+    let mut out = Vec::new();
+    let mut push = |id: &String, emb: &crate::types::EmbeddingVec| {
+        if !emb.vec.is_empty() {
+            out.push((id.clone(), emb.vec.clone(), emb.hash.clone()));
+        }
+    };
+    for (id, entity) in &snap.functions {
+        push(id, &entity.embedding);
+    }
+    for (id, entity) in &snap.classes {
+        push(id, &entity.embedding);
+    }
+    for (id, entity) in &snap.modules {
+        push(id, &entity.embedding);
+    }
+    for (id, entity) in &snap.imports {
+        push(id, &entity.embedding);
+    }
+    for (id, entity) in &snap.constants {
+        push(id, &entity.embedding);
+    }
+    for (id, entity) in &snap.type_aliases {
+        push(id, &entity.embedding);
+    }
+    out
 }
 
 /// Collect `(id, embed_text, content_hash)` for every indexable entity.
