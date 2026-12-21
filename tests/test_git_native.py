@@ -679,5 +679,274 @@ def test_mcp_git_extra_tools(tmp_path: Path) -> None:
         text = refusal["result"]["content"][0]["text"]
         assert refusal["result"]["isError"] is True
         assert "ProtectedRef" in text
+
+        # Phase 5 tools: checkpoint restore, stash lifecycle, reset/clean/history.
+        assert call("coderadar_git_stashes") == []
+        _write(repo / "mcp-saved.py", "saved = 1\n")
+        call("coderadar_git_checkpoint_create", {"id": "mcp-restore"})
+        (repo / "mcp-saved.py").unlink()
+        restored = call("coderadar_git_checkpoint_restore", {"id": "mcp-restore"})
+        assert restored["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+        assert (repo / "mcp-saved.py").exists()
+
+        _write(repo / "mcp-stash.py", "st = 1\n")
+        pushed = call("coderadar_git_stash_push", {"message": "mcp stash"})
+        assert pushed["cleaned"] is True
+        assert not (repo / "mcp-stash.py").exists()
+        stashes = call("coderadar_git_stashes")
+        assert len(stashes) == 1 and stashes[0]["message"] == "mcp stash"
+        apply = call("coderadar_git_stash_apply", {})
+        assert apply["stash_kept"] is True
+        assert (repo / "mcp-stash.py").exists()
+        _git(repo, "reset", "--hard", "HEAD")
+        popped = call("coderadar_git_stash_pop", {})
+        assert popped["dropped"] is True
+        assert call("coderadar_git_stashes") == []
+
+        _write(repo / "mcp-junk.txt", "j\n")
+        clean_preview = call("coderadar_git_clean", {})
+        assert clean_preview["dry_run"] is True
+        cleaned = call("coderadar_git_clean", {"force": True})
+        assert "mcp-junk.txt" in cleaned["removed"]
+        assert not (repo / "mcp-junk.txt").exists()
+        reset = call("coderadar_git_reset_hard", {"target": "HEAD"})
+        assert reset["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+        assert "coderadar_git_cherry_pick" in names
+        assert "coderadar_git_revert" in names
+        assert "coderadar_git_rebase" in names
     finally:
         client.close()
+
+
+def test_facade_phase5_git_methods(tmp_path: Path) -> None:
+    if not list((FACADE / "coderadar").glob("_native.*")):
+        pytest.skip("the Rust facade extension is not built")
+    repo = tmp_path / "facade-phase5"
+    _init_repo(repo, allow_write=True)
+    _git(repo, "checkout", "-q", "-b", "source")
+    source = _commit(repo, {"pick.py": "p = 1\n"}, "pick source")
+    _git(repo, "checkout", "-q", "main")
+    script = r"""
+import json, os, subprocess, sys
+import coderadar
+repo = sys.argv[1]
+source = sys.argv[2]
+coderadar.activate_config(repo)
+g = coderadar.CodeGraph()
+picked = g.cherry_pick(source, repo)
+assert picked["action"] == "cherry-pick"
+reverted = g.revert("HEAD", repo)
+assert reverted["action"] == "revert"
+up_to_date = g.rebase("HEAD", repo)
+assert up_to_date["up_to_date"] is True
+with open(os.path.join(repo, "junk.txt"), "w", encoding="utf-8") as handle:
+    handle.write("j\n")
+preview = g.clean(repo)
+assert preview["dry_run"] is True
+cleaned = g.clean(repo, force=True)
+assert "junk.txt" in cleaned["removed"]
+with open(os.path.join(repo, "saved.py"), "w", encoding="utf-8") as handle:
+    handle.write("s = 1\n")
+g.checkpoint_create(repo, id="facade-cp")
+os.remove(os.path.join(repo, "saved.py"))
+restored = g.checkpoint_restore("facade-cp", repo)
+assert restored["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+assert os.path.exists(os.path.join(repo, "saved.py"))
+reset = g.reset_hard("HEAD", repo)
+assert reset["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+with open(os.path.join(repo, "stash.py"), "w", encoding="utf-8") as handle:
+    handle.write("st = 1\n")
+pushed = g.stash_push(repo, message="facade")
+assert g.stash_list(repo)[0]["id"] == pushed["id"]
+applied = g.stash_apply(repo=repo)
+assert applied["stash_kept"] is True
+subprocess.run(["git", "-C", repo, "reset", "--hard", "HEAD"], check=True)
+popped = g.stash_pop(pushed["id"], repo)
+assert popped["dropped"] is True
+print(json.dumps({"ok": True}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(FACADE)
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(repo), source],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout[completed.stdout.index("{") :]) == {"ok": True}
+
+
+def test_phase5_python_ops_and_codegraph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from coderadar import CodeGraph, ops
+    from coderadar.config import activate_config
+
+    repo = tmp_path / "phase5-py"
+    base = _init_repo(repo, allow_write=True)
+    activate_config(repo)
+    monkeypatch.chdir(repo)
+
+    _git(repo, "checkout", "-q", "-b", "source")
+    source = _commit(repo, {"pick.py": "p = 1\n"}, "pick source")
+    _git(repo, "checkout", "-q", "main")
+    plan = ops.cherry_pick(source, repo, dry_run=True)
+    assert plan["dry_run"] is True
+    assert ops.head(repo)["sha"] == base
+    picked = ops.cherry_pick(source, repo)
+    assert picked["action"] == "cherry-pick"
+    assert (repo / "pick.py").read_text(encoding="utf-8") == "p = 1\n"
+    reverted = ops.revert("HEAD", repo)
+    assert reverted["action"] == "revert"
+    assert not (repo / "pick.py").exists()
+
+    _git(repo, "checkout", "-q", "-b", "topic", base)
+    _commit(repo, {"t.py": "t = 1\n"}, "topic one")
+    _commit(repo, {"t.py": "t = 2\n"}, "topic two")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, {"m.py": "m = 1\n"}, "main work")
+    _git(repo, "checkout", "-q", "topic")
+    rebased = ops.rebase("main", repo)
+    assert rebased["commit_count"] == 2
+    assert (repo / "m.py").exists()
+
+    ignore_before = (repo / ".gitignore").read_text(encoding="utf-8")
+    _write(repo / "notes.txt", "scratch\n")
+    _write(repo / ".gitignore", ignore_before + "# dirty\n")
+    preview = ops.switch("main", repo, dry_run=True)
+    assert preview["blocked"] is True
+    assert preview["suggestion"] == "--keep-dirty"
+    _git(repo, "add", ".gitignore")
+    kept = ops.switch("main", repo, keep_dirty=True)
+    assert kept["keep_dirty"] is True
+    assert (repo / "notes.txt").exists()
+    assert "# dirty" in (repo / ".gitignore").read_text(encoding="utf-8")
+
+    reset = ops.reset_hard("HEAD", repo)
+    assert reset["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+    assert "# dirty" not in (repo / ".gitignore").read_text(encoding="utf-8")
+    (repo / "notes.txt").unlink()
+
+    _write(repo / "junk.txt", "j\n")
+    clean_preview = ops.clean(repo, force=False)
+    assert clean_preview["dry_run"] is True
+    cleaned = ops.clean(repo, force=True)
+    assert "junk.txt" in cleaned["removed"]
+    assert not (repo / "junk.txt").exists()
+
+    _write(repo / "saved.py", "s = 1\n")
+    ops.checkpoint_create(repo, id="py-cp")
+    head_before = ops.head(repo)["sha"]
+    (repo / "saved.py").unlink()
+    _write(repo / ".gitignore", ignore_before + "# dirty2\n")
+    restored = ops.checkpoint_restore("py-cp", repo)
+    assert restored["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+    assert (repo / "saved.py").exists()
+    assert "# dirty2" not in (repo / ".gitignore").read_text(encoding="utf-8")
+    assert ops.head(repo)["sha"] == head_before
+
+    graph = CodeGraph()
+    _write(repo / "stash_me.py", "st = 1\n")
+    pushed = graph.stash_push(repo=repo, message="py stash")
+    assert pushed["cleaned"] is True
+    assert not (repo / "stash_me.py").exists()
+    listed = ops.stash_list(repo)
+    assert len(listed) == 1 and listed[0]["message"] == "py stash"
+    applied = ops.stash_apply(repo=repo)
+    assert applied["stash_kept"] is True
+    assert (repo / "stash_me.py").exists()
+    _git(repo, "reset", "--hard", "HEAD")
+    popped = graph.stash_pop(pushed["id"], repo)
+    assert popped["dropped"] is True
+    assert ops.stash_list(repo) == []
+    _write(repo / "drop_me.py", "d = 1\n")
+    pushed2 = ops.stash_push(repo)
+    dropped = ops.stash_drop(pushed2["id"], repo)
+    assert dropped["action"] == "stash-drop"
+    assert ops.stash_list(repo) == []
+
+
+def test_rust_cli_phase5_git_subcommands(tmp_path: Path) -> None:
+    binary = debug_binary()
+    if not binary.exists():
+        pytest.skip("the debug binary is not built")
+    repo = tmp_path / "cli-phase5"
+    base = _init_repo(repo, allow_write=True)
+    _git(repo, "checkout", "-q", "-b", "source")
+    source = _commit(repo, {"pick.py": "p = 1\n"}, "pick source")
+    _git(repo, "checkout", "-q", "main")
+
+    def payload(*args: str, ok: bool = True) -> object:
+        completed = subprocess.run(
+            [str(binary), "-C", str(repo), "git", *args, "--format", "json"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+        )
+        if ok:
+            assert completed.returncode == 0, (args, completed.stdout, completed.stderr)
+        return json.loads(completed.stdout)
+
+    picked = payload("cherry-pick", source)
+    assert picked["action"] == "cherry-pick"
+    assert (repo / "pick.py").exists()
+    reverted = payload("revert", "HEAD")
+    assert reverted["action"] == "revert"
+    assert not (repo / "pick.py").exists()
+
+    _git(repo, "checkout", "-q", "-b", "topic", base)
+    _commit(repo, {"t.py": "t = 1\n"}, "topic one")
+    _commit(repo, {"t.py": "t = 2\n"}, "topic two")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, {"m.py": "m = 1\n"}, "main work")
+    _git(repo, "checkout", "-q", "topic")
+    rebased = payload("rebase", "main")
+    assert rebased["commit_count"] == 2
+
+    _write(repo / "note.txt", "n\n")
+    ignore_before = (repo / ".gitignore").read_text(encoding="utf-8")
+    _write(repo / ".gitignore", ignore_before + "# dirty\n")
+    preview = payload("switch", "main", "--dry-run")
+    assert preview["blocked"] is True
+    kept = payload("switch", "main", "--keep-dirty")
+    assert kept["keep_dirty"] is True
+    assert (repo / "note.txt").exists()
+    reset = payload("reset-hard", "HEAD")
+    assert reset["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+    (repo / "note.txt").unlink()
+
+    _write(repo / "junk.txt", "j\n")
+    clean_preview = payload("clean")
+    assert clean_preview["dry_run"] is True
+    assert (repo / "junk.txt").exists()
+    cleaned = payload("clean", "--force")
+    assert "junk.txt" in cleaned["removed"]
+
+    _write(repo / "saved.py", "s = 1\n")
+    payload("checkpoint", "create", "--id", "cli-p5")
+    (repo / "saved.py").unlink()
+    restored = payload("checkpoint", "restore", "cli-p5")
+    assert restored["checkpoint_ref"].startswith("refs/coderadar/checkpoints/")
+    assert (repo / "saved.py").exists()
+
+    _write(repo / "stash.py", "st = 1\n")
+    pushed = payload("stash", "push", "--message", "cli stash")
+    assert pushed["cleaned"] is True
+    listed = payload("stash", "list")
+    assert len(listed) == 1 and listed[0]["message"] == "cli stash"
+    applied = payload("stash", "apply")
+    assert applied["stash_kept"] is True
+    _git(repo, "reset", "--hard", "HEAD")
+    popped = payload("stash", "pop")
+    assert popped["dropped"] is True
+    _write(repo / "drop.py", "d\n")
+    payload("stash", "push")
+    dropped = payload("stash", "drop")
+    assert dropped["action"] == "stash-drop"
+    assert payload("stash", "list") == []

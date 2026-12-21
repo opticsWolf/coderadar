@@ -288,10 +288,19 @@ pub fn git_commit(
 }
 
 #[pyfunction]
-#[pyo3(signature = (repo, branch, dry_run=false))]
-/// Switch to a local branch on a clean worktree, materializing its tree and updating HEAD.
-pub fn git_switch(py: Python<'_>, repo: &str, branch: &str, dry_run: bool) -> PyResult<PyObject> {
-    to_py(py, crate::api::git_switch(repo, branch, dry_run))
+#[pyo3(signature = (repo, branch, keep_dirty=false, dry_run=false))]
+/// Switch to a local branch, optionally preserving non-overlapping dirty edits.
+pub fn git_switch(
+    py: Python<'_>,
+    repo: &str,
+    branch: &str,
+    keep_dirty: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_switch(repo, branch, keep_dirty, dry_run),
+    )
 }
 
 #[pyfunction]
@@ -317,6 +326,128 @@ pub fn git_reset_soft(
     dry_run: bool,
 ) -> PyResult<PyObject> {
     to_py(py, crate::api::git_reset_soft(repo, target, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, rev, dry_run=false))]
+/// Cleanly cherry-pick a commit onto HEAD with atomic conflict abort.
+pub fn git_cherry_pick(py: Python<'_>, repo: &str, rev: &str, dry_run: bool) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_cherry_pick(repo, rev, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, rev, dry_run=false))]
+/// Cleanly revert a commit against HEAD with atomic conflict abort.
+pub fn git_revert(py: Python<'_>, repo: &str, rev: &str, dry_run: bool) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_revert(repo, rev, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, onto, flatten=false, dry_run=false))]
+/// Linearly replay commits in `onto..HEAD` onto `onto`, aborting atomically on conflict.
+pub fn git_rebase(
+    py: Python<'_>,
+    repo: &str,
+    onto: &str,
+    flatten: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_rebase(repo, onto, flatten, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, target, dry_run=false))]
+/// Reset HEAD, index, and worktree to a target after a mandatory pre-reset checkpoint.
+pub fn git_reset_hard(
+    py: Python<'_>,
+    repo: &str,
+    target: &str,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_reset_hard(repo, target, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, include_ignored=false, force=false, dry_run=false))]
+/// Preview or remove untracked files with explicit force and write gating.
+pub fn git_clean(
+    py: Python<'_>,
+    repo: &str,
+    include_ignored: bool,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(
+        py,
+        crate::api::git_clean(repo, include_ignored, force, dry_run),
+    )
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id, dry_run=false))]
+/// Auto-checkpoint current files then restore worktree and index to a checkpoint tree.
+pub fn git_checkpoint_restore(
+    py: Python<'_>,
+    repo: &str,
+    id: &str,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_checkpoint_restore(repo, id, dry_run))
+}
+
+#[pyfunction]
+/// List CodeRadar stashes stored under `refs/coderadar/stashes/*`.
+pub fn git_stash_list(py: Python<'_>, repo: &str) -> PyResult<PyObject> {
+    let rows = crate::api::git_stash_list(repo).map_err(error)?;
+    json_to_py(py, &serde_json::Value::Array(rows))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, message=None, dry_run=false))]
+/// Snapshot dirty workspace into a stash and return the workspace to HEAD.
+pub fn git_stash_push(
+    py: Python<'_>,
+    repo: &str,
+    message: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_stash_push(repo, message, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id=None, dry_run=false))]
+/// Apply a stash onto the current clean worktree without dropping it.
+pub fn git_stash_apply(
+    py: Python<'_>,
+    repo: &str,
+    id: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_stash_apply(repo, id, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id=None, dry_run=false))]
+/// Apply a stash cleanly and drop it only after the worktree update succeeds.
+pub fn git_stash_pop(
+    py: Python<'_>,
+    repo: &str,
+    id: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_stash_pop(repo, id, dry_run))
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, id=None, dry_run=false))]
+/// Delete a stash ref and its `.coderadar/git_stashes.json` metadata entry.
+pub fn git_stash_drop(
+    py: Python<'_>,
+    repo: &str,
+    id: Option<&str>,
+    dry_run: bool,
+) -> PyResult<PyObject> {
+    to_py(py, crate::api::git_stash_drop(repo, id, dry_run))
 }
 
 #[pyfunction]
@@ -352,6 +483,17 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(git_switch, m)?)?;
     m.add_function(wrap_pyfunction!(git_merge, m)?)?;
     m.add_function(wrap_pyfunction!(git_reset_soft, m)?)?;
+    m.add_function(wrap_pyfunction!(git_cherry_pick, m)?)?;
+    m.add_function(wrap_pyfunction!(git_revert, m)?)?;
+    m.add_function(wrap_pyfunction!(git_rebase, m)?)?;
+    m.add_function(wrap_pyfunction!(git_reset_hard, m)?)?;
+    m.add_function(wrap_pyfunction!(git_clean, m)?)?;
+    m.add_function(wrap_pyfunction!(git_checkpoint_restore, m)?)?;
+    m.add_function(wrap_pyfunction!(git_stash_list, m)?)?;
+    m.add_function(wrap_pyfunction!(git_stash_push, m)?)?;
+    m.add_function(wrap_pyfunction!(git_stash_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(git_stash_pop, m)?)?;
+    m.add_function(wrap_pyfunction!(git_stash_drop, m)?)?;
     m.add_function(wrap_pyfunction!(git_sync_state, m)?)?;
     Ok(())
 }

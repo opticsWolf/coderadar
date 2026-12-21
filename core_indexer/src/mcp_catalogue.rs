@@ -121,6 +121,16 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_git_switch"
         | "coderadar_git_merge"
         | "coderadar_git_reset_soft"
+        | "coderadar_git_reset_hard"
+        | "coderadar_git_clean"
+        | "coderadar_git_cherry_pick"
+        | "coderadar_git_revert"
+        | "coderadar_git_rebase"
+        | "coderadar_git_checkpoint_restore"
+        | "coderadar_git_stash_push"
+        | "coderadar_git_stash_apply"
+        | "coderadar_git_stash_pop"
+        | "coderadar_git_stash_drop"
         | "coderadar_git_init" => (false, false, false),
         "coderadar_resolve" | "coderadar_as_of" | "coderadar_changes_between" => (true, true, true),
         "coderadar_explore"
@@ -136,6 +146,7 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_git_marks"
         | "coderadar_git_mark_resolve"
         | "coderadar_git_checkpoints"
+        | "coderadar_git_stashes"
         | "coderadar_node"
         | "coderadar_search"
         | "coderadar_affected"
@@ -995,11 +1006,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 69);
+        assert_eq!(specs.len(), 80);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 69);
+        assert_eq!(names.len(), 80);
     }
 
     #[test]

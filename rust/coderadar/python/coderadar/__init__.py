@@ -155,6 +155,17 @@ commit = _native.commit
 switch = _native.switch
 merge = _native.merge
 reset_soft = _native.reset_soft
+cherry_pick = _native.cherry_pick
+revert = _native.revert
+rebase = _native.rebase
+reset_hard = _native.reset_hard
+clean = _native.clean
+checkpoint_restore = _native.checkpoint_restore
+stash_push = _native.stash_push
+stash_list = _native.stash_list
+stash_apply = _native.stash_apply
+stash_pop = _native.stash_pop
+stash_drop = _native.stash_drop
 
 extract_all_exports = _native.extract_all_exports
 framework_claims_reference = _native.framework_claims_reference
@@ -235,6 +246,17 @@ run_framework_extraction = _native.run_framework_extraction
 refresh_framework_file = _native.refresh_framework_file
 
 __all__ = [
+    'stash_drop',
+    'stash_pop',
+    'stash_apply',
+    'stash_list',
+    'stash_push',
+    'checkpoint_restore',
+    'clean',
+    'reset_hard',
+    'rebase',
+    'revert',
+    'cherry_pick',
     'reset_soft',
     'merge',
     'switch',

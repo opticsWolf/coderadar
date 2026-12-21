@@ -171,11 +171,6 @@ fn tree_diff(
     let mut opts = gix::diff::Options::default();
     opts.track_path();
     if renames {
-        // Let gix surface rewrite candidates, then apply the line-similarity
-        // threshold the previous git2-backed path used (`find_similar` at
-        // 50%). gix's byte-span score is stricter on tiny files (e.g. one
-        // changed line of a two-line file scores 46%) where libgit2 scored
-        // 50%; filtering candidates below in `is_rename_pair` restores parity.
         let rewrites = gix::diff::Rewrites {
             percentage: Some(0.0),
             ..Default::default()
@@ -186,77 +181,6 @@ fn tree_diff(
     }
     repo.diff_tree_to_tree(Some(old), Some(new), Some(opts))
         .map_err(GitError::Diff)
-}
-
-fn blob_bytes_by_id(repo: &gix::Repository, oid: gix::ObjectId) -> Option<Vec<u8>> {
-    let object = repo.find_object(oid).ok()?;
-    object.try_into_blob().ok().map(|blob| blob.data.clone())
-}
-
-/// Line-multiset similarity percentage, matching the threshold basis the
-/// git2 rename finder exposed (matching lines / larger line count).
-fn non_blank_lines(lines: Vec<&[u8]>) -> Vec<&[u8]> {
-    lines
-        .into_iter()
-        .filter(|line| line.iter().any(|byte| !byte.is_ascii_whitespace()))
-        .collect()
-}
-
-fn split_lines_inclusive(data: &[u8]) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    for (index, byte) in data.iter().enumerate() {
-        if *byte == b'\n' {
-            lines.push(&data[start..=index]);
-            start = index + 1;
-        }
-    }
-    if start < data.len() {
-        lines.push(&data[start..]);
-    }
-    lines
-}
-
-fn line_similarity_percent(old: &[u8], new: &[u8]) -> u8 {
-    if old == new {
-        return 100;
-    }
-    let old_lines = non_blank_lines(split_lines_inclusive(old));
-    let new_lines = non_blank_lines(split_lines_inclusive(new));
-    let max_lines = old_lines.len().max(new_lines.len());
-    if max_lines == 0 {
-        return 100;
-    }
-    let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
-    for line in &old_lines {
-        *counts.entry(*line).or_default() += 1;
-    }
-    let mut common = 0usize;
-    for line in &new_lines {
-        if let Some(count) = counts.get_mut(*line) {
-            if *count > 0 {
-                *count -= 1;
-                common += 1;
-            }
-        }
-    }
-    ((common * 100) / max_lines) as u8
-}
-
-/// Whether a rewrite pair meets the rename similarity threshold (50%,
-/// matching the previous `find_similar` default). Exact blob identity is
-/// always a rename and is reported as score 100 elsewhere.
-fn is_rename_pair(repo: &gix::Repository, old_id: gix::ObjectId, new_id: gix::ObjectId) -> bool {
-    if old_id == new_id {
-        return true;
-    }
-    match (
-        blob_bytes_by_id(repo, old_id),
-        blob_bytes_by_id(repo, new_id),
-    ) {
-        (Some(old), Some(new)) => line_similarity_percent(&old, &new) >= 50,
-        _ => false,
-    }
 }
 
 fn bstr_location(location: impl AsRef<BStr>) -> PathBuf {
@@ -499,72 +423,82 @@ pub fn is_worktree_clean(repo_path: &str) -> Result<bool, GitError> {
     Ok(dirty_paths(repo_path)?.is_empty())
 }
 
-/// One commit's ingest input (P5a.1, DR-41): the walker output an ingest
-/// consumes, with no ledger writes. `changed` holds added/modified paths
-/// that are both indexable and blob-eligible; `deleted` holds indexable
-/// paths the commit removed (blob exclusion does not spare a deletion — a
-/// retired module must retire whether or not its bytes were stored);
-/// `tree` is the commit's full indexable tree, the sweep universe (§0).
-/// Times are RFC3339 strings; ties are passed through un-nudged (INV-11's
-/// nudge is the writer's job, P5a.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommitPlan {
-    pub sha: String,
-    pub committer_ts: String,
-    pub author_ts: String,
-    pub parents: Vec<String>,
-    pub changed: Vec<PathBuf>,
-    pub deleted: Vec<PathBuf>,
-    pub tree: Vec<PathBuf>,
-    /// Renames git's similarity detection found in this commit (P5b.7,
-    /// A-11). The old path is closed as a delete and the new one ingested
-    /// as a change, exactly as before; this list is what the ingest turns
-    /// into link rows.
-    pub renamed: Vec<RenameEntry>,
+/// Result of the untracked-file walk used by guarded `clean`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UntrackedWalk {
+    /// Untracked regular files/symlinks (plus ignored ones when requested).
+    pub files: Vec<String>,
+    /// Nested repositories found by the walker; `clean` refuses to delete
+    /// them rather than recursing into another `.git`.
+    pub nested_repositories: Vec<String>,
 }
 
-/// One rename as git reported it: the two paths and what can honestly be
-/// said about the similarity. Q-16 records a score on every link so a
-/// wrong pair is visible and a later row can correct it — and the only
-/// score this side can honestly claim is 100 when the blobs are
-/// byte-identical; a pair that needed content changes to match is reported
-/// as `None` rather than as a number nobody measured.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenameEntry {
-    pub old: PathBuf,
-    pub new: PathBuf,
-    pub similarity: Option<u16>,
-}
-
-/// Walk first-parent history, oldest-first, from `from` (exclusive) to the
-/// tip of `branch` (P5a.1). `from` is the ingest high-water mark: a commit
-/// already ingested on this lineage. Unknown branches refuse; a `from`
-/// that is not on the first-parent chain refuses rather than silently
-/// re-ingesting or skipping history.
-pub fn plan_ingest(
-    repo_path: &str,
-    branch: &str,
-    from: Option<&str>,
-) -> Result<Vec<CommitPlan>, GitError> {
+/// Every untracked file via `gix`'s status/dirwalk. Ignored entries are
+/// included only when `include_ignored` is true, and nested repositories are
+/// reported separately so callers can refuse destructive cleanup.
+pub fn untracked_paths(repo_path: &str, include_ignored: bool) -> Result<UntrackedWalk, GitError> {
     let repo = open_repo(repo_path)?;
-    let tip = resolve_commit_err(&repo, branch, true)?;
-    let chain = first_parent_chain(&repo, tip.id)?;
-    let start = match from {
-        None => 0,
-        Some(rev) => {
-            let commit = resolve_commit_err(&repo, rev, false)?;
-            match chain.iter().position(|item| item.id == commit.id) {
-                Some(index) => index + 1,
-                None => return Err(GitError::NotAncestor(rev.to_string())),
+    let platform = repo
+        .status(gix::progress::Discard)
+        .map_err(GitError::Status)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .dirwalk_options(|opts| {
+            let opts = opts
+                .emit_untracked(gix::dir::walk::EmissionMode::Matching)
+                .emit_collapsed(Some(gix::dir::walk::CollapsedEntriesEmissionMode::All));
+            if include_ignored {
+                opts.emit_ignored(Some(gix::dir::walk::EmissionMode::Matching))
+                    .for_deletion(Some(
+                        gix::dir::walk::ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories,
+                    ))
+            } else {
+                opts.emit_ignored(None)
             }
+        });
+    let mut out = UntrackedWalk::default();
+    for item in platform.into_iter(Vec::new()).map_err(GitError::Status)? {
+        let item = item.map_err(GitError::Status)?;
+        let gix::status::Item::IndexWorktree(item) = item else {
+            continue;
+        };
+        let entry = match &item {
+            gix::status::index_worktree::Item::DirectoryContents { entry, .. } => {
+                let include = matches!(entry.status, gix::dir::entry::Status::Untracked)
+                    || (include_ignored
+                        && matches!(entry.status, gix::dir::entry::Status::Ignored(_)));
+                if !include {
+                    continue;
+                }
+                entry
+            }
+            gix::status::index_worktree::Item::Rewrite { dirwalk_entry, .. } => {
+                if !matches!(dirwalk_entry.status, gix::dir::entry::Status::Untracked) {
+                    continue;
+                }
+                dirwalk_entry
+            }
+            _ => continue,
+        };
+        let path = entry.rela_path.to_string().replace('\\', "/");
+        if path.is_empty()
+            || path == ".git"
+            || path.starts_with(".git/")
+            || path == ".coderadar"
+            || path.starts_with(".coderadar/")
+        {
+            continue;
         }
-    };
-    let excludes = blob_exclusion_matcher();
-    let mut plans = Vec::with_capacity(chain.len().saturating_sub(start));
-    for commit in chain.iter().skip(start) {
-        plans.push(commit_plan_for_commit(&repo, commit, &excludes)?);
+        match entry.disk_kind {
+            Some(gix::dir::entry::Kind::Repository) => out.nested_repositories.push(path),
+            Some(gix::dir::entry::Kind::Directory) => {}
+            _ => out.files.push(path),
+        }
     }
-    Ok(plans)
+    out.files.sort();
+    out.files.dedup();
+    out.nested_repositories.sort();
+    out.nested_repositories.dedup();
+    Ok(out)
 }
 
 /// One branch name and where it points: its tip, whether the tip lies on
@@ -918,128 +852,6 @@ pub fn blob_bytes(repo_path: &str, sha: &str, path: &Path) -> Result<Vec<u8>, Gi
     }
 }
 
-fn commit_plan_for_commit(
-    repo: &gix::Repository,
-    commit: &gix::Commit<'_>,
-    excludes: &Option<ignore::gitignore::Gitignore>,
-) -> Result<CommitPlan, GitError> {
-    let tree = commit_tree(repo, commit)?;
-    let mut changed = Vec::new();
-    let mut deleted = Vec::new();
-    let mut renamed = Vec::new();
-    let parent_id = commit.parent_ids().next().map(|id| id.detach());
-    if let Some(parent_id) = parent_id {
-        let parent = repo.find_commit(parent_id).map_err(GitError::Commit)?;
-        let parent_tree = commit_tree(repo, &parent)?;
-        let changes = tree_diff(repo, &parent_tree, &tree, true)?;
-        for change in changes {
-            use gix::object::tree::diff::ChangeDetached as Change;
-            match change {
-                Change::Addition {
-                    location,
-                    entry_mode,
-                    ..
-                } => {
-                    if entry_mode.is_tree() || entry_mode.is_commit() {
-                        continue;
-                    }
-                    let path = bstr_location(location);
-                    if is_blob_eligible(&path, excludes) {
-                        changed.push(path);
-                    }
-                }
-                Change::Modification {
-                    location,
-                    entry_mode,
-                    ..
-                } => {
-                    if entry_mode.is_tree() || entry_mode.is_commit() {
-                        continue;
-                    }
-                    let path = bstr_location(location);
-                    if is_blob_eligible(&path, excludes) {
-                        changed.push(path);
-                    }
-                }
-                Change::Deletion {
-                    location,
-                    entry_mode,
-                    ..
-                } => {
-                    if entry_mode.is_tree() || entry_mode.is_commit() {
-                        continue;
-                    }
-                    let path = bstr_location(location);
-                    if is_indexable_path(&path) {
-                        deleted.push(path);
-                    }
-                }
-                Change::Rewrite {
-                    source_location,
-                    location,
-                    source_id,
-                    id,
-                    entry_mode,
-                    copy,
-                    ..
-                } => {
-                    if copy || entry_mode.is_tree() || entry_mode.is_commit() {
-                        continue;
-                    }
-                    let old_path = bstr_location(source_location);
-                    let new_path = bstr_location(location);
-                    if is_blob_eligible(&new_path, excludes) {
-                        changed.push(new_path.clone());
-                    }
-                    if is_indexable_path(&old_path) {
-                        deleted.push(old_path.clone());
-                    }
-                    if is_indexable_path(&old_path) && is_blob_eligible(&new_path, excludes) {
-                        let same_blob = source_id == id;
-                        if is_rename_pair(repo, source_id, id) {
-                            renamed.push(RenameEntry {
-                                old: old_path,
-                                new: new_path,
-                                similarity: same_blob.then_some(100),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        for path in indexable_tree_paths(&tree)? {
-            if is_blob_eligible(&path, excludes) {
-                changed.push(path);
-            }
-        }
-    }
-    let mut tree_paths = indexable_tree_paths(&tree)?;
-    changed.sort();
-    changed.dedup();
-    deleted.sort();
-    deleted.dedup();
-    tree_paths.sort();
-    tree_paths.dedup();
-    let committer = commit.committer().map_err(GitError::Commit)?;
-    let author = commit.author().map_err(GitError::Commit)?;
-    let committer_time = committer.time().map_err(GitError::Commit)?;
-    let author_time = author.time().map_err(GitError::Commit)?;
-    Ok(CommitPlan {
-        sha: commit.id.to_string(),
-        committer_ts: rfc3339_from_time(committer_time.seconds, committer_time.offset),
-        author_ts: rfc3339_from_time(author_time.seconds, author_time.offset),
-        parents: commit
-            .parent_ids()
-            .map(|id| id.detach().to_string())
-            .collect(),
-        changed,
-        deleted,
-        tree: tree_paths,
-        renamed,
-    })
-}
-
 fn is_indexable_path(path: &Path) -> bool {
     let name = path.to_string_lossy();
     let mut language = path
@@ -1056,62 +868,6 @@ fn is_indexable_path(path: &Path) -> bool {
     CodeGraph::ts_language(&language).is_some()
 }
 
-fn is_blob_eligible(path: &Path, excludes: &Option<ignore::gitignore::Gitignore>) -> bool {
-    if !is_indexable_path(path) {
-        return false;
-    }
-    match excludes {
-        None => true,
-        Some(matcher) => !crate::path_excluded(matcher, path, false),
-    }
-}
-
-fn blob_exclusion_matcher() -> Option<ignore::gitignore::Gitignore> {
-    let patterns = crate::active_config().database.blob_exclude.clone();
-    let mut builder = ignore::gitignore::GitignoreBuilder::new("");
-    for pattern in &patterns {
-        let _ = builder.add_line(None, pattern);
-    }
-    builder.build().ok()
-}
-
-fn rfc3339_from_time(seconds: i64, offset_seconds: i32) -> String {
-    let offset = offset_seconds / 60;
-    let local = seconds + i64::from(offset) * 60;
-    let days = local.div_euclid(86_400);
-    let secs = local.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let sign = if offset < 0 { '-' } else { '+' };
-    let magnitude = offset.abs();
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
-        secs / 3_600,
-        (secs % 3_600) / 60,
-        secs % 60,
-        magnitude / 60,
-        magnitude % 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i32, u8, u8) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u8;
-    let month = if month_prime < 10 {
-        (month_prime + 3) as u8
-    } else {
-        (month_prime - 9) as u8
-    };
-    let year = if month <= 2 { year + 1 } else { year } as i32;
-    (year, month, day)
-}
-
 #[derive(Debug)]
 pub enum GitError {
     Open(gix::Error),
@@ -1126,9 +882,6 @@ pub enum GitError {
     UnknownRevision(String),
     /// P5a.1: the branch argument resolves to nothing committish.
     UnknownBranch(String),
-    /// P5a.1: `from` resolved, but is not on the branch's first-parent
-    /// chain — refusing beats silently re-ingesting or skipping history.
-    NotAncestor(String),
     /// P5a.1: `path` names no blob in `sha`'s tree (or names a tree).
     PathNotFound {
         sha: String,
@@ -1330,240 +1083,6 @@ mod revision_tests {
 }
 
 #[cfg(test)]
-mod ingest_plan_tests {
-    use super::*;
-    use crate::fs::git_test_support as ts;
-
-    fn linear_repo() -> (tempfile::TempDir, Vec<String>) {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        ts::stage(dir.path(), &["a.py"]);
-        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
-        ts::write_files(dir.path(), &[("a.py", "x = 2\n"), ("b.py", "y = 3\n")]);
-        ts::stage(dir.path(), &["a.py", "b.py"]);
-        let c2 = ts::commit_index(dir.path(), "HEAD", "c2", &[&c1]);
-        ts::remove_files(dir.path(), &["b.py"]);
-        ts::stage(dir.path(), &["b.py"]);
-        let c3 = ts::commit_index(dir.path(), "HEAD", "c3", &[&c2]);
-        (dir, vec![c1, c2, c3])
-    }
-
-    fn assert_rfc3339_shape(ts: &str) {
-        assert_eq!(
-            ts.len(),
-            25,
-            "RFC3339 second precision with offset, got {ts}"
-        );
-        assert_eq!(ts.as_bytes()[10], b'T');
-        assert!(ts.ends_with(":00"), "offset must carry minutes, got {ts}");
-    }
-
-    #[test]
-    fn linear_history_plans_oldest_first_with_delta_and_tree() {
-        let (dir, shas) = linear_repo();
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans.len(), 3);
-        for (plan, sha) in plans.iter().zip(shas.iter()) {
-            assert_eq!(&plan.sha, sha);
-            assert_rfc3339_shape(&plan.committer_ts);
-            assert_rfc3339_shape(&plan.author_ts);
-        }
-        assert!(plans[0].parents.is_empty());
-        assert_eq!(plans[1].parents, vec![plans[0].sha.clone()]);
-        assert_eq!(plans[2].parents, vec![plans[1].sha.clone()]);
-        assert_eq!(plans[0].changed, vec![PathBuf::from("a.py")]);
-        assert!(plans[0].deleted.is_empty());
-        assert_eq!(plans[0].tree, vec![PathBuf::from("a.py")]);
-        assert_eq!(
-            plans[1].changed,
-            vec![PathBuf::from("a.py"), PathBuf::from("b.py")]
-        );
-        assert_eq!(
-            plans[1].tree,
-            vec![PathBuf::from("a.py"), PathBuf::from("b.py")]
-        );
-        assert!(plans[2].changed.is_empty());
-        assert_eq!(plans[2].deleted, vec![PathBuf::from("b.py")]);
-        assert_eq!(plans[2].tree, vec![PathBuf::from("a.py")]);
-    }
-
-    #[test]
-    fn from_is_exclusive_and_must_be_an_ancestor() {
-        let (dir, shas) = linear_repo();
-        let root = dir.path().to_str().unwrap();
-        let after_first = plan_ingest(root, "HEAD", Some(&shas[0])).unwrap();
-        assert_eq!(after_first.len(), 2);
-        assert_eq!(after_first[0].sha, shas[1]);
-        let after_tip = plan_ingest(root, "HEAD", Some(&shas[2])).unwrap();
-        assert!(after_tip.is_empty());
-        assert!(matches!(
-            plan_ingest(root, "nope", None),
-            Err(GitError::UnknownBranch(_))
-        ));
-        assert!(matches!(
-            plan_ingest(root, "HEAD", Some("deadbeef")),
-            Err(GitError::UnknownRevision(_))
-        ));
-    }
-
-    #[test]
-    fn blob_bytes_round_trips_each_commit() {
-        let (dir, shas) = linear_repo();
-        let root = dir.path().to_str().unwrap();
-        let first = blob_bytes(root, &shas[0], Path::new("a.py")).unwrap();
-        assert_eq!(first, b"x = 1\n");
-        let second = blob_bytes(root, &shas[1], Path::new("a.py")).unwrap();
-        assert_eq!(second, b"x = 2\n");
-        assert!(matches!(
-            blob_bytes(root, &shas[0], Path::new("missing.py")),
-            Err(GitError::PathNotFound { .. })
-        ));
-    }
-
-    #[test]
-    fn blob_bytes_preserves_crlf_raw() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_bytes(dir.path(), &[("crlf.py", b"x = 1\r\ny = 2\r\n")]);
-        ts::stage(dir.path(), &["crlf.py"]);
-        let sha = ts::commit_index(dir.path(), "HEAD", "crlf", &[]);
-        let got = blob_bytes(dir.path().to_str().unwrap(), &sha, Path::new("crlf.py")).unwrap();
-        assert_eq!(got, b"x = 1\r\ny = 2\r\n");
-    }
-
-    #[test]
-    fn rename_lists_new_path_changed_and_old_path_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_files(dir.path(), &[("old.py", "x = 1\n")]);
-        ts::stage(dir.path(), &["old.py"]);
-        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
-        ts::write_files(dir.path(), &[("new.py", "x = 1\n")]);
-        std::fs::remove_file(dir.path().join("old.py")).unwrap();
-        ts::stage(dir.path(), &["new.py", "old.py"]);
-        let c2 = ts::commit_index(dir.path(), "HEAD", "rename", &[&c1]);
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans.len(), 2);
-        assert_eq!(plans[1].sha, c2);
-        assert_eq!(plans[1].changed, vec![PathBuf::from("new.py")]);
-        assert_eq!(plans[1].deleted, vec![PathBuf::from("old.py")]);
-        assert_eq!(plans[1].tree, vec![PathBuf::from("new.py")]);
-        assert_eq!(
-            plans[1].renamed,
-            vec![RenameEntry {
-                old: PathBuf::from("old.py"),
-                new: PathBuf::from("new.py"),
-                similarity: Some(100),
-            }]
-        );
-        assert!(plans[0].renamed.is_empty());
-    }
-
-    #[test]
-    fn a_content_changing_rename_records_no_score_it_cannot_measure() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_files(dir.path(), &[("old.py", "x = 1\ny = 2\nz = 3\nw = 4\n")]);
-        ts::stage(dir.path(), &["old.py"]);
-        let c1 = ts::commit_index(dir.path(), "HEAD", "c1", &[]);
-        ts::write_files(dir.path(), &[("new.py", "x = 1\ny = 2\nz = 3\nw = 5\n")]);
-        std::fs::remove_file(dir.path().join("old.py")).unwrap();
-        ts::stage(dir.path(), &["new.py", "old.py"]);
-        let c2 = ts::commit_index(dir.path(), "HEAD", "rename", &[&c1]);
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans[1].sha, c2);
-        assert_eq!(plans[1].renamed.len(), 1, "{:?}", plans[1].renamed);
-        assert_eq!(plans[1].renamed[0].old, PathBuf::from("old.py"));
-        assert_eq!(plans[1].renamed[0].new, PathBuf::from("new.py"));
-        assert_eq!(plans[1].renamed[0].similarity, None);
-    }
-
-    #[test]
-    fn merge_without_first_parent_change_plans_empty_while_resolution_plans() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        ts::stage(dir.path(), &["a.py"]);
-        let base = ts::commit_index(dir.path(), "HEAD", "base", &[]);
-        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
-        ts::stage(dir.path(), &["a.py"]);
-        let main = ts::commit_index(dir.path(), "HEAD", "main", &[&base]);
-        ts::read_tree(dir.path(), &ts::tree_id(dir.path(), &base));
-        ts::write_files(dir.path(), &[("side.py", "s = 1\n")]);
-        ts::stage(dir.path(), &["side.py"]);
-        let side = ts::commit_index(dir.path(), "refs/heads/side", "side", &[&base]);
-        ts::read_tree(dir.path(), &ts::tree_id(dir.path(), &main));
-        let merged = ts::commit_index(dir.path(), "HEAD", "merge", &[&main, &side]);
-        ts::write_files(dir.path(), &[("resolved.py", "r = 1\n")]);
-        ts::stage(dir.path(), &["resolved.py"]);
-        let resolved = ts::commit_index(dir.path(), "HEAD", "resolve", &[&merged, &side]);
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        let shas: Vec<String> = plans.iter().map(|plan| plan.sha.clone()).collect();
-        assert_eq!(
-            shas,
-            vec![base.clone(), main.clone(), merged.clone(), resolved.clone()]
-        );
-        let empty_merge = plans.iter().find(|p| p.sha == merged).unwrap();
-        assert!(empty_merge.changed.is_empty());
-        assert!(empty_merge.deleted.is_empty());
-        assert_eq!(empty_merge.tree, vec![PathBuf::from("a.py")]);
-        let resolution = plans.iter().find(|p| p.sha == resolved).unwrap();
-        assert_eq!(resolution.changed, vec![PathBuf::from("resolved.py")]);
-        assert_eq!(
-            resolution.tree,
-            vec![PathBuf::from("a.py"), PathBuf::from("resolved.py")]
-        );
-        assert!(matches!(
-            plan_ingest(root, "HEAD", Some(&side)),
-            Err(GitError::NotAncestor(_))
-        ));
-    }
-
-    #[test]
-    fn tied_stamps_reach_the_caller_unnudged() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        let date = "1700000000 +0000";
-        ts::write_files(dir.path(), &[("a.py", "x = 1\n")]);
-        ts::stage(dir.path(), &["a.py"]);
-        let c1 = ts::commit_index_at(dir.path(), "HEAD", "c1", &[], date);
-        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
-        ts::stage(dir.path(), &["a.py"]);
-        let _c2 = ts::commit_index_at(dir.path(), "HEAD", "c2", &[&c1], date);
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans.len(), 2);
-        assert_eq!(plans[0].committer_ts, plans[1].committer_ts);
-        assert_eq!(plans[0].committer_ts, "2023-11-14T22:13:20+00:00");
-    }
-
-    #[test]
-    fn secret_shaped_paths_stay_in_tree_but_leave_changed() {
-        let dir = tempfile::tempdir().unwrap();
-        ts::init(dir.path());
-        ts::write_files(
-            dir.path(),
-            &[("a.py", "x = 1\n"), ("my_secret_helper.py", "token = 1\n")],
-        );
-        ts::stage(dir.path(), &["a.py", "my_secret_helper.py"]);
-        ts::commit_index(dir.path(), "HEAD", "c1", &[]);
-        let root = dir.path().to_str().unwrap();
-        let plans = plan_ingest(root, "HEAD", None).unwrap();
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].changed, vec![PathBuf::from("a.py")]);
-        assert_eq!(
-            plans[0].tree,
-            vec![PathBuf::from("a.py"), PathBuf::from("my_secret_helper.py")]
-        );
-    }
-}
-
-#[cfg(test)]
 mod fork_point_tests {
     use super::*;
     use crate::fs::git_test_support as ts;
@@ -1632,8 +1151,6 @@ mod fork_point_tests {
         let m3 = ts::rev_parse(dir.path(), "main");
         ts::commit_index(dir.path(), "refs/heads/feature", "merge main", &[&f1, &m3]);
         assert_eq!(fork_point(root, "feature", "main").unwrap(), m2);
-        let plan = plan_ingest(root, "feature", Some(&m2)).unwrap();
-        assert_eq!(plan.len(), 2, "merge resolution + branch tip: {plan:?}");
     }
 
     #[test]

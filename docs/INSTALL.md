@@ -429,7 +429,7 @@ annotations back from OKFgraph.
 python rust/cutover.py --verify      # reference CLI parity + command coverage (4/4)
 python rust/smoke.py                 # release binary, clean dir, MCP handshake
 python rust/cli_parity.py            # CLI contract vs. the Python reference
-python rust/mcp_conformance.py       # 69 tools, 3 resources
+python rust/mcp_conformance.py       # 80 tools, 3 resources
 python rust/import_surface.py --check
 ```
 

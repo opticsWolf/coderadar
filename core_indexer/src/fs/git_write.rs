@@ -20,6 +20,7 @@ use crate::fs::git::{self, GitError};
 
 pub const MARKS_PREFIX: &str = "refs/coderadar/marks/";
 pub const CHECKPOINTS_PREFIX: &str = "refs/coderadar/checkpoints/";
+pub const STASHES_PREFIX: &str = "refs/coderadar/stashes/";
 pub const BACKUP_PREFIX: &str = "refs/coderadar/backup/";
 
 /// Structured write refusal / failure. `Display` always starts with the
@@ -30,6 +31,7 @@ pub enum GitWriteError {
     Disabled(String),
     DirtyWorktree(Vec<String>),
     MergeConflict(Vec<String>),
+    RebaseConflict { commit: String, paths: Vec<String> },
     ProtectedRef(String),
     Invalid(String),
     Git(String),
@@ -50,6 +52,11 @@ impl std::fmt::Display for GitWriteError {
             GitWriteError::MergeConflict(paths) => write!(
                 f,
                 "MergeConflict: merge aborted with unresolved conflicts: {}",
+                paths.join(", ")
+            ),
+            GitWriteError::RebaseConflict { commit, paths } => write!(
+                f,
+                "MergeConflict: rebase aborted at commit {commit} with unresolved conflicts: {}",
                 paths.join(", ")
             ),
             GitWriteError::ProtectedRef(message) => write!(f, "ProtectedRef: {message}"),
@@ -1139,6 +1146,150 @@ fn workspace_files(
     Ok(files)
 }
 
+fn workspace_kind_for(path: &Path, meta: &std::fs::Metadata) -> gix::objs::tree::EntryKind {
+    if meta.file_type().is_symlink() {
+        gix::objs::tree::EntryKind::Link
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = path;
+            if meta.permissions().mode() & 0o111 != 0 {
+                gix::objs::tree::EntryKind::BlobExecutable
+            } else {
+                gix::objs::tree::EntryKind::Blob
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            gix::objs::tree::EntryKind::Blob
+        }
+    }
+}
+
+fn tracked_workspace_paths(repo: &gix::Repository) -> Result<BTreeSet<String>, GitWriteError> {
+    let mut paths = BTreeSet::new();
+    if let Ok(index) = repo.open_index() {
+        for entry in index.entries() {
+            if entry.stage_raw() != 0 {
+                continue;
+            }
+            let rel = entry.path(&index).to_string().replace('\\', "/");
+            if !rel.is_empty() {
+                paths.insert(rel);
+            }
+        }
+    }
+    if let Some(head) = head_commit_id(repo) {
+        let commit = repo
+            .find_commit(head)
+            .map_err(|error| git_err("head commit", error))?;
+        let tree = commit
+            .tree_id()
+            .map_err(|error| git_err("head tree", error))?
+            .detach();
+        for rel in tree_paths(repo, tree)?.into_keys() {
+            paths.insert(rel);
+        }
+    }
+    Ok(paths)
+}
+
+/// Workspace snapshot inputs. Regular checkpoints honor `.gitignore`; recovery
+/// snapshots pass `include_tracked = true` so tracked files matched by ignore
+/// rules (for example `git add -f`) are still captured.
+fn snapshot_workspace_files(
+    repo: &gix::Repository,
+    root: &Path,
+    include_tracked: bool,
+) -> Result<Vec<WorkspaceFile>, GitWriteError> {
+    let mut files = workspace_files(root, None)?;
+    if !include_tracked {
+        return Ok(files);
+    }
+    let mut seen: BTreeSet<String> = files.iter().map(|file| file.rel.clone()).collect();
+    for rel in tracked_workspace_paths(repo)? {
+        if rel.is_empty()
+            || rel == ".git"
+            || rel.starts_with(".git/")
+            || rel == ".coderadar"
+            || rel.starts_with(".coderadar/")
+            || seen.contains(&rel)
+        {
+            continue;
+        }
+        let path = root.join(&rel);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        let kind = workspace_kind_for(&path, &meta);
+        files.push(WorkspaceFile {
+            rel: rel.clone(),
+            path,
+            kind,
+        });
+        seen.insert(rel);
+    }
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(files)
+}
+
+fn unique_shadow_id(
+    repo: &gix::Repository,
+    prefix: &str,
+    stem: &str,
+) -> Result<String, GitWriteError> {
+    let base = format!("{stem}-{}", now_millis());
+    let mut candidate = base.clone();
+    let mut suffix = 0u32;
+    loop {
+        let full = shadow_full(prefix, &candidate)?;
+        if repo.find_reference(full.as_bstr()).is_err() {
+            return Ok(candidate);
+        }
+        suffix += 1;
+        candidate = format!("{base}-{suffix}");
+    }
+}
+
+fn write_shadow_checkpoint(
+    repo: &gix::Repository,
+    root: &Path,
+    checkpoint_id: &str,
+    message: &str,
+    include_tracked: bool,
+) -> Result<(String, gix::ObjectId, gix::ObjectId, Vec<WorkspaceFile>), GitWriteError> {
+    let full = shadow_full(CHECKPOINTS_PREFIX, checkpoint_id)?;
+    if repo.find_reference(full.as_bstr()).is_ok() {
+        return Err(GitWriteError::ProtectedRef(format!(
+            "checkpoint {checkpoint_id:?} already exists"
+        )));
+    }
+    let files = snapshot_workspace_files(repo, root, include_tracked)?;
+    let tree = write_workspace_tree(repo, root, &files)?;
+    let (committer, author) = setup_author_committer(repo);
+    let committer_ref = committer.signature_ref();
+    let author_ref = author.signature_ref();
+    let parents: Vec<gix::ObjectId> = head_commit_id(repo).into_iter().collect();
+    let commit = repo
+        .new_commit_as(committer_ref, author_ref, message, tree, parents)
+        .map_err(|error| git_err("write checkpoint commit", error))?
+        .id;
+    let edit = RefEdit::update(
+        full.clone(),
+        Target::Object(commit),
+        PreviousValue::MustNotExist,
+        format!("coderadar: create checkpoint {checkpoint_id}"),
+    );
+    apply_ref_edits(repo, vec![edit])?;
+    Ok((full.to_string(), tree, commit, files))
+}
+
 fn write_workspace_tree(
     repo: &gix::Repository,
     root: &Path,
@@ -1231,7 +1382,7 @@ pub fn create_checkpoint(
             "checkpoint {checkpoint_id:?} already exists"
         )));
     }
-    let files = workspace_files(&root, None)?;
+    let files = snapshot_workspace_files(&repo, &root, true)?;
     if dry_run {
         return Ok(json!({
             "action": "checkpoint-create",
@@ -1244,23 +1395,9 @@ pub fn create_checkpoint(
         }));
     }
     gate(allow_write, "checkpoint create")?;
-    let tree = write_workspace_tree(&repo, &root, &files)?;
-    let (committer, author) = setup_author_committer(&repo);
-    let committer_ref = committer.signature_ref();
-    let author_ref = author.signature_ref();
-    let parents: Vec<gix::ObjectId> = head_commit_id(&repo).into_iter().collect();
     let commit_message = message.unwrap_or("coderadar checkpoint");
-    let commit = repo
-        .new_commit_as(committer_ref, author_ref, commit_message, tree, parents)
-        .map_err(|error| git_err("write checkpoint commit", error))?
-        .id;
-    let edit = RefEdit::update(
-        full.clone(),
-        Target::Object(commit),
-        PreviousValue::MustNotExist,
-        format!("coderadar: create checkpoint {checkpoint_id}"),
-    );
-    apply_ref_edits(&repo, vec![edit])?;
+    let (_, tree, commit, files) =
+        write_shadow_checkpoint(&repo, &root, &checkpoint_id, commit_message, true)?;
     Ok(json!({
         "action": "checkpoint-create",
         "id": checkpoint_id,
@@ -1405,6 +1542,113 @@ pub fn prune_checkpoints(
         "keep": keep,
         "kept": kept,
         "deleted": removed.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        "dry_run": false,
+    }))
+}
+
+// ── Checkpoint restore ──────────────────────────────────────────────────
+
+fn index_workspace_paths(repo: &gix::Repository) -> Result<BTreeSet<String>, GitWriteError> {
+    let mut paths = BTreeSet::new();
+    let index = repo
+        .open_index()
+        .map_err(|error| git_err("cannot read index", error))?;
+    for entry in index.entries() {
+        if entry.stage_raw() != 0 {
+            continue;
+        }
+        let rel = entry.path(&index).to_string().replace('\\', "/");
+        if !rel.is_empty() && rel != ".git" && !rel.starts_with(".git/") {
+            paths.insert(rel);
+        }
+    }
+    Ok(paths)
+}
+
+pub fn restore_checkpoint(
+    repo_path: &str,
+    id: &str,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    let full = shadow_full(CHECKPOINTS_PREFIX, id)?;
+    let mut reference = repo
+        .find_reference(full.as_bstr())
+        .map_err(|_| GitWriteError::Invalid(format!("checkpoint {id:?} does not exist")))?;
+    let commit_oid = reference
+        .peel_to_id()
+        .map_err(|error| git_err("cannot resolve checkpoint", error))?
+        .detach();
+    let snapshot_tree = repo
+        .find_commit(commit_oid)
+        .map_err(|error| git_err("checkpoint commit", error))?
+        .tree_id()
+        .map_err(|error| git_err("checkpoint tree", error))?
+        .detach();
+    let root = repo
+        .workdir()
+        .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
+        .to_path_buf();
+    let head_before = head_commit_id(&repo);
+    let old_head_tree = match head_before {
+        Some(head) => Some(
+            repo.find_commit(head)
+                .map_err(|error| git_err("head commit", error))?
+                .tree_id()
+                .map_err(|error| git_err("head tree", error))?
+                .detach(),
+        ),
+        None => None,
+    };
+    let target_files: Vec<String> = tree_paths(&repo, snapshot_tree)?.into_keys().collect();
+    if dry_run {
+        let planned_id = unique_shadow_id(&repo, CHECKPOINTS_PREFIX, "pre-restore")?;
+        return Ok(json!({
+            "action": "checkpoint-restore",
+            "id": id,
+            "ref": full.to_string(),
+            "commit": commit_oid.to_string(),
+            "tree": snapshot_tree.to_string(),
+            "files": target_files,
+            "file_count": target_files.len(),
+            "removed": [],
+            "checkpoint_id": planned_id,
+            "checkpoint_ref": Value::Null,
+            "pre_restore_checkpoint": Value::Null,
+            "checkpoint_commit": Value::Null,
+            "dry_run": true,
+        }));
+    }
+    gate(allow_write, "checkpoint restore")?;
+    let checkpoint_id = unique_shadow_id(&repo, CHECKPOINTS_PREFIX, "pre-restore")?;
+    let checkpoint_message = format!("coderadar auto-checkpoint before restoring checkpoint {id}");
+    let (checkpoint_ref, checkpoint_tree, checkpoint_commit, checkpoint_files) =
+        write_shadow_checkpoint(&repo, &root, &checkpoint_id, &checkpoint_message, true)?;
+    let mut old_paths = match old_head_tree {
+        Some(tree) => tree_paths(&repo, tree)?
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        None => BTreeSet::new(),
+    };
+    old_paths.extend(index_workspace_paths(&repo)?);
+    let removed = materialize_tree_paths(&repo, &old_paths, snapshot_tree)?;
+    Ok(json!({
+        "action": "checkpoint-restore",
+        "id": id,
+        "ref": full.to_string(),
+        "commit": commit_oid.to_string(),
+        "tree": snapshot_tree.to_string(),
+        "files": target_files,
+        "file_count": target_files.len(),
+        "removed": removed,
+        "checkpoint_id": checkpoint_id,
+        "checkpoint_ref": checkpoint_ref,
+        "pre_restore_checkpoint": checkpoint_ref,
+        "checkpoint_commit": checkpoint_commit.to_string(),
+        "checkpoint_tree": checkpoint_tree.to_string(),
+        "checkpoint_file_count": checkpoint_files.len(),
+        "head": head_before.map(|oid| oid.to_string()),
         "dry_run": false,
     }))
 }
@@ -1769,25 +2013,24 @@ fn remove_empty_parents(path: &Path, stop: &Path) {
     }
 }
 
-fn materialize_tree(
+fn materialize_tree_paths(
     repo: &gix::Repository,
-    old_tree: Option<gix::ObjectId>,
+    old_paths: &BTreeSet<String>,
     new_tree: gix::ObjectId,
-) -> Result<(), GitWriteError> {
+) -> Result<Vec<String>, GitWriteError> {
     let work_dir = repo
         .workdir()
         .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
         .to_path_buf();
-    let old_files = match old_tree {
-        Some(tree) => tree_paths(repo, tree)?,
-        None => BTreeMap::new(),
-    };
     let new_files = tree_paths(repo, new_tree)?;
-    for path in old_files.keys() {
+    let mut removed = Vec::new();
+    for path in old_paths {
         if !new_files.contains_key(path) {
             let target = work_dir.join(path);
-            let _ = std::fs::remove_file(&target);
-            remove_empty_parents(&target, &work_dir);
+            if std::fs::remove_file(&target).is_ok() {
+                removed.push(path.clone());
+                remove_empty_parents(&target, &work_dir);
+            }
         }
     }
     let mut index_file = repo
@@ -1820,6 +2063,19 @@ fn materialize_tree(
             gix_fs::SharedPermissions::Umask,
         )
         .map_err(|error| git_err("write index", error))?;
+    Ok(removed)
+}
+
+fn materialize_tree(
+    repo: &gix::Repository,
+    old_tree: Option<gix::ObjectId>,
+    new_tree: gix::ObjectId,
+) -> Result<(), GitWriteError> {
+    let old_paths: BTreeSet<String> = match old_tree {
+        Some(tree) => tree_paths(repo, tree)?.into_keys().collect(),
+        None => BTreeSet::new(),
+    };
+    materialize_tree_paths(repo, &old_paths, new_tree)?;
     Ok(())
 }
 
@@ -1854,13 +2110,194 @@ fn move_head_to_commit(
 
 // ── Switch ──────────────────────────────────────────────────────────────
 
+fn changed_tree_paths(
+    repo: &gix::Repository,
+    old_tree: Option<gix::ObjectId>,
+    new_tree: gix::ObjectId,
+) -> Result<BTreeSet<String>, GitWriteError> {
+    let old_files = match old_tree {
+        Some(tree) => tree_paths(repo, tree)?,
+        None => BTreeMap::new(),
+    };
+    let new_files = tree_paths(repo, new_tree)?;
+    let mut changed = BTreeSet::new();
+    for (path, id) in &old_files {
+        if new_files.get(path) != Some(id) {
+            changed.insert(path.clone());
+        }
+    }
+    for path in new_files.keys() {
+        if !old_files.contains_key(path) {
+            changed.insert(path.clone());
+        }
+    }
+    Ok(changed)
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    left.strip_prefix(right)
+        .is_some_and(|rest| rest.starts_with('/'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Clone)]
+enum SavedWorktree {
+    Missing,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+struct SavedDirtyState {
+    worktree: BTreeMap<String, SavedWorktree>,
+    index_entries: BTreeMap<String, Vec<gix::index::Entry>>,
+}
+
+fn capture_dirty_state(
+    repo: &gix::Repository,
+    root: &Path,
+    dirty_paths: &[String],
+) -> Result<SavedDirtyState, GitWriteError> {
+    let index = repo.open_index().ok();
+    let mut worktree = BTreeMap::new();
+    let mut index_entries = BTreeMap::new();
+    for rel in dirty_paths {
+        let path = root.join(rel);
+        let saved = match std::fs::symlink_metadata(&path) {
+            Err(_) => SavedWorktree::Missing,
+            Ok(meta) if meta.file_type().is_symlink() => SavedWorktree::Symlink(
+                std::fs::read_link(&path)
+                    .map_err(|error| GitWriteError::Git(format!("read link {rel}: {error}")))?,
+            ),
+            Ok(meta) if meta.is_file() => SavedWorktree::File(
+                std::fs::read(&path)
+                    .map_err(|error| GitWriteError::Git(format!("read {rel}: {error}")))?,
+            ),
+            Ok(_) => continue,
+        };
+        worktree.insert(rel.clone(), saved);
+        if let Some(index) = &index {
+            let entries: Vec<gix::index::Entry> = index
+                .entries()
+                .iter()
+                .filter(|entry| entry.path(index) == BStr::new(rel))
+                .cloned()
+                .collect();
+            index_entries.insert(rel.clone(), entries);
+        }
+    }
+    Ok(SavedDirtyState {
+        worktree,
+        index_entries,
+    })
+}
+
+fn remove_path_for_restore(path: &Path) -> Result<(), GitWriteError> {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => Ok(()),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)
+            .map_err(|error| GitWriteError::Git(format!("remove {}: {error}", path.display()))),
+        Ok(_) => std::fs::remove_file(path)
+            .map_err(|error| GitWriteError::Git(format!("remove {}: {error}", path.display()))),
+    }
+}
+
+fn restore_saved_worktree(
+    root: &Path,
+    worktree: &BTreeMap<String, SavedWorktree>,
+) -> Result<(), GitWriteError> {
+    for (rel, saved) in worktree {
+        let path = root.join(rel);
+        match saved {
+            SavedWorktree::Missing => remove_path_for_restore(&path)?,
+            SavedWorktree::File(bytes) => {
+                remove_path_for_restore(&path)?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        GitWriteError::Git(format!("create {}: {error}", parent.display()))
+                    })?;
+                }
+                std::fs::write(&path, bytes)
+                    .map_err(|error| GitWriteError::Git(format!("write {rel}: {error}")))?;
+            }
+            SavedWorktree::Symlink(target) => {
+                remove_path_for_restore(&path)?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        GitWriteError::Git(format!("create {}: {error}", parent.display()))
+                    })?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &path)
+                    .map_err(|error| GitWriteError::Git(format!("link {rel}: {error}")))?;
+                #[cfg(windows)]
+                {
+                    let result = if target.is_dir() {
+                        std::os::windows::fs::symlink_dir(target, &path)
+                    } else {
+                        std::os::windows::fs::symlink_file(target, &path)
+                    };
+                    result.map_err(|error| GitWriteError::Git(format!("link {rel}: {error}")))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_saved_index(
+    repo: &gix::Repository,
+    state: &SavedDirtyState,
+) -> Result<(), GitWriteError> {
+    if state.index_entries.is_empty() {
+        return Ok(());
+    }
+    let mut index = repo
+        .open_index()
+        .map_err(|error| git_err("cannot read index", error))?;
+    let dirty: BTreeSet<&str> = state.index_entries.keys().map(String::as_str).collect();
+    index.remove_entries(|_, path, _| {
+        let rel = path.to_string().replace('\\', "/");
+        dirty.contains(rel.as_str())
+    });
+    for (rel, entries) in &state.index_entries {
+        for entry in entries {
+            index.dangerously_push_entry(
+                entry.stat,
+                entry.id,
+                entry.flags,
+                entry.mode,
+                BStr::new(rel),
+            );
+        }
+    }
+    index.sort_entries();
+    index.remove_tree();
+    index
+        .write(
+            gix::index::write::Options::default(),
+            gix_fs::SharedPermissions::Umask,
+        )
+        .map_err(|error| git_err("write index", error))?;
+    Ok(())
+}
+
 pub fn switch_branch(
     repo_path: &str,
     branch: &str,
+    keep_dirty: bool,
     dry_run: bool,
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    let root = repo
+        .workdir()
+        .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
+        .to_path_buf();
     let full = branch_full(branch)?;
     let mut reference = repo
         .find_reference(full.as_bstr())
@@ -1869,9 +2306,67 @@ pub fn switch_branch(
         .peel_to_id()
         .map_err(|error| git_err("cannot resolve branch", error))?
         .detach();
-    ensure_clean(repo_path)?;
     let old_head = head_commit_id(&repo);
     let old_ref = current_head_ref(&repo);
+    let old_tree = match old_head {
+        Some(head) => Some(
+            repo.find_commit(head)
+                .map_err(|error| git_err("head commit", error))?
+                .tree_id()
+                .map_err(|error| git_err("head tree", error))?
+                .detach(),
+        ),
+        None => None,
+    };
+    let new_tree = repo
+        .find_commit(target_commit)
+        .map_err(|error| git_err("target commit", error))?
+        .tree_id()
+        .map_err(|error| git_err("target tree", error))?
+        .detach();
+    let dirty = git::dirty_paths(repo_path)?;
+    let changed = changed_tree_paths(&repo, old_tree, new_tree)?;
+    let overlapping: Vec<String> = dirty
+        .iter()
+        .filter(|path| changed.iter().any(|other| paths_overlap(path, other)))
+        .cloned()
+        .collect();
+    let non_overlapping: Vec<String> = dirty
+        .iter()
+        .filter(|path| !overlapping.contains(path))
+        .cloned()
+        .collect();
+    let blocked = !dirty.is_empty() && (!keep_dirty || !overlapping.is_empty());
+    if blocked {
+        if dry_run {
+            return Ok(json!({
+                "action": "switch",
+                "branch": branch,
+                "ref": full.to_string(),
+                "commit": target_commit.to_string(),
+                "previous": old_head.map(|id| id.to_string()),
+                "switched": false,
+                "dry_run": true,
+                "blocked": true,
+                "dirty_paths": dirty,
+                "overlapping_paths": overlapping,
+                "non_overlapping_paths": non_overlapping,
+                "overlap": !overlapping.is_empty(),
+                "suggested_keep_dirty": !keep_dirty && overlapping.is_empty(),
+                "suggestion": if !keep_dirty && overlapping.is_empty() {
+                    json!("--keep-dirty")
+                } else {
+                    Value::Null
+                },
+            }));
+        }
+        let refusal_paths = if keep_dirty {
+            overlapping
+        } else {
+            dirty.clone()
+        };
+        return Err(GitWriteError::DirtyWorktree(refusal_paths));
+    }
     if old_ref.as_ref().is_some_and(|name| name == &full) {
         return Ok(json!({
             "action": "switch",
@@ -1892,28 +2387,23 @@ pub fn switch_branch(
             "previous": old_head.map(|id| id.to_string()),
             "backup": Value::Null,
             "switched": true,
+            "keep_dirty": keep_dirty,
+            "preserved_paths": if keep_dirty { dirty } else { Vec::new() },
             "dry_run": true,
         }));
     }
     gate(allow_write, "switch")?;
-    let backup = create_backup_ref(&repo, old_head)?;
-    let old_tree = match old_head {
-        Some(head) => Some(
-            repo.find_commit(head)
-                .map_err(|error| git_err("head commit", error))?
-                .tree_id()
-                .map_err(|error| git_err("head tree", error))?
-                .detach(),
-        ),
-        None => None,
+    let saved = if dirty.is_empty() {
+        None
+    } else {
+        Some(capture_dirty_state(&repo, &root, &dirty)?)
     };
-    let new_tree = repo
-        .find_commit(target_commit)
-        .map_err(|error| git_err("target commit", error))?
-        .tree_id()
-        .map_err(|error| git_err("target tree", error))?
-        .detach();
+    let backup = create_backup_ref(&repo, old_head)?;
     materialize_tree(&repo, old_tree, new_tree)?;
+    if let Some(saved) = saved {
+        restore_saved_worktree(&root, &saved.worktree)?;
+        restore_saved_index(&repo, &saved)?;
+    }
     let edit = RefEdit::update(
         full_name("HEAD")?,
         Target::Symbolic(full.clone()),
@@ -1929,6 +2419,8 @@ pub fn switch_branch(
         "previous": old_head.map(|id| id.to_string()),
         "backup": backup,
         "switched": true,
+        "keep_dirty": keep_dirty,
+        "preserved_paths": if keep_dirty { dirty } else { Vec::new() },
         "dry_run": false,
     }))
 }
@@ -2181,6 +2673,906 @@ pub fn merge_branch(
         "merged": true,
         "hooks_run": false,
         "signed": false,
+        "dry_run": false,
+    }))
+}
+
+// ── History operations (cherry-pick / revert / rebase) ──────────────────
+
+fn commit_tree_id(
+    repo: &gix::Repository,
+    commit_oid: gix::ObjectId,
+) -> Result<gix::ObjectId, GitWriteError> {
+    Ok(repo
+        .find_commit(commit_oid)
+        .map_err(|error| git_err("find commit", error))?
+        .tree_id()
+        .map_err(|error| git_err("commit tree", error))?
+        .detach())
+}
+
+fn merge_trees_clean(
+    repo: &gix::Repository,
+    ancestor_tree: gix::ObjectId,
+    our_tree: gix::ObjectId,
+    their_tree: gix::ObjectId,
+    current_label: &str,
+    other_label: &str,
+) -> Result<Result<gix::ObjectId, Vec<String>>, GitWriteError> {
+    let options = repo
+        .tree_merge_options()
+        .map_err(|error| git_err("merge options", error))?;
+    let mut outcome = repo
+        .merge_trees(
+            ancestor_tree,
+            our_tree,
+            their_tree,
+            gix::merge::blob::builtin_driver::text::Labels {
+                ancestor: Some(BStr::new("base")),
+                current: Some(BStr::new(current_label)),
+                other: Some(BStr::new(other_label)),
+            },
+            options,
+        )
+        .map_err(|error| git_err("merge failed", error))?;
+    let conflicts = conflict_locations(&outcome.conflicts);
+    if !conflicts.is_empty() {
+        return Ok(Err(conflicts));
+    }
+    let tree = outcome
+        .tree
+        .write()
+        .map_err(|error| git_err("write merge tree", error))?
+        .detach();
+    Ok(Ok(tree))
+}
+
+fn create_replayed_commit(
+    repo: &gix::Repository,
+    source_oid: gix::ObjectId,
+    tree: gix::ObjectId,
+    parent: gix::ObjectId,
+    revert: bool,
+) -> Result<gix::ObjectId, GitWriteError> {
+    let (committer, configured_author) = setup_author_committer(repo);
+    let committer_ref = committer.signature_ref();
+    let source = repo
+        .find_commit(source_oid)
+        .map_err(|error| git_err("source commit", error))?;
+    let commit = if revert {
+        let summary = source
+            .message()
+            .map(|message| message.summary().to_string())
+            .unwrap_or_default();
+        let summary = summary.trim();
+        let subject = if summary.is_empty() {
+            format!("commit {source_oid}")
+        } else {
+            summary.to_string()
+        };
+        let message = format!("Revert \"{subject}\"\n\nThis reverts commit {source_oid}.\n");
+        let author_ref = configured_author.signature_ref();
+        repo.new_commit_as(committer_ref, author_ref, message, tree, [parent])
+            .map_err(|error| git_err("write revert commit", error))?
+            .id
+    } else {
+        let author = source
+            .author()
+            .map_err(|error| git_err("source author", error))?;
+        let raw_message = source
+            .message_raw()
+            .map_err(|error| git_err("source message", error))?;
+        let message = String::from_utf8_lossy(raw_message).into_owned();
+        let message = if message.is_empty() {
+            format!("cherry-pick {source_oid}")
+        } else {
+            message
+        };
+        repo.new_commit_as(committer_ref, author, message, tree, [parent])
+            .map_err(|error| git_err("write cherry-pick commit", error))?
+            .id
+    };
+    Ok(commit)
+}
+
+fn pick_source_tree(
+    repo: &gix::Repository,
+    source_oid: gix::ObjectId,
+    revert: bool,
+) -> Result<(gix::ObjectId, gix::ObjectId, Option<gix::ObjectId>), GitWriteError> {
+    let commit = repo
+        .find_commit(source_oid)
+        .map_err(|error| git_err("source commit", error))?;
+    let parents: Vec<gix::ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
+    if parents.len() > 1 {
+        return Err(GitWriteError::Invalid(format!(
+            "cannot {} merge commit {source_oid}: merge commits are not supported",
+            if revert { "revert" } else { "cherry-pick" }
+        )));
+    }
+    let commit_tree = commit
+        .tree_id()
+        .map_err(|error| git_err("source tree", error))?
+        .detach();
+    let parent_tree = match parents.first() {
+        Some(parent) => commit_tree_id(repo, *parent)?,
+        None => repo.empty_tree().id().detach(),
+    };
+    let (base, theirs) = if revert {
+        (commit_tree, parent_tree)
+    } else {
+        (parent_tree, commit_tree)
+    };
+    Ok((base, theirs, parents.first().copied()))
+}
+
+fn run_pick(
+    repo_path: &str,
+    rev: &str,
+    revert: bool,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    ensure_clean(repo_path)?;
+    let head_oid = head_commit_id(&repo)
+        .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; nothing to apply onto".into()))?;
+    let source_oid = resolve_commit_id(&repo, rev)?;
+    let head_tree = commit_tree_id(&repo, head_oid)?;
+    let (base_tree, theirs_tree, _) = pick_source_tree(&repo, source_oid, revert)?;
+    let action = if revert { "revert" } else { "cherry-pick" };
+    if !dry_run {
+        gate(allow_write, action)?;
+    }
+    let preview_repo = repo.clone().with_object_memory();
+    let merged_tree = match merge_trees_clean(
+        &preview_repo,
+        base_tree,
+        head_tree,
+        theirs_tree,
+        "HEAD",
+        action,
+    )? {
+        Ok(tree) => tree,
+        Err(paths) => return Err(GitWriteError::MergeConflict(paths)),
+    };
+    let head_ref = current_head_ref(&repo);
+    if dry_run {
+        return Ok(json!({
+            "action": action,
+            "source": source_oid.to_string(),
+            "head": head_oid.to_string(),
+            "parents": [head_oid.to_string()],
+            "tree": merged_tree.to_string(),
+            "backup": Value::Null,
+            "hooks_run": false,
+            "signed": false,
+            "dry_run": true,
+        }));
+    }
+    let tree = match merge_trees_clean(&repo, base_tree, head_tree, theirs_tree, "HEAD", action)? {
+        Ok(tree) => tree,
+        Err(paths) => return Err(GitWriteError::MergeConflict(paths)),
+    };
+    let backup = create_backup_ref(&repo, Some(head_oid))?;
+    let commit = create_replayed_commit(&repo, source_oid, tree, head_oid, revert)?;
+    materialize_tree(&repo, Some(head_tree), tree)?;
+    move_head_to_commit(
+        &repo,
+        Some(head_oid),
+        commit,
+        &format!("coderadar: {action} {source_oid}"),
+    )?;
+    Ok(json!({
+        "action": action,
+        "source": source_oid.to_string(),
+        "commit": commit.to_string(),
+        "parent": head_oid.to_string(),
+        "head": head_oid.to_string(),
+        "parents": [head_oid.to_string()],
+        "tree": tree.to_string(),
+        "branch": head_ref.as_ref().map(|name| name.shorten().to_string()),
+        "backup": backup,
+        "hooks_run": false,
+        "signed": false,
+        "dry_run": false,
+    }))
+}
+
+pub fn cherry_pick(
+    repo_path: &str,
+    rev: &str,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    run_pick(repo_path, rev, false, dry_run, allow_write)
+}
+
+pub fn revert(
+    repo_path: &str,
+    rev: &str,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    run_pick(repo_path, rev, true, dry_run, allow_write)
+}
+
+pub fn rebase(
+    repo_path: &str,
+    onto: &str,
+    flatten: bool,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    ensure_clean(repo_path)?;
+    let head_oid = head_commit_id(&repo)
+        .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; nothing to rebase".into()))?;
+    let onto_oid = resolve_commit_id(&repo, onto)?;
+    let mut walk = repo
+        .rev_walk([head_oid])
+        .with_hidden([onto_oid])
+        .first_parent_only()
+        .sorting(gix::revision::walk::Sorting::TopoOrder)
+        .all()
+        .map_err(|error| git_err("rebase walk", error))?;
+    let mut range = Vec::new();
+    for info in walk.by_ref() {
+        let info = info.map_err(|error| git_err("rebase walk step", error))?;
+        range.push(info.id);
+    }
+    range.reverse();
+    let mut replay = Vec::new();
+    for id in range {
+        let commit = repo
+            .find_commit(id)
+            .map_err(|error| git_err("rebase commit", error))?;
+        if commit.parent_ids().count() > 1 {
+            if flatten {
+                continue;
+            }
+            return Err(GitWriteError::Invalid(format!(
+                "rebase is linear-only: refusing merge commit {id}; pass flatten=true to skip merge commits"
+            )));
+        }
+        replay.push(id);
+    }
+    let action = "rebase";
+    if !dry_run {
+        gate(allow_write, action)?;
+    }
+    let preview = repo.clone().with_object_memory();
+    let mut preview_tree = commit_tree_id(&preview, onto_oid)?;
+    for id in &replay {
+        let commit = repo
+            .find_commit(*id)
+            .map_err(|error| git_err("rebase commit", error))?;
+        let parent_tree = match commit.parent_ids().next() {
+            Some(parent) => commit_tree_id(&repo, parent.detach())?,
+            None => repo.empty_tree().id().detach(),
+        };
+        let commit_tree = commit
+            .tree_id()
+            .map_err(|error| git_err("rebase tree", error))?
+            .detach();
+        match merge_trees_clean(
+            &preview,
+            parent_tree,
+            preview_tree,
+            commit_tree,
+            "HEAD",
+            action,
+        )? {
+            Ok(tree) => preview_tree = tree,
+            Err(paths) => {
+                return Err(GitWriteError::RebaseConflict {
+                    commit: id.to_string(),
+                    paths,
+                });
+            }
+        }
+    }
+    let source_ids: Vec<String> = replay.iter().map(ToString::to_string).collect();
+    if replay.is_empty() && head_oid == onto_oid {
+        return Ok(json!({
+            "action": action,
+            "onto": onto_oid.to_string(),
+            "old_head": head_oid.to_string(),
+            "head": head_oid.to_string(),
+            "commit": head_oid.to_string(),
+            "tree": preview_tree.to_string(),
+            "commits": [],
+            "source_commits": [],
+            "commit_count": 0,
+            "rebased": false,
+            "up_to_date": true,
+            "backup": Value::Null,
+            "dry_run": dry_run,
+        }));
+    }
+    if dry_run {
+        return Ok(json!({
+            "action": action,
+            "onto": onto_oid.to_string(),
+            "old_head": head_oid.to_string(),
+            "head": Value::Null,
+            "commit": Value::Null,
+            "tree": preview_tree.to_string(),
+            "commits": [],
+            "source_commits": source_ids,
+            "commit_count": replay.len(),
+            "rebased": true,
+            "flatten": flatten,
+            "backup": Value::Null,
+            "dry_run": true,
+        }));
+    }
+    let mut current_tree = commit_tree_id(&repo, onto_oid)?;
+    let mut current_parent = onto_oid;
+    let mut new_commits = Vec::new();
+    for id in &replay {
+        let commit = repo
+            .find_commit(*id)
+            .map_err(|error| git_err("rebase commit", error))?;
+        let parent_tree = match commit.parent_ids().next() {
+            Some(parent) => commit_tree_id(&repo, parent.detach())?,
+            None => repo.empty_tree().id().detach(),
+        };
+        let commit_tree = commit
+            .tree_id()
+            .map_err(|error| git_err("rebase tree", error))?
+            .detach();
+        let tree = match merge_trees_clean(
+            &repo,
+            parent_tree,
+            current_tree,
+            commit_tree,
+            "HEAD",
+            action,
+        )? {
+            Ok(tree) => tree,
+            Err(paths) => {
+                return Err(GitWriteError::RebaseConflict {
+                    commit: id.to_string(),
+                    paths,
+                });
+            }
+        };
+        let new_commit = create_replayed_commit(&repo, *id, tree, current_parent, false)?;
+        new_commits.push(new_commit.to_string());
+        current_parent = new_commit;
+        current_tree = tree;
+    }
+    let old_tree = commit_tree_id(&repo, head_oid)?;
+    let backup = create_backup_ref(&repo, Some(head_oid))?;
+    materialize_tree(&repo, Some(old_tree), current_tree)?;
+    move_head_to_commit(
+        &repo,
+        Some(head_oid),
+        current_parent,
+        &format!("coderadar: rebase onto {onto_oid}"),
+    )?;
+    Ok(json!({
+        "action": action,
+        "onto": onto_oid.to_string(),
+        "old_head": head_oid.to_string(),
+        "head": current_parent.to_string(),
+        "commit": current_parent.to_string(),
+        "tree": current_tree.to_string(),
+        "commits": new_commits,
+        "source_commits": source_ids,
+        "commit_count": new_commits.len(),
+        "rebased": true,
+        "flatten": flatten,
+        "backup": backup,
+        "hooks_run": false,
+        "signed": false,
+        "dry_run": false,
+    }))
+}
+
+// ── Reset --hard ────────────────────────────────────────────────────────
+
+pub fn reset_hard(
+    repo_path: &str,
+    target: &str,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    let target_commit = resolve_commit_id(&repo, target)?;
+    let old_head = head_commit_id(&repo);
+    let old_tree = match old_head {
+        Some(head) => Some(commit_tree_id(&repo, head)?),
+        None => None,
+    };
+    let new_tree = commit_tree_id(&repo, target_commit)?;
+    let planned_checkpoint = unique_shadow_id(&repo, CHECKPOINTS_PREFIX, "pre-reset")?;
+    let root = repo
+        .workdir()
+        .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
+        .to_path_buf();
+    let dirty = git::dirty_paths(repo_path)?;
+    if dry_run {
+        return Ok(json!({
+            "action": "reset-hard",
+            "from": old_head.map(|id| id.to_string()),
+            "to": target_commit.to_string(),
+            "head": target_commit.to_string(),
+            "tree": new_tree.to_string(),
+            "checkpoint_id": planned_checkpoint,
+            "checkpoint_ref": Value::Null,
+            "checkpoint_commit": Value::Null,
+            "backup": Value::Null,
+            "dirty": dirty,
+            "dry_run": true,
+        }));
+    }
+    gate(allow_write, "reset --hard")?;
+    let checkpoint_message =
+        format!("coderadar pre-reset checkpoint before reset --hard to {target}");
+    let (checkpoint_ref, checkpoint_tree, checkpoint_commit, checkpoint_files) =
+        write_shadow_checkpoint(&repo, &root, &planned_checkpoint, &checkpoint_message, true)?;
+    let backup = create_backup_ref(&repo, old_head)?;
+    materialize_tree(&repo, old_tree, new_tree)?;
+    move_head_to_commit(
+        &repo,
+        old_head,
+        target_commit,
+        &format!("coderadar: reset --hard to {target}"),
+    )?;
+    Ok(json!({
+        "action": "reset-hard",
+        "from": old_head.map(|id| id.to_string()),
+        "to": target_commit.to_string(),
+        "head": target_commit.to_string(),
+        "tree": new_tree.to_string(),
+        "checkpoint_id": planned_checkpoint,
+        "checkpoint_ref": checkpoint_ref,
+        "checkpoint_commit": checkpoint_commit.to_string(),
+        "checkpoint_tree": checkpoint_tree.to_string(),
+        "checkpoint_file_count": checkpoint_files.len(),
+        "backup": backup,
+        "dirty": dirty,
+        "dry_run": false,
+    }))
+}
+
+// ── Clean ───────────────────────────────────────────────────────────────
+
+pub fn clean(
+    repo_path: &str,
+    include_ignored: bool,
+    force: bool,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    let root = repo
+        .workdir()
+        .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
+        .to_path_buf();
+    let walk = git::untracked_paths(repo_path, include_ignored)?;
+    if !walk.nested_repositories.is_empty() {
+        return Err(GitWriteError::ProtectedRef(format!(
+            "refusing to clean nested repositories: {}",
+            walk.nested_repositories.join(", ")
+        )));
+    }
+    let candidates = walk.files;
+    for rel in &candidates {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(GitWriteError::Invalid(format!(
+                "refusing to clean unsafe path {rel:?}"
+            )));
+        }
+        if rel == ".git"
+            || rel.starts_with(".git/")
+            || rel == ".coderadar"
+            || rel.starts_with(".coderadar/")
+        {
+            return Err(GitWriteError::ProtectedRef(format!(
+                "refusing to clean repository metadata path {rel:?}"
+            )));
+        }
+    }
+    let effective_dry_run = dry_run || !force;
+    if effective_dry_run {
+        return Ok(json!({
+            "action": "clean",
+            "include_ignored": include_ignored,
+            "force": force,
+            "files": candidates,
+            "would_remove": candidates,
+            "removed": [],
+            "count": candidates.len(),
+            "needs_force": !force,
+            "dry_run": true,
+        }));
+    }
+    gate(allow_write, "clean")?;
+    let mut removed = Vec::new();
+    for rel in candidates {
+        let target = root.join(&rel);
+        let meta = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        std::fs::remove_file(&target)
+            .map_err(|error| GitWriteError::Git(format!("remove {rel}: {error}")))?;
+        remove_empty_parents(&target, &root);
+        removed.push(rel);
+    }
+    Ok(json!({
+        "action": "clean",
+        "include_ignored": include_ignored,
+        "force": force,
+        "files": removed,
+        "removed": removed,
+        "count": removed.len(),
+        "needs_force": false,
+        "dry_run": false,
+    }))
+}
+
+// ── Stashes ─────────────────────────────────────────────────────────────
+
+fn stashes_meta_path(repo_path: &str) -> PathBuf {
+    Path::new(repo_path)
+        .join(".coderadar")
+        .join("git_stashes.json")
+}
+
+fn read_stashes_meta(repo_path: &str) -> Map<String, Value> {
+    std::fs::read_to_string(stashes_meta_path(repo_path))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_stashes_meta(repo_path: &str, meta: &Map<String, Value>) -> Result<(), GitWriteError> {
+    let path = stashes_meta_path(repo_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| GitWriteError::Git(format!("cannot create .coderadar: {error}")))?;
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(meta.clone()))
+        .map_err(|error| GitWriteError::Git(format!("stash metadata JSON: {error}")))?;
+    std::fs::write(&path, text)
+        .map_err(|error| GitWriteError::Git(format!("cannot write stash metadata: {error}")))
+}
+
+fn write_stash(
+    repo: &gix::Repository,
+    root: &Path,
+    id: &str,
+    message: &str,
+) -> Result<(String, gix::ObjectId, gix::ObjectId, Vec<WorkspaceFile>), GitWriteError> {
+    let full = shadow_full(STASHES_PREFIX, id)?;
+    if repo.find_reference(full.as_bstr()).is_ok() {
+        return Err(GitWriteError::ProtectedRef(format!(
+            "stash {id:?} already exists"
+        )));
+    }
+    let files = snapshot_workspace_files(repo, root, true)?;
+    let tree = write_workspace_tree(repo, root, &files)?;
+    let (committer, author) = setup_author_committer(repo);
+    let committer_ref = committer.signature_ref();
+    let author_ref = author.signature_ref();
+    let parents: Vec<gix::ObjectId> = head_commit_id(repo).into_iter().collect();
+    let commit = repo
+        .new_commit_as(committer_ref, author_ref, message, tree, parents)
+        .map_err(|error| git_err("write stash commit", error))?
+        .id;
+    let edit = RefEdit::update(
+        full.clone(),
+        Target::Object(commit),
+        PreviousValue::MustNotExist,
+        format!("coderadar: create stash {id}"),
+    );
+    apply_ref_edits(repo, vec![edit])?;
+    Ok((full.to_string(), tree, commit, files))
+}
+
+fn stash_commit_info(repo: &gix::Repository, id: &str, full: &str, oid: gix::ObjectId) -> Value {
+    let mut row = checkpoint_commit_info(repo, id, full, oid);
+    row["base"] = row.get("parent").cloned().unwrap_or(Value::Null);
+    row
+}
+
+pub fn list_stashes(repo_path: &str) -> Result<Vec<Value>, GitWriteError> {
+    let repo = open(repo_path)?;
+    let meta = read_stashes_meta(repo_path);
+    let mut rows = Vec::new();
+    let platform = repo
+        .references()
+        .map_err(|error| git_err("cannot list references", error))?;
+    for reference in platform
+        .all()
+        .map_err(|error| git_err("cannot iterate references", error))?
+    {
+        let reference = reference.map_err(|error| git_err("stash reference", error))?;
+        let full = reference.name().to_string();
+        let Some(id) = full.strip_prefix(STASHES_PREFIX) else {
+            continue;
+        };
+        let oid = match reference.target() {
+            gix::refs::TargetRef::Object(id) => id.to_owned(),
+            gix::refs::TargetRef::Symbolic(_) => continue,
+        };
+        let mut row = stash_commit_info(&repo, id, &full, oid);
+        if let Some(entry) = meta.get(id).and_then(Value::as_object) {
+            for key in ["message", "created", "created_unix", "files", "base"] {
+                if let Some(value) = entry.get(key) {
+                    row[key] = value.clone();
+                }
+            }
+        }
+        rows.push(row);
+    }
+    rows.sort_by(|a, b| {
+        let left = a.get("created_unix").and_then(Value::as_i64).unwrap_or(0);
+        let right = b.get("created_unix").and_then(Value::as_i64).unwrap_or(0);
+        right.cmp(&left).then_with(|| {
+            b.get("id")
+                .and_then(Value::as_str)
+                .cmp(&a.get("id").and_then(Value::as_str))
+        })
+    });
+    Ok(rows)
+}
+
+pub fn stash_push(
+    repo_path: &str,
+    message: Option<&str>,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    let root = repo
+        .workdir()
+        .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
+        .to_path_buf();
+    let head_oid = head_commit_id(&repo)
+        .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; cannot stash".into()))?;
+    let dirty = git::dirty_paths(repo_path)?;
+    if dirty.is_empty() {
+        return Err(GitWriteError::Invalid(
+            "nothing to stash: worktree is clean".into(),
+        ));
+    }
+    let stash_id = unique_shadow_id(&repo, STASHES_PREFIX, "stash")?;
+    let full = shadow_full(STASHES_PREFIX, &stash_id)?;
+    let commit_message = message.unwrap_or("coderadar stash");
+    let files = snapshot_workspace_files(&repo, &root, true)?;
+    let file_names: Vec<String> = files.iter().map(|file| file.rel.clone()).collect();
+    if dry_run {
+        let work = repo.clone().with_object_memory();
+        let tree = write_workspace_tree(&work, &root, &files)?;
+        return Ok(json!({
+            "action": "stash-push",
+            "id": stash_id,
+            "ref": full.to_string(),
+            "commit": Value::Null,
+            "tree": tree.to_string(),
+            "base": head_oid.to_string(),
+            "message": commit_message,
+            "files": file_names,
+            "file_count": file_names.len(),
+            "cleaned": true,
+            "dry_run": true,
+        }));
+    }
+    gate(allow_write, "stash push")?;
+    let (full, tree, commit, files) = write_stash(&repo, &root, &stash_id, commit_message)?;
+    let created_unix = now_seconds();
+    let mut meta = read_stashes_meta(repo_path);
+    let mut entry = Map::new();
+    entry.insert("ref".to_string(), json!(full));
+    entry.insert("commit".to_string(), json!(commit.to_string()));
+    entry.insert("tree".to_string(), json!(tree.to_string()));
+    entry.insert("base".to_string(), json!(head_oid.to_string()));
+    entry.insert("message".to_string(), json!(commit_message));
+    entry.insert("created_unix".to_string(), json!(created_unix));
+    entry.insert(
+        "created".to_string(),
+        json!(format!("{created_unix} +0000")),
+    );
+    entry.insert(
+        "files".to_string(),
+        json!(files
+            .iter()
+            .map(|file| file.rel.clone())
+            .collect::<Vec<_>>()),
+    );
+    meta.insert(stash_id.clone(), Value::Object(entry));
+    let _ = write_stashes_meta(repo_path, &meta);
+    let head_tree = commit_tree_id(&repo, head_oid)?;
+    materialize_tree(&repo, Some(tree), head_tree)?;
+    Ok(json!({
+        "action": "stash-push",
+        "id": stash_id,
+        "ref": full,
+        "commit": commit.to_string(),
+        "tree": tree.to_string(),
+        "base": head_oid.to_string(),
+        "message": commit_message,
+        "files": file_names,
+        "file_count": file_names.len(),
+        "cleaned": true,
+        "dry_run": false,
+    }))
+}
+
+fn resolve_stash(
+    repo: &gix::Repository,
+    repo_path: &str,
+    id: Option<&str>,
+) -> Result<(String, String, gix::ObjectId), GitWriteError> {
+    let id = match id {
+        Some(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => {
+            let rows = list_stashes(repo_path)?;
+            let first = rows
+                .first()
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| GitWriteError::Invalid("no stashes to operate on".into()))?;
+            first.to_string()
+        }
+    };
+    let full = shadow_full(STASHES_PREFIX, &id)?;
+    let mut reference = repo
+        .find_reference(full.as_bstr())
+        .map_err(|_| GitWriteError::Invalid(format!("stash {id:?} does not exist")))?;
+    let oid = reference
+        .peel_to_id()
+        .map_err(|error| git_err("cannot resolve stash", error))?
+        .detach();
+    Ok((id, full.to_string(), oid))
+}
+
+fn drop_stash_actual(
+    repo_path: &str,
+    repo: &gix::Repository,
+    id: &str,
+) -> Result<(String, gix::ObjectId), GitWriteError> {
+    let full = shadow_full(STASHES_PREFIX, id)?;
+    let mut reference = repo
+        .find_reference(full.as_bstr())
+        .map_err(|_| GitWriteError::Invalid(format!("stash {id:?} does not exist")))?;
+    let oid = reference
+        .peel_to_id()
+        .map_err(|error| git_err("cannot resolve stash", error))?
+        .detach();
+    let edit = RefEdit::delete(
+        full.clone(),
+        PreviousValue::MustExistAndMatch(Target::Object(oid)),
+    );
+    apply_ref_edits(repo, vec![edit])?;
+    let mut meta = read_stashes_meta(repo_path);
+    if meta.remove(id).is_some() {
+        let _ = write_stashes_meta(repo_path, &meta);
+    }
+    Ok((full.to_string(), oid))
+}
+
+pub fn stash_list(repo_path: &str) -> Result<Vec<Value>, GitWriteError> {
+    list_stashes(repo_path)
+}
+
+pub fn stash_apply(
+    repo_path: &str,
+    id: Option<&str>,
+    pop: bool,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    ensure_clean(repo_path)?;
+    let (stash_id, full, stash_oid) = resolve_stash(&repo, repo_path, id)?;
+    let stash_commit = repo
+        .find_commit(stash_oid)
+        .map_err(|error| git_err("stash commit", error))?;
+    let stash_tree = stash_commit
+        .tree_id()
+        .map_err(|error| git_err("stash tree", error))?
+        .detach();
+    let base_tree = match stash_commit.parent_ids().next() {
+        Some(parent) => commit_tree_id(&repo, parent.detach())?,
+        None => repo.empty_tree().id().detach(),
+    };
+    let head_oid = head_commit_id(&repo)
+        .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; cannot apply stash".into()))?;
+    let head_tree = commit_tree_id(&repo, head_oid)?;
+    let action = if pop { "stash-pop" } else { "stash-apply" };
+    if !dry_run {
+        gate(allow_write, action)?;
+    }
+    let preview = repo.clone().with_object_memory();
+    let preview_tree =
+        match merge_trees_clean(&preview, base_tree, head_tree, stash_tree, "HEAD", "stash")? {
+            Ok(tree) => tree,
+            Err(paths) => return Err(GitWriteError::MergeConflict(paths)),
+        };
+    if dry_run {
+        return Ok(json!({
+            "action": action,
+            "id": stash_id,
+            "ref": full,
+            "commit": stash_oid.to_string(),
+            "tree": preview_tree.to_string(),
+            "base": base_tree.to_string(),
+            "head": head_oid.to_string(),
+            "applied": true,
+            "dropped": false,
+            "stash_kept": true,
+            "dry_run": true,
+        }));
+    }
+    let merged_tree =
+        match merge_trees_clean(&repo, base_tree, head_tree, stash_tree, "HEAD", "stash")? {
+            Ok(tree) => tree,
+            Err(paths) => return Err(GitWriteError::MergeConflict(paths)),
+        };
+    materialize_tree(&repo, Some(head_tree), merged_tree)?;
+    let dropped = if pop {
+        drop_stash_actual(repo_path, &repo, &stash_id)?;
+        true
+    } else {
+        false
+    };
+    Ok(json!({
+        "action": action,
+        "id": stash_id,
+        "ref": full,
+        "commit": stash_oid.to_string(),
+        "tree": merged_tree.to_string(),
+        "base": base_tree.to_string(),
+        "head": head_oid.to_string(),
+        "applied": true,
+        "dropped": dropped,
+        "stash_kept": !dropped,
+        "dry_run": false,
+    }))
+}
+
+pub fn stash_drop(
+    repo_path: &str,
+    id: Option<&str>,
+    dry_run: bool,
+    allow_write: bool,
+) -> Result<Value, GitWriteError> {
+    let repo = open(repo_path)?;
+    let (stash_id, full, oid) = resolve_stash(&repo, repo_path, id)?;
+    if dry_run {
+        return Ok(json!({
+            "action": "stash-drop",
+            "id": stash_id,
+            "ref": full,
+            "commit": oid.to_string(),
+            "dry_run": true,
+        }));
+    }
+    gate(allow_write, "stash drop")?;
+    let (full, oid) = drop_stash_actual(repo_path, &repo, &stash_id)?;
+    Ok(json!({
+        "action": "stash-drop",
+        "id": stash_id,
+        "ref": full,
+        "commit": oid.to_string(),
         "dry_run": false,
     }))
 }
@@ -2619,13 +4011,13 @@ mod tests {
         let (base, main, feature) = ts::fork_repo(dir.path());
         let path = root(&dir);
         ts::write_files(dir.path(), &[("dirty.py", "d = 1\n")]);
-        let dirty = err_text(switch_branch(&path, "feature", false, true));
+        let dirty = err_text(switch_branch(&path, "feature", false, false, true));
         assert!(dirty.starts_with("DirtyWorktree:"), "{dirty}");
         assert!(dirty.contains("dirty.py"), "{dirty}");
         assert_eq!(ts::current_branch(dir.path()), "main");
         assert_eq!(ts::head_sha(dir.path()), main);
         std::fs::remove_file(dir.path().join("dirty.py")).unwrap();
-        let switched = switch_branch(&path, "feature", false, true).unwrap();
+        let switched = switch_branch(&path, "feature", false, false, true).unwrap();
         assert_eq!(switched["switched"], true);
         assert_eq!(ts::current_branch(dir.path()), "feature");
         assert_eq!(ts::head_sha(dir.path()), feature);
@@ -2638,7 +4030,7 @@ mod tests {
             "x = 1\n"
         );
         assert!(std::fs::read_to_string(dir.path().join("a.py")).unwrap() != "x = 2\n");
-        let switched_back = switch_branch(&path, "main", false, true).unwrap();
+        let switched_back = switch_branch(&path, "main", false, false, true).unwrap();
         assert_eq!(switched_back["previous"], feature);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
@@ -2747,5 +4139,626 @@ mod tests {
         );
         let backup = result["backup"].as_str().unwrap();
         assert_eq!(ts::rev_parse(dir.path(), backup), newer);
+    }
+
+    #[test]
+    fn cherry_pick_and_revert_apply_cleanly_and_preserve_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let base = ts::head_sha(dir.path());
+        ts::branch(dir.path(), "feature", &base);
+        ts::checkout(dir.path(), "feature");
+        ts::write_files(dir.path(), &[("a.py", "x = 2\n")]);
+        ts::stage(dir.path(), &["a.py"]);
+        let feature = ts::commit_index(dir.path(), "HEAD", "feature change", &[&base]);
+        ts::checkout(dir.path(), "main");
+
+        let before = object_files(dir.path());
+        let preview = cherry_pick(&path, "feature", true, false).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["source"], feature);
+        assert_eq!(object_files(dir.path()), before);
+        assert_eq!(ts::head_sha(dir.path()), base);
+
+        let picked = cherry_pick(&path, "feature", false, true).unwrap();
+        assert_eq!(picked["action"], "cherry-pick");
+        assert_eq!(picked["source"], feature);
+        assert_eq!(picked["parent"], base);
+        let picked_head = ts::head_sha(dir.path());
+        assert_ne!(picked_head, base);
+        assert_eq!(picked_head, picked["commit"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 2\n"
+        );
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        let repo = gix::open(&path).unwrap();
+        let commit = repo.head_commit().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(commit.message_raw().unwrap()),
+            "feature change"
+        );
+        let author = commit.author().unwrap();
+        assert_eq!(author.name, "t");
+        assert_eq!(author.email, "t@t.t");
+        let backup = picked["backup"].as_str().unwrap();
+        assert!(backup.starts_with(BACKUP_PREFIX));
+        assert_eq!(ts::rev_parse(dir.path(), backup), base);
+
+        let reverted = revert(&path, &picked_head, false, true).unwrap();
+        assert_eq!(reverted["action"], "revert");
+        assert_eq!(reverted["source"], picked_head);
+        assert_eq!(reverted["parent"], picked_head);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        let revert_head = repo.head_commit().unwrap();
+        let message = String::from_utf8_lossy(revert_head.message_raw().unwrap());
+        assert!(
+            message.starts_with("Revert \"feature change\""),
+            "{message}"
+        );
+        assert!(message.contains(&picked_head), "{message}");
+    }
+
+    #[test]
+    fn cherry_pick_and_revert_conflicts_leave_repository_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, main, _feature) = ts::conflict_repo(dir.path());
+        let path = root(&dir);
+        let objects = object_files(dir.path());
+        let index = std::fs::read(dir.path().join(".git").join("index")).unwrap();
+        let refusal = err_text(cherry_pick(&path, "feature", false, true));
+        assert!(refusal.starts_with("MergeConflict:"), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::head_sha(dir.path()), main);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = main\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(dir.path()), objects);
+        assert!(ts::git(dir.path(), &["for-each-ref", "refs/coderadar/backup"]).is_empty());
+
+        let rev_dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(rev_dir.path());
+        let rev_path = root(&rev_dir);
+        let base = ts::head_sha(rev_dir.path());
+        ts::write_files(rev_dir.path(), &[("a.py", "x = 2\n")]);
+        ts::stage(rev_dir.path(), &["a.py"]);
+        let first = ts::commit_index(rev_dir.path(), "HEAD", "first", &[&base]);
+        ts::write_files(rev_dir.path(), &[("a.py", "x = 3\n")]);
+        ts::stage(rev_dir.path(), &["a.py"]);
+        let second = ts::commit_index(rev_dir.path(), "HEAD", "second", &[&first]);
+        let objects = object_files(rev_dir.path());
+        let index = std::fs::read(rev_dir.path().join(".git").join("index")).unwrap();
+        let refusal = err_text(revert(&rev_path, &first, false, true));
+        assert!(refusal.starts_with("MergeConflict:"), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::head_sha(rev_dir.path()), second);
+        assert_eq!(
+            std::fs::read_to_string(rev_dir.path().join("a.py")).unwrap(),
+            "x = 3\n"
+        );
+        assert_eq!(
+            std::fs::read(rev_dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(rev_dir.path()), objects);
+        assert!(ts::git(rev_dir.path(), &["for-each-ref", "refs/coderadar/backup"]).is_empty());
+    }
+
+    #[test]
+    fn rebase_replays_commits_linearly_and_aborts_conflicts_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let base = ts::head_sha(dir.path());
+        ts::branch(dir.path(), "feature", &base);
+        ts::checkout(dir.path(), "feature");
+        ts::write_files(dir.path(), &[("b.py", "b = 1\n")]);
+        ts::stage(dir.path(), &["b.py"]);
+        let c1 = ts::commit_index(dir.path(), "HEAD", "one", &[&base]);
+        ts::write_files(dir.path(), &[("b.py", "b = 2\n")]);
+        ts::stage(dir.path(), &["b.py"]);
+        let c2 = ts::commit_index(dir.path(), "HEAD", "two", &[&c1]);
+        ts::checkout(dir.path(), "main");
+        ts::write_files(dir.path(), &[("c.py", "c = 1\n")]);
+        ts::stage(dir.path(), &["c.py"]);
+        let m1 = ts::commit_index(dir.path(), "HEAD", "main work", &[&base]);
+        ts::checkout(dir.path(), "feature");
+
+        let rebased = rebase(&path, "main", false, false, true).unwrap();
+        assert_eq!(rebased["action"], "rebase");
+        assert_eq!(rebased["commit_count"], 2);
+        assert_eq!(rebased["source_commits"], serde_json::json!([c1, c2]));
+        let new_head = ts::head_sha(dir.path());
+        assert_eq!(new_head, rebased["head"].as_str().unwrap());
+        assert_eq!(ts::current_branch(dir.path()), "feature");
+        let repo = gix::open(&path).unwrap();
+        let tip = repo.head_commit().unwrap();
+        let tip_parents: Vec<String> = tip.parent_ids().map(|id| id.detach().to_string()).collect();
+        assert_eq!(tip_parents.len(), 1);
+        let first_new = repo
+            .find_commit(tip_parents[0].parse::<gix::ObjectId>().unwrap())
+            .unwrap();
+        assert_eq!(
+            first_new
+                .parent_ids()
+                .map(|id| id.detach().to_string())
+                .collect::<Vec<_>>(),
+            vec![m1.clone()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.py")).unwrap(),
+            "b = 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("c.py")).unwrap(),
+            "c = 1\n"
+        );
+        assert_eq!(ts::head_sha(dir.path()), new_head);
+        let backup = rebased["backup"].as_str().unwrap();
+        assert_eq!(ts::rev_parse(dir.path(), backup), c2);
+
+        let conflict_dir = tempfile::tempdir().unwrap();
+        let (_base, main, feature) = ts::conflict_repo(conflict_dir.path());
+        ts::checkout(conflict_dir.path(), "feature");
+        let conflict_path = root(&conflict_dir);
+        let objects = object_files(conflict_dir.path());
+        let index = std::fs::read(conflict_dir.path().join(".git").join("index")).unwrap();
+        let refusal = err_text(rebase(&conflict_path, "main", false, false, true));
+        assert!(refusal.starts_with("MergeConflict:"), "{refusal}");
+        assert!(refusal.contains(&feature), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::head_sha(conflict_dir.path()), feature);
+        assert_eq!(
+            std::fs::read_to_string(conflict_dir.path().join("a.py")).unwrap(),
+            "x = feature\n"
+        );
+        assert_eq!(
+            std::fs::read(conflict_dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(conflict_dir.path()), objects);
+        assert!(ts::git(
+            conflict_dir.path(),
+            &["for-each-ref", "refs/coderadar/backup"]
+        )
+        .is_empty());
+        let _ = main;
+    }
+
+    #[test]
+    fn rebase_refuses_merge_commits_unless_flattened() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let base = ts::head_sha(dir.path());
+        ts::branch(dir.path(), "feature", &base);
+        ts::checkout(dir.path(), "feature");
+        ts::write_files(dir.path(), &[("f.py", "f = 1\n")]);
+        ts::stage(dir.path(), &["f.py"]);
+        let f1 = ts::commit_index(dir.path(), "HEAD", "feature work", &[&base]);
+        ts::checkout(dir.path(), "main");
+        ts::write_files(dir.path(), &[("m.py", "m = 1\n")]);
+        ts::stage(dir.path(), &["m.py"]);
+        let m1 = ts::commit_index(dir.path(), "HEAD", "main work", &[&base]);
+        ts::checkout(dir.path(), "feature");
+        ts::write_files(dir.path(), &[("m.py", "m = 1\n")]);
+        ts::stage_all(dir.path());
+        let merge = ts::commit_index(dir.path(), "HEAD", "merge main", &[&f1, &m1]);
+
+        let objects = object_files(dir.path());
+        let refusal = err_text(rebase(&path, "main", false, false, true));
+        assert!(refusal.starts_with("InvalidRequest:"), "{refusal}");
+        assert!(refusal.contains(&merge), "{refusal}");
+        assert_eq!(ts::head_sha(dir.path()), merge);
+        assert_eq!(object_files(dir.path()), objects);
+
+        let flattened = rebase(&path, "main", true, false, true).unwrap();
+        assert_eq!(flattened["commit_count"], 1);
+        assert_eq!(flattened["source_commits"], serde_json::json!([f1]));
+        let new_head = ts::head_sha(dir.path());
+        assert_ne!(new_head, merge);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.py")).unwrap(),
+            "f = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("m.py")).unwrap(),
+            "m = 1\n"
+        );
+    }
+
+    #[test]
+    fn checkpoint_restore_auto_checkpoints_and_restores_worktree_index_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let base = ts::head_sha(dir.path());
+        ts::write_files(dir.path(), &[("secret.log", "s = 1\n")]);
+        ts::git(dir.path(), &["add", "-f", "secret.log"]);
+        let with_secret = ts::commit_index(dir.path(), "HEAD", "track ignored", &[&base]);
+        let snap = create_checkpoint(&path, Some("snap"), None, false, true).unwrap();
+        let snap_tree = snap["tree"].as_str().unwrap().to_string();
+        ts::write_files(dir.path(), &[("later.py", "l = 1\n")]);
+        ts::stage(dir.path(), &["later.py"]);
+        let later = ts::commit_index(dir.path(), "HEAD", "later", &[&with_secret]);
+        ts::write_files(
+            dir.path(),
+            &[
+                ("a.py", "x = 9\n"),
+                ("secret.log", "s = 2\n"),
+                ("new_staged.py", "n = 1\n"),
+            ],
+        );
+        ts::stage(dir.path(), &["new_staged.py"]);
+
+        let index = std::fs::read(dir.path().join(".git").join("index")).unwrap();
+        let objects = object_files(dir.path());
+        let checkpoints = ts::git(dir.path(), &["for-each-ref", "refs/coderadar/checkpoints"]);
+        let preview = restore_checkpoint(&path, "snap", true, true).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(dir.path()), objects);
+        assert_eq!(
+            ts::git(dir.path(), &["for-each-ref", "refs/coderadar/checkpoints"]),
+            checkpoints
+        );
+
+        let result = restore_checkpoint(&path, "snap", false, true).unwrap();
+        assert_eq!(result["action"], "checkpoint-restore");
+        let checkpoint_ref = result["checkpoint_ref"].as_str().unwrap();
+        assert!(checkpoint_ref.starts_with(CHECKPOINTS_PREFIX));
+        assert_eq!(result["pre_restore_checkpoint"], checkpoint_ref);
+        let checkpoint_commit = result["checkpoint_commit"].as_str().unwrap();
+        assert_eq!(ts::rev_parse(dir.path(), checkpoint_ref), checkpoint_commit);
+        assert_eq!(
+            crate::fs::git::blob_bytes(&path, checkpoint_commit, Path::new("a.py")).unwrap(),
+            b"x = 9\n"
+        );
+        assert_eq!(
+            crate::fs::git::blob_bytes(&path, checkpoint_commit, Path::new("secret.log")).unwrap(),
+            b"s = 2\n",
+            "tracked ignored files must be captured in pre-restore recovery snapshot"
+        );
+        assert_eq!(ts::head_sha(dir.path()), later);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("secret.log")).unwrap(),
+            "s = 1\n"
+        );
+        assert!(!dir.path().join("later.py").exists());
+        assert!(!dir.path().join("new_staged.py").exists());
+        assert_eq!(ts::write_tree(dir.path()), snap_tree);
+        let listed = list_checkpoints(&path).unwrap();
+        assert!(listed.iter().any(|row| { row["ref"] == checkpoint_ref }));
+    }
+
+    #[test]
+    fn stash_push_cleans_worktree_and_apply_preserves_stash_until_pop() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let head = ts::head_sha(dir.path());
+        ts::write_files(dir.path(), &[("a.py", "stashed\n"), ("b.py", "b = 1\n")]);
+        let pushed = stash_push(&path, Some("wip"), false, true).unwrap();
+        assert_eq!(pushed["action"], "stash-push");
+        assert_eq!(pushed["cleaned"], true);
+        let stash_id = pushed["id"].as_str().unwrap().to_string();
+        let stash_ref = pushed["ref"].as_str().unwrap();
+        assert!(stash_ref.starts_with(STASHES_PREFIX));
+        assert_eq!(
+            ts::rev_parse(dir.path(), stash_ref),
+            pushed["commit"].as_str().unwrap()
+        );
+        assert_eq!(ts::head_sha(dir.path()), head);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert!(!dir.path().join("b.py").exists());
+        assert!(git::dirty_paths(&path).unwrap().is_empty());
+        assert!(stashes_meta_path(&path).is_file());
+        let meta_text = std::fs::read_to_string(stashes_meta_path(&path)).unwrap();
+        let meta_json: Value = serde_json::from_str(&meta_text).unwrap();
+        assert!(meta_json.get(&stash_id).is_some());
+        let listed = stash_list(&path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], stash_id);
+        assert_eq!(listed[0]["message"], "wip");
+        assert_eq!(listed[0]["base"], head);
+
+        ts::branch(dir.path(), "feature", &head);
+        ts::checkout(dir.path(), "feature");
+        ts::write_files(dir.path(), &[("feature.py", "f = 1\n")]);
+        ts::stage(dir.path(), &["feature.py"]);
+        let feature = ts::commit_index(dir.path(), "HEAD", "feature work", &[&head]);
+
+        let applied = stash_apply(&path, None, false, false, true).unwrap();
+        assert_eq!(applied["action"], "stash-apply");
+        assert_eq!(applied["stash_kept"], true);
+        assert_eq!(applied["dropped"], false);
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert_eq!(stash_list(&path).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "stashed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.py")).unwrap(),
+            "b = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.py")).unwrap(),
+            "f = 1\n"
+        );
+
+        ts::git(dir.path(), &["reset", "--hard", "HEAD"]);
+        let popped = stash_apply(&path, Some(&stash_id), true, false, true).unwrap();
+        assert_eq!(popped["action"], "stash-pop");
+        assert_eq!(popped["dropped"], true);
+        assert_eq!(popped["stash_kept"], false);
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert!(stash_list(&path).unwrap().is_empty());
+        let meta_after = read_stashes_meta(&path);
+        assert!(!meta_after.contains_key(&stash_id));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "stashed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.py")).unwrap(),
+            "b = 1\n"
+        );
+    }
+
+    #[test]
+    fn stash_conflict_aborts_without_writes_and_keeps_stash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, main, feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(dir.path(), &[("a.py", "dirty\n")]);
+        let pushed = stash_push(&path, Some("dirty a"), false, true).unwrap();
+        assert!(pushed["id"].as_str().is_some());
+        let _ = main;
+        let switched = switch_branch(&path, "feature", false, false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        let objects = object_files(dir.path());
+        let index = std::fs::read(dir.path().join(".git").join("index")).unwrap();
+        let refusal = err_text(stash_apply(&path, None, false, false, true));
+        assert!(refusal.starts_with("MergeConflict:"), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(dir.path()), objects);
+        assert_eq!(stash_list(&path).unwrap().len(), 1);
+        assert!(stashes_meta_path(&path).is_file());
+
+        let dropped = stash_drop(&path, None, false, true).unwrap();
+        assert_eq!(dropped["action"], "stash-drop");
+        assert!(stash_list(&path).unwrap().is_empty());
+        assert!(!read_stashes_meta(&path).contains_key(dropped["id"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn reset_hard_creates_recovery_checkpoint_including_tracked_ignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let base = ts::head_sha(dir.path());
+        ts::write_files(dir.path(), &[("secret.log", "s = 1\n")]);
+        ts::git(dir.path(), &["add", "-f", "secret.log"]);
+        let with_secret = ts::commit_index(dir.path(), "HEAD", "track ignored", &[&base]);
+        ts::write_files(
+            dir.path(),
+            &[("a.py", "x = 9\n"), ("secret.log", "s = 2\n")],
+        );
+
+        let objects = object_files(dir.path());
+        let index = std::fs::read(dir.path().join(".git").join("index")).unwrap();
+        let preview = reset_hard(&path, "HEAD~1", true, true).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(ts::head_sha(dir.path()), with_secret);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git").join("index")).unwrap(),
+            index
+        );
+        assert_eq!(object_files(dir.path()), objects);
+        assert!(ts::git(dir.path(), &["for-each-ref", "refs/coderadar/checkpoints"]).is_empty());
+
+        let result = reset_hard(&path, "HEAD~1", false, true).unwrap();
+        assert_eq!(result["action"], "reset-hard");
+        assert_eq!(result["from"], with_secret);
+        assert_eq!(result["to"], base);
+        assert_eq!(result["head"], base);
+        assert_eq!(ts::head_sha(dir.path()), base);
+        let checkpoint_ref = result["checkpoint_ref"].as_str().unwrap();
+        assert!(checkpoint_ref.starts_with(CHECKPOINTS_PREFIX));
+        let checkpoint_commit = result["checkpoint_commit"].as_str().unwrap();
+        assert_eq!(ts::rev_parse(dir.path(), checkpoint_ref), checkpoint_commit);
+        assert_eq!(
+            crate::fs::git::blob_bytes(&path, checkpoint_commit, Path::new("a.py")).unwrap(),
+            b"x = 9\n"
+        );
+        assert_eq!(
+            crate::fs::git::blob_bytes(&path, checkpoint_commit, Path::new("secret.log")).unwrap(),
+            b"s = 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert!(!dir.path().join("secret.log").exists());
+        let backup = result["backup"].as_str().unwrap();
+        assert_eq!(ts::rev_parse(dir.path(), backup), with_secret);
+    }
+
+    #[test]
+    fn clean_previews_without_force_and_honors_allow_write_and_include_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(
+            dir.path(),
+            &[
+                ("u.py", "u = 1\n"),
+                ("sub/keep.py", "k = 1\n"),
+                ("debug.log", "ignored\n"),
+                ("sub/debug.log", "ignored\n"),
+            ],
+        );
+        let preview = clean(&path, false, false, false, false).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["needs_force"], true);
+        let files = preview["files"].as_array().unwrap();
+        assert!(files.iter().any(|value| value == "u.py"));
+        assert!(files.iter().any(|value| value == "sub/keep.py"));
+        assert!(!files.iter().any(|value| value == "debug.log"));
+        assert!(dir.path().join("u.py").exists());
+        assert!(dir.path().join("sub/keep.py").exists());
+
+        let preview_force = clean(&path, false, true, true, false).unwrap();
+        assert_eq!(preview_force["dry_run"], true);
+        assert!(dir.path().join("u.py").exists());
+
+        let refusal = err_text(clean(&path, false, true, false, false));
+        assert!(refusal.starts_with("GitWriteDisabled:"), "{refusal}");
+        assert!(dir.path().join("u.py").exists());
+
+        let cleaned = clean(&path, false, true, false, true).unwrap();
+        assert_eq!(cleaned["dry_run"], false);
+        let removed = cleaned["removed"].as_array().unwrap();
+        assert!(removed.iter().any(|value| value == "u.py"));
+        assert!(removed.iter().any(|value| value == "sub/keep.py"));
+        assert!(!dir.path().join("u.py").exists());
+        assert!(!dir.path().join("sub/keep.py").exists());
+        assert!(dir.path().join("debug.log").exists());
+        assert!(dir.path().join("sub/debug.log").exists());
+
+        let ignored = clean(&path, true, true, false, true).unwrap();
+        let removed = ignored["removed"].as_array().unwrap();
+        assert!(removed.iter().any(|value| value == "debug.log"));
+        assert!(removed.iter().any(|value| value == "sub/debug.log"));
+        assert!(!dir.path().join("debug.log").exists());
+        assert!(!dir.path().join("sub/debug.log").exists());
+        assert!(dir.path().join(".gitignore").exists());
+        assert!(dir.path().join(".git").exists());
+    }
+
+    #[test]
+    fn clean_refuses_nested_repositories_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(dir.path(), &[("u.py", "u = 1\n")]);
+        let inner = dir.path().join("inner");
+        ts::init(&inner);
+        ts::write_files(&inner, &[("inside.py", "i = 1\n")]);
+        let refusal = err_text(clean(&path, false, true, false, true));
+        assert!(refusal.starts_with("ProtectedRef:"), "{refusal}");
+        assert!(refusal.contains("inner"), "{refusal}");
+        assert!(dir.path().join("u.py").exists());
+        assert!(inner.join("inside.py").exists());
+        assert!(inner.join(".git").exists());
+    }
+
+    #[test]
+    fn switch_keep_dirty_preserves_non_overlapping_changes_and_refuses_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _main, feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        let ignore_before = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        ts::write_files(dir.path(), &[("notes.txt", "scratch\n")]);
+        let ignore_content = format!("{ignore_before}# dirty\n");
+        std::fs::write(dir.path().join(".gitignore"), &ignore_content).unwrap();
+        ts::stage(dir.path(), &[".gitignore"]);
+
+        let preview = switch_branch(&path, "feature", false, true, true).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["blocked"], true);
+        assert_eq!(preview["suggested_keep_dirty"], true);
+        assert_eq!(preview["suggestion"], "--keep-dirty");
+        let non_overlapping: Vec<&str> = preview["non_overlapping_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            non_overlapping.contains(&".gitignore"),
+            "{non_overlapping:?}"
+        );
+        assert!(
+            non_overlapping.contains(&"notes.txt"),
+            "{non_overlapping:?}"
+        );
+        assert!(preview["overlapping_paths"].as_array().unwrap().is_empty());
+        assert_eq!(ts::current_branch(dir.path()), "main");
+
+        let strict = err_text(switch_branch(&path, "feature", false, false, true));
+        assert!(strict.starts_with("DirtyWorktree:"), "{strict}");
+        assert!(strict.contains(".gitignore"), "{strict}");
+        assert_eq!(ts::current_branch(dir.path()), "main");
+
+        let kept = switch_branch(&path, "feature", true, false, true).unwrap();
+        assert_eq!(kept["switched"], true);
+        assert_eq!(kept["keep_dirty"], true);
+        assert_eq!(ts::current_branch(dir.path()), "feature");
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "scratch\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            ignore_content
+        );
+        let staged = ts::git(dir.path(), &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains(".gitignore"), "{staged}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.py")).unwrap(),
+            "f = 1\n"
+        );
+
+        let overlap_dir = tempfile::tempdir().unwrap();
+        let (_base, main, _feature) = ts::fork_repo(overlap_dir.path());
+        let overlap_path = root(&overlap_dir);
+        ts::write_files(overlap_dir.path(), &[("a.py", "dirty overlap\n")]);
+        let refusal = err_text(switch_branch(&overlap_path, "feature", true, false, true));
+        assert!(refusal.starts_with("DirtyWorktree:"), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::current_branch(overlap_dir.path()), "main");
+        assert_eq!(ts::head_sha(overlap_dir.path()), main);
+        assert_eq!(
+            std::fs::read_to_string(overlap_dir.path().join("a.py")).unwrap(),
+            "dirty overlap\n"
+        );
+        let overlap_preview = switch_branch(&overlap_path, "feature", true, true, true).unwrap();
+        assert_eq!(overlap_preview["overlap"], true);
+        assert_eq!(overlap_preview["blocked"], true);
     }
 }

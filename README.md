@@ -25,7 +25,7 @@ that foundation with capabilities CodeGraph doesn't have:
 |-----------|-----------|-----------|
 | **Mutate code** | ❌ Read-only | ✅ AST-aware body replacement, indent preservation, WriteGuard safety |
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
-| **History & Git management** | ❌ | ✅ 100% pure-`gix` Git in Rust: history/bytes (`as-of`, `changes-between`, `history`), blame/diff/branches, marks, shadow checkpoints and opt-in safe local writes |
+| **History & Git management** | ❌ | ✅ 100% pure-`gix` Git in Rust: history/bytes (`as-of`, `changes-between`, `history`), blame/diff/branches, marks, shadow checkpoints, stashes, safe history/recovery writes and opt-in local writes |
 | **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.20 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
 | **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
 | **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
@@ -44,7 +44,9 @@ thread-safe handle with typed, serde-serializable parameters and rows for the
 33 shared operations plus `cycles`, `coupling`, and Git reads/writes
 (`head`, `is_clean`, `blame`, `diff`, `branches`, `history_of`, `git_status`,
 `git_init`, branch/tag/mark/checkpoint management, `git_commit`, `git_switch`,
-`git_merge`, `git_reset_soft`). Each `Project` owns a
+`git_merge`, `git_reset_soft`, `git_cherry_pick`, `git_revert`, `git_rebase`,
+`git_reset_hard`, `git_clean`, `git_checkpoint_restore`, and
+`git_stash_push/list/apply/pop/drop`). Each `Project` owns a
 per-root engine with one published graph generation; matching same-root opens
 reuse the resident engine, alternating roots do not reload, and writers
 serialize per canonical root without blocking reads on other roots. Mutations
@@ -98,7 +100,7 @@ committed bytes come from `.git` through `gix`.
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
 | **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
-| **Surfaces** | Rust library `Project` API · CLI · MCP 69 tools (33 shared + 36 Rust-only helpers) · Python shim `coderadar` |
+| **Surfaces** | Rust library `Project` API · CLI · MCP 80 tools (33 shared + 47 Rust-only helpers) · Python shim `coderadar` |
 | **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
@@ -234,18 +236,41 @@ MCP: `coderadar_git_*`; Python: `ops.*` / `CodeGraph.*`; Rust:
   `refs/coderadar/marks/<name>`, with optional message metadata in
   `.coderadar/git_marks.json`. Marks resolve in `as_of("", at="<name>")`; their
   full ref is also accepted as `changes_between(branch="refs/coderadar/marks/<name>")`.
-- Shadow checkpoints: create/list/delete/prune (`cp-<millis>` default id)
-  hash the current worktree (respecting `.gitignore` / `[project] exclude`)
-  into blobs → tree → commit under `refs/coderadar/checkpoints/<id>`. They
-  never touch `HEAD`, the index or worktree files, and are queryable with
-  `as_of("", at="<id>")` or `changes_between(..., branch="refs/coderadar/checkpoints/<id>")`.
+- Shadow checkpoints: create/list/delete/prune/restore (`cp-<millis>`
+  default id) hash the current workspace into blobs → tree → commit under
+  `refs/coderadar/checkpoints/<id>`. Creation includes every tracked dirty
+  file even when matched by `.gitignore` / `[project] exclude`; untracked
+  ignored files stay excluded. Checkpoints never touch `HEAD`, the index or
+  worktree files, and are queryable with `as_of("", at="<id>")` or
+  `changes_between(..., branch="refs/coderadar/checkpoints/<id>")`.
+  `checkpoint restore ID` first auto-creates a pre-restore recovery checkpoint,
+  then restores worktree and index to the checkpoint tree, leaves `HEAD`
+  untouched, and returns the recovery checkpoint ref.
 - Guarded local mutations: `commit` (from explicit `--path` list or current
-  index), `switch` (clean worktree only), `merge` (fast-forward or clean
-  three-way; any conflict aborts with `MergeConflict:` leaving index/worktree/
-  `HEAD` untouched), and `reset-soft` (moves `HEAD` only). Before moving
-  `HEAD`, a safety ref `refs/coderadar/backup/<millis>` records the previous
-  commit. Pure-`gix` commits do **not** run `.git/hooks/*` or GPG/SSH
-  signing; write results report `hooks_run: false` and `signed: false`.
+  index), `switch` (strict on dirty worktrees by default; opt-in `keep_dirty` /
+  `--keep-dirty` preserves non-overlapping dirty edits and index state and
+  refuses overlaps), `merge` (fast-forward or clean three-way), `reset-soft`
+  (moves `HEAD` only), `reset-hard` (creates a mandatory pre-reset recovery
+  checkpoint including tracked ignored files, then resets worktree, index and
+  `HEAD`), `clean` (dry-run preview by default; deletion requires `force=true`;
+  `include_ignored` opts into ignored untracked files; refuses nested
+  repositories), `cherry-pick`, `revert`, and linear first-parent `rebase`
+  (refuses merge commits unless `flatten=true`). Conflict-capable operations
+  preflight in an in-memory object overlay and abort with `MergeConflict:`
+  (rebase also names the offending commit OID and paths) without writing
+  objects, index, worktree or `HEAD`. Cherry-pick preserves the source message
+  and author; revert writes `Revert "<subject>"` with
+  `This reverts commit <oid>.`
+- Stashes: `stash push/list/apply/pop/drop` under
+  `refs/coderadar/stashes/<id>` with metadata in
+  `.coderadar/git_stashes.json`. Push snapshots the dirty workspace into a
+  stash and returns captured files to `HEAD`; apply/pop require a clean
+  worktree, preflight conflicts in memory (leaving the stash intact on
+  refusal), and pop drops the stash only after the worktree update succeeds.
+- Before moving `HEAD`, a safety ref `refs/coderadar/backup/<millis>` records
+  the previous commit. Pure-`gix` commits do **not** run `.git/hooks/*` or
+  GPG/SSH signing; write results report `hooks_run: false` and
+  `signed: false`.
 
 The `refs/coderadar/*` namespace holds standard Git objects/refs, so
 `git for-each-ref refs/coderadar` can inspect it, while ordinary
@@ -255,13 +280,15 @@ dirty paths, active mark/checkpoint counts and whether writes are enabled.
 `.coderadar/git_state.json`, emit `head-moved` / `branch-switched` events, and
 invalidate the disposable graph cache when `HEAD` moves.
 
-**Deferred on purpose** (not implemented by this surface): network `push`,
-`clone`, `fetch`, `pull`; history rewriting (`rebase`, `cherry-pick`,
-`revert`, `stash`) and conflict-resolution porcelain; dirty-worktree
-`checkout`/`switch`, `reset --hard`, `clean`; `.git/hooks/*`, commit signing,
-Git LFS, clean/smudge filters and submodules. The old Macrame ledger stubs
-`ingest_history`, `reingest_merged_commits`, `record_branch_addresses`, and
-`record_git_marks` were removed or replaced as described above.
+**Deferred or out of scope:** Phase 6 adds feature-gated native
+`clone`/`fetch`/`pull` (behind the default-on `git-network` feature, using
+pure `gix`), read-only submodule inspection, and built-in `gix-filter` EOL
+handling. Permanently out of the default product: `push`, interactive
+conflict-resolution porcelain or sequencer state, hooks, GPG/SSH signing, Git
+LFS, custom external clean/smudge filters, and recursive submodule updates.
+The old Macrame ledger stubs `ingest_history`, `reingest_merged_commits`,
+`record_branch_addresses`, and `record_git_marks` were removed or replaced as
+described above.
 
 ## Python API
 
@@ -321,6 +348,9 @@ graph.diff(old="HEAD~1", new="HEAD")
 
 # Git writes honor [git].allow_write (default false); plans work either way
 graph.checkpoint_create(id="before-refactor", dry_run=False)
+graph.checkpoint_restore("before-refactor")
+graph.stash_push(message="wip")
+graph.switch("feature", keep_dirty=True)
 graph.mark_create("baseline", dry_run=False)
 
 # Annotations/comments/open items are OKFgraph proxies (need [okfgraph] enabled + okf serve)
@@ -364,8 +394,8 @@ The server key is yours: `"cr"` works identically and keeps client configs
 short. Tool names keep the full `coderadar_` prefix either way — the key names
 the server, the prefix names the tools.
 
-The Rust MCP server exposes 69 tools: the 33 shared `coderadar_*` tools plus
-36 Rust-only helpers:
+The Rust MCP server exposes 80 tools: the 33 shared `coderadar_*` tools plus
+47 Rust-only helpers:
 
 - Existing helpers: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
@@ -379,8 +409,13 @@ The Rust MCP server exposes 69 tools: the 33 shared `coderadar_*` tools plus
   `coderadar_git_mark_resolve`, `coderadar_git_mark_delete`,
   `coderadar_git_checkpoints`, `coderadar_git_checkpoint_create`,
   `coderadar_git_checkpoint_delete`, `coderadar_git_checkpoint_prune`,
-  `coderadar_git_commit`, `coderadar_git_switch`, `coderadar_git_merge`,
-  `coderadar_git_reset_soft`, `coderadar_git_init`.
+  `coderadar_git_checkpoint_restore`, `coderadar_git_commit`,
+  `coderadar_git_switch`, `coderadar_git_merge`, `coderadar_git_reset_soft`,
+  `coderadar_git_reset_hard`, `coderadar_git_clean`,
+  `coderadar_git_cherry_pick`, `coderadar_git_revert`, `coderadar_git_rebase`,
+  `coderadar_git_stashes`, `coderadar_git_stash_push`,
+  `coderadar_git_stash_apply`, `coderadar_git_stash_pop`,
+  `coderadar_git_stash_drop`, `coderadar_git_init`.
 
 The Git extras are served against the active project root; `coderadar_git_is_clean`
 returns a JSON boolean. All writes obey `[git].allow_write`; dry-runs and read
@@ -601,7 +636,7 @@ core_indexer/               # Rust core library (PyO3 `coderadar._core` + rlib)
     git_history.rs          # gix commits/trees/blobs/path history
     git_graph.rs            # historical projections (as_of/changes_between)
     fs/git.rs               # gix reads: head/status/blame/diff/branches
-    fs/git_write.rs         # gated pure-gix writes, marks, checkpoints
+    fs/git_write.rs         # gated pure-gix writes, history, recovery, stashes
     fs/git_state.rs         # HEAD state + cache invalidation for sync_git
     okf/                    # OKFgraph HTTP bridge: annotations, enrich, provenance, hash, runtime
     vector_store.rs         # OKFgraph vectors or disposable local vectors.bin

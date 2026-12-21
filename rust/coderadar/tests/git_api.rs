@@ -7,10 +7,12 @@ static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 use coderadar::api::{
     GitBlameParams, GitBranchCreateParams, GitBranchDeleteParams, GitBranchesParams,
-    GitCheckpointCreateParams, GitCheckpointDeleteParams, GitCommitParams, GitDiffParams,
-    GitHeadParams, GitHistoryOfParams, GitInitParams, GitIsCleanParams, GitListParams,
-    GitMarkCreateParams, GitMergeParams, GitNamedDeleteParams, GitNamedParams, GitResetSoftParams,
-    GitStatusParams, GitSwitchParams, GitTagCreateParams, Project, ProjectConfig,
+    GitCheckpointCreateParams, GitCheckpointDeleteParams, GitCheckpointRestoreParams,
+    GitCherryPickParams, GitCleanParams, GitCommitParams, GitDiffParams, GitHeadParams,
+    GitHistoryOfParams, GitInitParams, GitIsCleanParams, GitListParams, GitMarkCreateParams,
+    GitMergeParams, GitNamedDeleteParams, GitNamedParams, GitRebaseParams, GitResetHardParams,
+    GitResetSoftParams, GitRevertParams, GitStashPushParams, GitStashRefParams, GitStatusParams,
+    GitSwitchParams, GitTagCreateParams, Project, ProjectConfig,
 };
 
 fn git(dir: &std::path::Path, args: &[&str]) {
@@ -219,6 +221,7 @@ fn typed_project_exposes_git_reads_and_gated_writes() {
     let switched = project
         .git_switch(GitSwitchParams {
             branch: "feature".to_string(),
+            keep_dirty: false,
             dry_run: false,
         })
         .expect("switch feature");
@@ -228,6 +231,7 @@ fn typed_project_exposes_git_reads_and_gated_writes() {
     project
         .git_switch(GitSwitchParams {
             branch: "main".to_string(),
+            keep_dirty: false,
             dry_run: false,
         })
         .expect("switch main");
@@ -314,5 +318,278 @@ fn read_only_project_refuses_real_writes_but_plans_dry_runs() {
         })
         .expect_err("init write must be refused");
     assert!(error.starts_with("GitWriteDisabled:"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
+    let _guard = CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = unique_root("phase5");
+    let base = fixture(&root);
+    let project = Project::open(&root, ProjectConfig::default()).expect("open project");
+
+    // cherry-pick and revert.
+    project
+        .git_branch_create(GitBranchCreateParams {
+            name: "source".to_string(),
+            start_point: Some(base.clone()),
+            force: false,
+            dry_run: false,
+        })
+        .expect("branch source");
+    project
+        .git_switch(GitSwitchParams {
+            branch: "source".to_string(),
+            keep_dirty: false,
+            dry_run: false,
+        })
+        .expect("switch source");
+    std::fs::write(root.join("pick.py"), "p = 1\n").expect("pick.py");
+    let picked_source = project
+        .git_commit(GitCommitParams {
+            message: "add pick".to_string(),
+            paths: Some(vec!["pick.py".to_string()]),
+            dry_run: false,
+        })
+        .expect("commit source")["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    project
+        .git_switch(GitSwitchParams {
+            branch: "main".to_string(),
+            keep_dirty: false,
+            dry_run: false,
+        })
+        .expect("switch main");
+    let picked = project
+        .git_cherry_pick(GitCherryPickParams {
+            rev: picked_source.clone(),
+            dry_run: false,
+        })
+        .expect("cherry-pick");
+    assert_eq!(picked["action"], "cherry-pick");
+    assert!(root.join("pick.py").exists());
+    let reverted = project
+        .git_revert(GitRevertParams {
+            rev: "HEAD".to_string(),
+            dry_run: false,
+        })
+        .expect("revert");
+    assert_eq!(reverted["action"], "revert");
+    assert!(!root.join("pick.py").exists());
+
+    // Linear rebase with two commits.
+    project
+        .git_branch_create(GitBranchCreateParams {
+            name: "topic".to_string(),
+            start_point: Some(base.clone()),
+            force: false,
+            dry_run: false,
+        })
+        .expect("branch topic");
+    project
+        .git_switch(GitSwitchParams {
+            branch: "topic".to_string(),
+            keep_dirty: false,
+            dry_run: false,
+        })
+        .expect("switch topic");
+    std::fs::write(root.join("t.py"), "t = 1\n").expect("t.py");
+    project
+        .git_commit(GitCommitParams {
+            message: "topic one".to_string(),
+            paths: Some(vec!["t.py".to_string()]),
+            dry_run: false,
+        })
+        .expect("commit topic1");
+    std::fs::write(root.join("t.py"), "t = 2\n").expect("t.py");
+    project
+        .git_commit(GitCommitParams {
+            message: "topic two".to_string(),
+            paths: Some(vec!["t.py".to_string()]),
+            dry_run: false,
+        })
+        .expect("commit topic2");
+    project
+        .git_switch(GitSwitchParams {
+            branch: "main".to_string(),
+            keep_dirty: false,
+            dry_run: false,
+        })
+        .expect("switch main");
+    std::fs::write(root.join("m.py"), "m = 1\n").expect("m.py");
+    project
+        .git_commit(GitCommitParams {
+            message: "main work".to_string(),
+            paths: Some(vec!["m.py".to_string()]),
+            dry_run: false,
+        })
+        .expect("commit main");
+    project
+        .git_switch(GitSwitchParams {
+            branch: "topic".to_string(),
+            keep_dirty: false,
+            dry_run: false,
+        })
+        .expect("switch topic");
+    let rebased = project
+        .git_rebase(GitRebaseParams {
+            onto: "main".to_string(),
+            flatten: false,
+            dry_run: false,
+        })
+        .expect("rebase");
+    assert_eq!(rebased["commit_count"], 2);
+    assert!(root.join("m.py").exists());
+
+    // keep_dirty switch preserves non-overlapping edits.
+    std::fs::write(root.join("notes.txt"), "scratch\n").expect("notes");
+    let ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    std::fs::write(root.join(".gitignore"), format!("{ignore}# dirty\n")).expect(".gitignore");
+    let kept = project
+        .git_switch(GitSwitchParams {
+            branch: "main".to_string(),
+            keep_dirty: true,
+            dry_run: false,
+        })
+        .expect("keep-dirty switch");
+    assert_eq!(kept["keep_dirty"], true);
+    assert!(root.join("notes.txt").exists());
+    assert!(
+        std::fs::read_to_string(root.join(".gitignore"))
+            .unwrap()
+            .contains("# dirty")
+    );
+
+    // reset --hard creates a recovery checkpoint.
+    let reset = project
+        .git_reset_hard(GitResetHardParams {
+            target: "HEAD".to_string(),
+            dry_run: false,
+        })
+        .expect("reset hard");
+    assert!(
+        reset["checkpoint_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("refs/coderadar/checkpoints/")
+    );
+    assert!(
+        !std::fs::read_to_string(root.join(".gitignore"))
+            .unwrap()
+            .contains("# dirty")
+    );
+    std::fs::remove_file(root.join("notes.txt")).expect("remove notes");
+
+    // clean preview then force removal.
+    std::fs::write(root.join("junk.txt"), "j\n").expect("junk");
+    let preview = project
+        .git_clean(GitCleanParams {
+            include_ignored: false,
+            force: false,
+            dry_run: false,
+        })
+        .expect("clean preview");
+    assert_eq!(preview["dry_run"], true);
+    assert!(root.join("junk.txt").exists());
+    let cleaned = project
+        .git_clean(GitCleanParams {
+            include_ignored: false,
+            force: true,
+            dry_run: false,
+        })
+        .expect("clean force");
+    assert!(!root.join("junk.txt").exists());
+    assert!(
+        cleaned["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "junk.txt")
+    );
+
+    // checkpoint restore auto-checkpoints dirty state and leaves HEAD alone.
+    std::fs::write(root.join("saved.py"), "s = 1\n").expect("saved.py");
+    project
+        .git_checkpoint_create(GitCheckpointCreateParams {
+            id: Some("api-cp".to_string()),
+            message: None,
+            dry_run: false,
+        })
+        .expect("checkpoint create");
+    let head_before = project.head(GitHeadParams {}).unwrap()["sha"].clone();
+    std::fs::remove_file(root.join("saved.py")).expect("remove saved");
+    std::fs::write(root.join(".gitignore"), format!("{ignore}# dirty2\n")).expect(".gitignore");
+    let restored = project
+        .git_checkpoint_restore(GitCheckpointRestoreParams {
+            id: "api-cp".to_string(),
+            dry_run: false,
+        })
+        .expect("checkpoint restore");
+    assert!(
+        restored["checkpoint_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("refs/coderadar/checkpoints/")
+    );
+    assert!(root.join("saved.py").exists());
+    assert!(
+        !std::fs::read_to_string(root.join(".gitignore"))
+            .unwrap()
+            .contains("# dirty2")
+    );
+    assert_eq!(project.head(GitHeadParams {}).unwrap()["sha"], head_before);
+
+    // stash push/list/apply/pop/drop.
+    std::fs::write(root.join("stash_me.py"), "st = 1\n").expect("stash_me");
+    let pushed = project
+        .git_stash_push(GitStashPushParams {
+            message: Some("api stash".to_string()),
+            dry_run: false,
+        })
+        .expect("stash push");
+    let stash_id = pushed["id"].as_str().unwrap().to_string();
+    assert!(!root.join("stash_me.py").exists());
+    assert_eq!(project.git_stashes(GitListParams {}).unwrap().len(), 1);
+    let applied = project
+        .git_stash_apply(GitStashRefParams {
+            id: None,
+            dry_run: false,
+        })
+        .expect("stash apply");
+    assert_eq!(applied["stash_kept"], true);
+    assert!(root.join("stash_me.py").exists());
+    assert_eq!(project.git_stashes(GitListParams {}).unwrap().len(), 1);
+    git(&root, &["reset", "--hard", "HEAD"]);
+    let popped = project
+        .git_stash_pop(GitStashRefParams {
+            id: Some(stash_id.clone()),
+            dry_run: false,
+        })
+        .expect("stash pop");
+    assert_eq!(popped["dropped"], true);
+    assert!(root.join("stash_me.py").exists());
+    assert!(project.git_stashes(GitListParams {}).unwrap().is_empty());
+
+    std::fs::write(root.join("drop_me.py"), "d = 1\n").expect("drop_me");
+    let pushed = project
+        .git_stash_push(GitStashPushParams {
+            message: None,
+            dry_run: false,
+        })
+        .expect("stash push for drop");
+    let drop_id = pushed["id"].as_str().unwrap().to_string();
+    let dropped = project
+        .git_stash_drop(GitStashRefParams {
+            id: Some(drop_id),
+            dry_run: false,
+        })
+        .expect("stash drop");
+    assert_eq!(dropped["action"], "stash-drop");
+    assert!(project.git_stashes(GitListParams {}).unwrap().is_empty());
+
     let _ = std::fs::remove_dir_all(&root);
 }

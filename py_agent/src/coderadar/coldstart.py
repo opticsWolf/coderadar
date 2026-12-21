@@ -1,14 +1,12 @@
-"""Incremental cold start: load the store, update what changed.
+"""Incremental cold start: load the disposable cache, update what changed.
 
-A warm project already has a Macrame ledger — re-parsing every file to get
-the same answer is the thing P2-4 removes. `build_graph` is the single
-implementation of "give me a current graph for this root, the cheap way":
+A warm project already has a graph cache — re-parsing every file to get the
+same answer is wasted work. `build_graph` is the single implementation of
+"give me a current graph for this root, the cheap way":
 
-* the store exists and loads → `load` it (milliseconds: the ledger *is* the
-  index) and `update_file` each file newer than the store — mtime-driven,
-  same skip rules as the CLI's staleness check;
-* no store, or the store will not load (corrupt, foreign, or v1 — a full
-  analyze is also the v1 → v2 upgrade path) → `analyze`.
+* the cache exists and loads → `load` it and `update_file` each file newer
+  than the cache — mtime-driven, same skip rules as the CLI's staleness check;
+* no cache, or the cache will not load (corrupt, foreign, or stale) → `analyze`.
 
 The staleness primitives (`INDEXABLE_EXTS`, `STALENESS_SKIP_DIRS`,
 `store_db_path`, `store_is_fresh`) moved here from `cli.py`; the CLI keeps

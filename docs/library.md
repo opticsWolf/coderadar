@@ -94,8 +94,11 @@ Git reads and writes are also typed `Project` methods (all 100% pure `gix`):
 - Writes: `git_init`, `git_branch_create`/`git_branch_rename`/`git_branch_delete`,
   `git_tags`/`git_tag_create`/`git_tag_delete`,
   `git_marks`/`git_mark_create`/`git_mark_resolve`/`git_mark_delete`,
-  `git_checkpoints`/`git_checkpoint_create`/`git_checkpoint_delete`/`git_checkpoint_prune`,
-  `git_commit`, `git_switch`, `git_merge`, `git_reset_soft`.
+  `git_checkpoints`/`git_checkpoint_create`/`git_checkpoint_delete`/`git_checkpoint_prune`/`git_checkpoint_restore`,
+  `git_commit`, `git_switch` (strict by default, optional `keep_dirty`),
+  `git_merge`, `git_reset_soft`, `git_reset_hard`, `git_clean`,
+  `git_cherry_pick`, `git_revert`, `git_rebase` (with optional `flatten`),
+  `git_stashes`/`git_stash_push`/`git_stash_apply`/`git_stash_pop`/`git_stash_drop`.
 
 Writes honor `[git].allow_write` (default `false`; `Project::open` activates the
 project's `.coderadar.toml` or configured `config_file`). Every write parameter
@@ -105,7 +108,14 @@ start with `GitWriteDisabled:`, `DirtyWorktree:`, `MergeConflict:`,
 `refs/coderadar/backup/<millis>` safety ref; checkpoints are shadow commits under
 `refs/coderadar/checkpoints/<id>` and marks are refs under
 `refs/coderadar/marks/<name>`, so neither is visible to ordinary `git branch`
-or `git tag`.
+or `git tag`. `git_checkpoint_restore` auto-creates a recovery checkpoint,
+restores worktree and index without moving `HEAD`, and returns that recovery
+ref. `git_reset_hard` also creates a mandatory pre-reset checkpoint including
+tracked ignored files. Stashes live under `refs/coderadar/stashes/<id>` with
+metadata in `.coderadar/git_stashes.json`. Conflict-capable operations
+(`cherry-pick`, `revert`, `rebase`, stash `apply`/`pop`) preflight in an
+in-memory object overlay and abort with `MergeConflict:` (rebase names the
+offending commit OID) without writing objects, index, worktree or `HEAD`.
 
 `Project::open` returns a handle that owns a per-project engine. Opening the
 same canonical root again with a matching effective configuration reuses the

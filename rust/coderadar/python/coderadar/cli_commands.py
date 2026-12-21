@@ -206,7 +206,7 @@ def module_children(ctx, module_id: str, fmt: str):
 @click.argument('symbols', nargs=-1)
 @click.option('--query', '-q', 'query_text', default='', help='Free text naming the symbols, instead of or besides SYMBOLS.')
 @click.option('--at', default=None, help='Address a commit instead of a timestamp: a sha, a branch, or a {branch}#{n} generation. Never rounds to a neighbour.')
-@click.option('--branch', default='main', show_default=True, help='Lineage to read. The valid axis is trunk-only until Macrame U-2.')
+@click.option('--branch', default='main', show_default=True, help='Lineage to read; the valid axis is trunk-only (a branch is refused).')
 @click.option('--valid', 'valid', is_flag=True, help='Read the valid axis (what was true in the repository) instead of the recorded one (what the store had observed).')
 @click.option('--strict', is_flag=True, help='Refuse the git-history fallback (a read before the horizon).')
 @_format_option
@@ -220,7 +220,7 @@ def as_of(ctx, timestamp: str, symbols: tuple, query_text: str, at: str | None, 
 @click.option('--t1', 't1', required=True, help='Window start (ISO 8601 UTC).')
 @click.option('--t2', 't2', required=True, help='Window end (ISO 8601 UTC).')
 @click.option('--scope', default=None, help='File path as indexed, or an id prefix. Omit for the whole universe.')
-@click.option('--branch', default='main', show_default=True, help='Ledger branch to diff.')
+@click.option('--branch', default='main', show_default=True, help='Branch lineage to diff.')
 @click.option('--valid', 'valid', is_flag=True, help='Diff the valid axis (what was true at each instant) instead of the recorded one.')
 @_format_option
 @click.pass_context
@@ -230,16 +230,16 @@ def changes_between(ctx, t1: str, t2: str, scope: str | None, branch: str, valid
 
 
 @cli.command(name='migrate-to-commit-time')
-@click.option('--repo', required=True, help='Git repository to migrate (history is read from git; the working tree is never touched).')
-@click.option('--store', 'store_path', required=True, help='Destination store file (a new commit-time store; the old store is never touched). Re-runs resume per branch.')
-@click.option('--branches', default=None, help='Comma-separated branches to migrate (default: every local branch, trunk first). The trunk is prepended when missing and present — branch reads fall back to trunk rows.')
-@click.option('--parent-ref', default='main', show_default=True, help='Trunk ref branch fork points are computed against.')
-@click.option('--no-embed', 'no_embed', is_flag=True, help='Skip the single compute_embeddings pass over the final state.')
-@click.option('--no-verify', 'no_verify', is_flag=True, help='Skip the per-branch verify_history coverage sweep.')
+@click.option('--repo', required=True, help='Git repository to inspect.')
+@click.option('--store', 'store_path', required=True, help='Legacy destination store path (never written; migration is unavailable).')
+@click.option('--branches', default=None, help='Legacy branch filter (accepted for compatibility).')
+@click.option('--parent-ref', default='main', show_default=True, help='Trunk ref (accepted for compatibility).')
+@click.option('--no-embed', 'no_embed', is_flag=True, help='Skip embeddings (accepted for compatibility).')
+@click.option('--no-verify', 'no_verify', is_flag=True, help='Skip verification (accepted for compatibility).')
 @_format_option
 @click.pass_context
 def migrate_to_commit_time(ctx, repo: str, store_path: str, branches: str | None, parent_ref: str, no_embed: bool, no_verify: bool, fmt: str):
-    """Build a commit-time store from a repository's git history (P5a.5, DR-41)."""
+    """Legacy commit-time migration; unavailable after the OKFgraph cutover."""
     return _run(ctx, locals())
 
 
@@ -496,7 +496,7 @@ def status(ctx, fmt: str):
 @cli.group()
 @click.pass_context
 def git(ctx):
-    """Git helpers: reads, branches, tags, marks, checkpoints and safe writes."""
+    """Git helpers: reads, history, branches, stashes, checkpoints and safe writes."""
 
 
 @git.command(name='head')
@@ -744,6 +744,17 @@ def git_checkpoint_delete(ctx, id: str, repo: str, dry_run: bool, fmt: str):
     return _run(ctx, locals())
 
 
+@git_checkpoint.command(name='restore')
+@click.argument('id')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_checkpoint_restore(ctx, id: str, repo: str, dry_run: bool, fmt: str):
+    """Restore worktree and index to a checkpoint (auto-checkpoint first)."""
+    return _run(ctx, locals())
+
+
 @git_checkpoint.command(name='prune')
 @click.option('--repo', default='.', help='Repository root')
 @click.option('--keep', default=5, show_default=True, help='Number of newest checkpoints to keep')
@@ -770,10 +781,11 @@ def git_commit(ctx, message: str, repo: str, paths: tuple, dry_run: bool, fmt: s
 @git.command(name='switch')
 @click.argument('branch')
 @click.option('--repo', default='.', help='Repository root')
+@click.option('--keep-dirty', is_flag=True, help='Preserve non-overlapping dirty edits across the switch')
 @click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
 @_format_option
 @click.pass_context
-def git_switch(ctx, branch: str, repo: str, dry_run: bool, fmt: str):
+def git_switch(ctx, branch: str, repo: str, keep_dirty: bool, dry_run: bool, fmt: str):
     """Switch to a local branch on a clean worktree."""
     return _run(ctx, locals())
 
@@ -798,6 +810,123 @@ def git_merge(ctx, target: str, repo: str, message: str | None, dry_run: bool, f
 @click.pass_context
 def git_reset_soft(ctx, target: str, repo: str, dry_run: bool, fmt: str):
     """Move HEAD to TARGET without touching the index or worktree."""
+    return _run(ctx, locals())
+
+
+@git.command(name='cherry-pick')
+@click.argument('rev')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_cherry_pick(ctx, rev: str, repo: str, dry_run: bool, fmt: str):
+    """Cleanly cherry-pick REV onto HEAD; conflicts abort untouched."""
+    return _run(ctx, locals())
+
+
+@git.command(name='revert')
+@click.argument('rev')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_revert(ctx, rev: str, repo: str, dry_run: bool, fmt: str):
+    """Cleanly revert REV against HEAD; conflicts abort untouched."""
+    return _run(ctx, locals())
+
+
+@git.command(name='rebase')
+@click.argument('onto')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--flatten', is_flag=True, help='Skip merge commits in the replay range')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_rebase(ctx, onto: str, repo: str, flatten: bool, dry_run: bool, fmt: str):
+    """Linearly replay commits in ONTO..HEAD onto ONTO."""
+    return _run(ctx, locals())
+
+
+@git.command(name='reset-hard')
+@click.argument('target')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_reset_hard(ctx, target: str, repo: str, dry_run: bool, fmt: str):
+    """Reset HEAD, index and worktree to TARGET after a recovery checkpoint."""
+    return _run(ctx, locals())
+
+
+@git.command(name='clean')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--include-ignored', is_flag=True, help='Also remove ignored untracked files')
+@click.option('--force', is_flag=True, help='Delete files (default is a dry-run preview)')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_clean(ctx, repo: str, include_ignored: bool, force: bool, dry_run: bool, fmt: str):
+    """Preview or remove untracked files; deletion requires --force."""
+    return _run(ctx, locals())
+
+
+@git.group(name='stash')
+@click.pass_context
+def git_stash(ctx):
+    """Manage CodeRadar stashes under refs/coderadar/stashes."""
+    return _run(ctx, locals())
+
+
+@git_stash.command(name='push')
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--message', default=None, help='Stash message')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_stash_push(ctx, repo: str, message: str | None, dry_run: bool, fmt: str):
+    """Snapshot dirty work into a stash and return the worktree to HEAD."""
+    return _run(ctx, locals())
+
+
+@git_stash.command(name='list')
+@click.option('--repo', default='.', help='Repository root')
+@_format_option
+@click.pass_context
+def git_stash_list(ctx, repo: str, fmt: str):
+    """List stashes, newest first."""
+    return _run(ctx, locals())
+
+
+@git_stash.command(name='apply')
+@click.argument('id', required=False, default=None)
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_stash_apply(ctx, id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Apply a stash to a clean worktree without dropping it."""
+    return _run(ctx, locals())
+
+
+@git_stash.command(name='pop')
+@click.argument('id', required=False, default=None)
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_stash_pop(ctx, id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Apply a stash cleanly and drop it only after success."""
+    return _run(ctx, locals())
+
+
+@git_stash.command(name='drop')
+@click.argument('id', required=False, default=None)
+@click.option('--repo', default='.', help='Repository root')
+@click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
+@_format_option
+@click.pass_context
+def git_stash_drop(ctx, id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Delete a stash ref and its local metadata entry."""
     return _run(ctx, locals())
 
 
@@ -829,7 +958,7 @@ def shell(ctx):
 @click.option('--root', default=None, help='Project root used with analyze (entity ids are path-keyed)')
 @click.pass_context
 def load_snapshot(ctx, snapshot: str, root: str | None):
-    """Cold-start the in-memory graph from a Macrame ledger file."""
+    """Cold-start the in-memory graph from a snapshot path."""
     return _run(ctx, locals())
 
 
@@ -946,4 +1075,4 @@ def watch(ctx, paths, debounce, watch_refs):
     return _run(ctx, locals())
 
 
-__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_branch", "git_branch_create", "git_branch_delete", "git_branch_rename", "git_branches", "git_checkpoint", "git_checkpoint_create", "git_checkpoint_delete", "git_checkpoint_list", "git_checkpoint_prune", "git_commit", "git_diff", "git_head", "git_init", "git_is_clean", "git_mark", "git_mark_create", "git_mark_delete", "git_mark_list", "git_mark_resolve", "git_merge", "git_reset_soft", "git_status", "git_switch", "git_tag", "git_tag_create", "git_tag_delete", "git_tag_list", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]
+__all__ = ["affected", "annotate_cmd", "annotation_history_cmd", "annotations_on_cmd", "as_of", "callees", "callers", "changes_between", "cli", "comment_cmd", "comment_history_cmd", "comments_on_cmd", "compute_embeddings", "create_entity", "dead_code", "diagnose", "docs", "exclude", "exclude_add", "exclude_list", "exclude_remove", "explore", "export_annotations", "find_clones", "find_scaffolding", "get_smells", "git", "git_blame", "git_branch", "git_branch_create", "git_branch_delete", "git_branch_rename", "git_branches", "git_checkpoint", "git_checkpoint_create", "git_checkpoint_delete", "git_checkpoint_list", "git_checkpoint_prune", "git_checkpoint_restore", "git_cherry_pick", "git_clean", "git_commit", "git_diff", "git_head", "git_init", "git_is_clean", "git_mark", "git_mark_create", "git_mark_delete", "git_mark_list", "git_mark_resolve", "git_merge", "git_rebase", "git_reset_hard", "git_reset_soft", "git_revert", "git_stash", "git_stash_apply", "git_stash_drop", "git_stash_list", "git_stash_pop", "git_stash_push", "git_status", "git_switch", "git_tag", "git_tag_create", "git_tag_delete", "git_tag_list", "history", "import_annotations", "init", "load_snapshot", "mcp", "migrate_to_commit_time", "module_children", "node", "open_items", "query", "reindex", "rename", "replace_body", "resolve", "retire_annotation_cmd", "revise_annotation_cmd", "search", "search_hybrid", "search_similar", "serve", "shell", "skills", "skills_install", "skills_list", "skills_show", "status", "traverse", "update_file", "update_signature", "visualize", "watch"]

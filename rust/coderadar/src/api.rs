@@ -1085,7 +1085,13 @@ impl Project {
     }
 
     pub fn git_switch(&self, params: GitSwitchParams) -> Result<Row, String> {
-        core_indexer::api::git_switch(&self.git_root(), &params.branch, params.dry_run).map(Row)
+        core_indexer::api::git_switch(
+            &self.git_root(),
+            &params.branch,
+            params.keep_dirty,
+            params.dry_run,
+        )
+        .map(Row)
     }
 
     pub fn git_merge(&self, params: GitMergeParams) -> Result<Row, String> {
@@ -1100,6 +1106,75 @@ impl Project {
 
     pub fn git_reset_soft(&self, params: GitResetSoftParams) -> Result<Row, String> {
         core_indexer::api::git_reset_soft(&self.git_root(), &params.target, params.dry_run).map(Row)
+    }
+
+    pub fn git_cherry_pick(&self, params: GitCherryPickParams) -> Result<Row, String> {
+        core_indexer::api::git_cherry_pick(&self.git_root(), &params.rev, params.dry_run).map(Row)
+    }
+
+    pub fn git_revert(&self, params: GitRevertParams) -> Result<Row, String> {
+        core_indexer::api::git_revert(&self.git_root(), &params.rev, params.dry_run).map(Row)
+    }
+
+    pub fn git_rebase(&self, params: GitRebaseParams) -> Result<Row, String> {
+        core_indexer::api::git_rebase(
+            &self.git_root(),
+            &params.onto,
+            params.flatten,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_reset_hard(&self, params: GitResetHardParams) -> Result<Row, String> {
+        core_indexer::api::git_reset_hard(&self.git_root(), &params.target, params.dry_run).map(Row)
+    }
+
+    pub fn git_clean(&self, params: GitCleanParams) -> Result<Row, String> {
+        core_indexer::api::git_clean(
+            &self.git_root(),
+            params.include_ignored,
+            params.force,
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_checkpoint_restore(
+        &self,
+        params: GitCheckpointRestoreParams,
+    ) -> Result<Row, String> {
+        core_indexer::api::git_checkpoint_restore(&self.git_root(), &params.id, params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_stashes(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
+        let rows = core_indexer::api::git_stash_list(&self.git_root())?;
+        Ok(rows.into_iter().map(Row).collect())
+    }
+
+    pub fn git_stash_push(&self, params: GitStashPushParams) -> Result<Row, String> {
+        core_indexer::api::git_stash_push(
+            &self.git_root(),
+            params.message.as_deref(),
+            params.dry_run,
+        )
+        .map(Row)
+    }
+
+    pub fn git_stash_apply(&self, params: GitStashRefParams) -> Result<Row, String> {
+        core_indexer::api::git_stash_apply(&self.git_root(), params.id.as_deref(), params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_stash_pop(&self, params: GitStashRefParams) -> Result<Row, String> {
+        core_indexer::api::git_stash_pop(&self.git_root(), params.id.as_deref(), params.dry_run)
+            .map(Row)
+    }
+
+    pub fn git_stash_drop(&self, params: GitStashRefParams) -> Result<Row, String> {
+        core_indexer::api::git_stash_drop(&self.git_root(), params.id.as_deref(), params.dry_run)
+            .map(Row)
     }
 
     /// Observe Git state and invalidate the disposable cache on movement.
@@ -1809,6 +1884,7 @@ pub struct GitCommitParams {
 #[serde(default)]
 pub struct GitSwitchParams {
     pub branch: String,
+    pub keep_dirty: bool,
     pub dry_run: bool,
 }
 
@@ -1824,6 +1900,64 @@ pub struct GitMergeParams {
 #[serde(default)]
 pub struct GitResetSoftParams {
     pub target: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCherryPickParams {
+    pub rev: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitRevertParams {
+    pub rev: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitRebaseParams {
+    pub onto: String,
+    pub flatten: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitResetHardParams {
+    pub target: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCleanParams {
+    pub include_ignored: bool,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitCheckpointRestoreParams {
+    pub id: String,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitStashPushParams {
+    pub message: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitStashRefParams {
+    pub id: Option<String>,
     pub dry_run: bool,
 }
 

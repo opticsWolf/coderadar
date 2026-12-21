@@ -45,7 +45,7 @@ Six ideas explain the design:
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
 │  Rust library: `coderadar::api::Project` (typed params/rows)      │
-│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (69 tools)│
+│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (80 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -205,8 +205,8 @@ Module split:
   detached and unborn), worktree cleanliness and dirty paths (ignored files
   excluded), blame, diffs, local + remote-tracking branch planning (ahead /
   behind / merged / fork point / parent drift) and branch-switch detection.
-- **`fs/git_write.rs`** owns gated local writes, Git-native marks and shadow
-  checkpoints.
+- **`fs/git_write.rs`** owns gated local writes, history/recovery operations,
+  Git-native marks, shadow checkpoints and stashes.
 - **`fs/git_state.rs`** owns the persisted HEAD observation snapshot.
 
 Read behavior:
@@ -264,34 +264,51 @@ Writes and safety:
   protected unless forced); tag CRUD on `refs/tags/*` (lightweight or
   annotated); marks under `refs/coderadar/marks/<name>` with optional message
   metadata in `.coderadar/git_marks.json`; shadow checkpoints under
-  `refs/coderadar/checkpoints/<id>` (default `cp-<millis>`) that hash the
-  worktree (honoring `.gitignore` / `[project] exclude`) into blobs → tree →
-  commit without touching HEAD, the index or worktree files. Checkpoint lists
-  sort newest first; prune keeps the newest N.
+  `refs/coderadar/checkpoints/<id>` (default `cp-<millis>`) that snapshot the
+  workspace into blobs → tree → commit without touching HEAD, the index or
+  worktree files. Checkpoints include every tracked dirty file even when
+  matched by `.gitignore` / `[project] exclude`, while untracked ignored files
+  stay excluded. Checkpoint lists sort newest first; prune keeps the newest N.
 - **Guarded mutations:** `commit` builds a tree from explicit paths or the
-  current index and advances HEAD; `switch` requires a clean worktree
-  (`DirtyWorktree:` otherwise), materializes the target tree and updates
-  index/HEAD; `merge` handles up-to-date, fast-forward and clean in-memory
-  three-way merges and aborts with `MergeConflict:` (conflicting paths listed)
-  before touching worktree/index/HEAD; `reset --soft` moves HEAD only. Before
-  any operation that moves HEAD, a safety ref
-  `refs/coderadar/backup/<millis>` records the previous commit. Pure-`gix`
+  current index and advances HEAD; `switch` is strict on dirty worktrees by
+  default and `keep_dirty` preserves non-overlapping edits plus index state
+  (refusing overlaps); `merge` handles up-to-date, fast-forward and clean
+  in-memory three-way merges; `reset --soft` moves HEAD only; `reset --hard`
+  writes a mandatory pre-reset recovery checkpoint first, then updates
+  worktree, index and HEAD; `clean` previews by default, deletes only with
+  `force=true`, supports `include_ignored`, and refuses nested repositories;
+  `cherry-pick`, `revert` and linear first-parent `rebase` (merge commits
+  refused unless `flatten=true`) preflight in an in-memory object overlay and
+  abort conflicts with `MergeConflict:` (rebase names the offending commit OID
+  and paths) before writing objects, index, worktree or HEAD.
+  `checkpoint restore` auto-creates a pre-restore recovery checkpoint, restores
+  worktree and index to the checkpoint tree, leaves HEAD untouched, and returns
+  the recovery checkpoint ref. Before any operation that moves HEAD, a safety
+  ref `refs/coderadar/backup/<millis>` records the previous commit. Pure-`gix`
   commits do not run `.git/hooks/*` or GPG/SSH signing and report
   `hooks_run: false`, `signed: false` in their result rows.
+- **Stashes:** `stash push/list/apply/pop/drop` store commits under
+  `refs/coderadar/stashes/<id>` with metadata in
+  `.coderadar/git_stashes.json`. Push snapshots the dirty workspace and returns
+  captured files to HEAD. Apply/pop require a clean worktree, preflight in
+  memory (leaving the stash intact on conflict), and pop drops the stash only
+  after the worktree update succeeds.
 - **Diagnostics:** `coderadar git status` (`coderadar_git_status`,
   `ops.git_status`, `Project::git_status`) reports branch/OID, detached/unborn
   state, dirty paths/count, active mark and checkpoint counts/lists, and the
   effective `allow_write` gate.
-- **`refs/coderadar/*` namespace:** marks, checkpoints and backups are standard
-  Git refs/objects (inspectable with `git for-each-ref refs/coderadar`) but sit
-  outside `refs/heads` and `refs/tags`, so normal `git branch`/`git tag`
-  listings stay clean.
+- **`refs/coderadar/*` namespace:** marks, checkpoints, stashes and backups are
+  standard Git refs/objects (inspectable with
+  `git for-each-ref refs/coderadar`) but sit outside `refs/heads` and
+  `refs/tags`, so normal `git branch`/`git tag` listings stay clean.
 
-Deferred explicitly (not implemented by this surface): network `push`/`clone`/
-`fetch`/`pull`; history rewriting (`rebase`, `cherry-pick`, `revert`, `stash`)
-and conflict-resolution porcelain; dirty-worktree `checkout`/`switch`,
-`reset --hard`, `clean`; and Git porcelain extensions (`.git/hooks/*`,
-commit signing, Git LFS, clean/smudge filters, submodules).
+Deferred explicitly (not implemented by this surface): Phase 6 feature-gated
+native `clone`/`fetch`/`pull` (behind the default-on `git-network` feature,
+pure `gix`), read-only submodule inspection, and built-in `gix-filter` EOL
+handling. Permanently out of the default product: `push`, interactive
+conflict-resolution porcelain/sequencer state, `.git/hooks/*`, commit signing,
+Git LFS, custom external clean/smudge filters, and recursive submodule
+updates.
 
 ## 5. Hashing contract (BLAKE3)
 
@@ -451,9 +468,9 @@ never returns present-tense data for a failed historical lookup.
 | `ContentUnavailable` | fact exists but bytes are not available (names context) |
 | `EngineError` / `OKF_UNAVAILABLE` | engine/bridge failure; `OKF_UNAVAILABLE` names the OKFgraph remedy |
 | `GitWriteDisabled` | real Git write attempted while `[git].allow_write = false` (dry-run plans still allowed) |
-| `DirtyWorktree` | clean-worktree operation (`switch`/`merge`) saw modified/untracked files |
-| `MergeConflict` | merge aborted with conflicting paths; worktree/index/HEAD untouched |
-| `ProtectedRef` | refusing to delete the checked-out/unmerged branch or overwrite an existing tag/mark/checkpoint |
+| `DirtyWorktree` | clean-worktree operation (`switch`/`merge`/history/stash apply) saw modified/untracked files |
+| `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths (rebase names the offending commit); ODB/index/worktree/HEAD untouched |
+| `ProtectedRef` | refusing to delete the checked-out/unmerged branch, overwrite an existing tag/mark/checkpoint, or clean nested repositories/metadata |
 | `OpError` subclasses | mutation and surface-specific refusals (stale, policy, missing extension/embedding) |
 
 ---
@@ -468,15 +485,17 @@ never returns present-tense data for a failed historical lookup.
   `find_scaffolding`, `replace_body`, `update_signature`, `rename`,
   `create_entity`, `reindex`, `update_file`, `status`, `set_project`,
   `callers`, `callees`, `diagnose`.
-- **MCP:** Rust server exposes the 33 shared tools plus 36 Rust-only helpers
-  = 69 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
+- **MCP:** Rust server exposes the 33 shared tools plus 47 Rust-only helpers
+  = 80 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
-  `cycles`, `coupling`, plus 25 Git extras (`coderadar_git_head`, `status`,
+  `cycles`, `coupling`, plus 36 Git extras (`coderadar_git_head`, `status`,
   `is_clean`, `blame`, `diff`, `branches`, `tags`, `tag_create`, `tag_delete`,
   `branch_create`, `branch_rename`, `branch_delete`, `marks`, `mark_create`,
   `mark_resolve`, `mark_delete`, `checkpoints`, `checkpoint_create`,
-  `checkpoint_delete`, `checkpoint_prune`, `commit`, `switch`, `merge`,
-  `reset_soft`, `init`). Git extras serve the active project root; all writes
+  `checkpoint_delete`, `checkpoint_prune`, `checkpoint_restore`, `commit`,
+  `switch`, `merge`, `reset_soft`, `reset_hard`, `clean`, `cherry_pick`,
+  `revert`, `rebase`, `stashes`, `stash_push`, `stash_apply`, `stash_pop`,
+  `stash_drop`, `init`). Git extras serve the active project root; all writes
   obey `[git].allow_write`, and `coderadar_git_is_clean` returns a JSON
   boolean. `coderadar_reingest_merged_commits` is removed.
   `coderadar_set_project` has no separate CLI command; the CLI uses

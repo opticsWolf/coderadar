@@ -25,7 +25,7 @@ REFERENCE = ROOT / "py_agent" / "src" / "coderadar" / "cli.py"
 OUTPUT = ROOT / "rust" / "coderadar" / "python" / "coderadar" / "cli_commands.py"
 
 GROUPS = {"git", "exclude", "skills", "mcp"}
-DECORATOR_ROOTS = GROUPS | {"main", "git_branch", "git_tag", "git_mark", "git_checkpoint"}
+DECORATOR_ROOTS = GROUPS | {"main", "git_branch", "git_tag", "git_mark", "git_checkpoint", "git_stash"}
 
 HEADER = '''"""The reference CLI's Click surface, delegating to the Rust binary.
 

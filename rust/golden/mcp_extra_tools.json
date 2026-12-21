@@ -428,19 +428,19 @@
   },
   {
    "name": "coderadar_git_switch",
-   "description": "Switch to a local branch on a clean worktree. Requires [git].allow_write unless dry_run is true.",
+   "description": "Switch to a local branch; strict on dirty worktrees unless keep_dirty is true and edits do not overlap the branch diff. Requires [git].allow_write unless dry_run is true.",
    "inputSchema": {
     "type": "object",
     "title": "coderadar_git_switchArguments",
     "properties": {
      "branch": {"type": "string", "title": "Branch"},
+     "keep_dirty": {"type": "boolean", "default": false, "title": "Keep Dirty"},
      "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     },
     "required": ["branch"]
    }
-  },
-  {
+  },  {
    "name": "coderadar_git_merge",
    "description": "Fast-forward or cleanly three-way merge a target into the current branch; conflicts abort untouched. Requires [git].allow_write unless dry_run is true.",
    "inputSchema": {
@@ -478,6 +478,154 @@
     "properties": {
      "path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Path"},
      "default_branch": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Default Branch"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_cherry_pick",
+   "description": "Cleanly cherry-pick a revision onto HEAD, preserving message and author; conflicts abort without writes. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_cherry_pickArguments",
+    "properties": {
+     "rev": {"type": "string", "title": "Rev"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["rev"]
+   }
+  },
+  {
+   "name": "coderadar_git_revert",
+   "description": "Cleanly revert a commit against HEAD; conflicts abort without writes. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_revertArguments",
+    "properties": {
+     "rev": {"type": "string", "title": "Rev"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["rev"]
+   }
+  },
+  {
+   "name": "coderadar_git_rebase",
+   "description": "Linearly replay commits in onto..HEAD onto another commit; conflicts abort atomically. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_rebaseArguments",
+    "properties": {
+     "onto": {"type": "string", "title": "Onto"},
+     "flatten": {"type": "boolean", "default": false, "title": "Flatten"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["onto"]
+   }
+  },
+  {
+   "name": "coderadar_git_reset_hard",
+   "description": "Reset HEAD, index and worktree to a target after a mandatory recovery checkpoint. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_reset_hardArguments",
+    "properties": {
+     "target": {"type": "string", "title": "Target"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["target"]
+   }
+  },
+  {
+   "name": "coderadar_git_clean",
+   "description": "Preview or remove untracked files; deletion requires force=true and refuses nested repositories. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_cleanArguments",
+    "properties": {
+     "include_ignored": {"type": "boolean", "default": false, "title": "Include Ignored"},
+     "force": {"type": "boolean", "default": false, "title": "Force"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_checkpoint_restore",
+   "description": "Auto-checkpoint current files, then restore worktree and index to a checkpoint tree without moving HEAD. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_checkpoint_restoreArguments",
+    "properties": {
+     "id": {"type": "string", "title": "Id"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    },
+    "required": ["id"]
+   }
+  },
+  {
+   "name": "coderadar_git_stashes",
+   "description": "List CodeRadar stashes under refs/coderadar/stashes with base commit, files and message.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_stashesArguments",
+    "properties": {
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_stash_push",
+   "description": "Snapshot dirty workspace into a stash and return the worktree to HEAD. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_stash_pushArguments",
+    "properties": {
+     "message": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Message"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_stash_apply",
+   "description": "Apply a stash onto the current clean worktree without dropping it; conflicts abort without writes. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_stash_applyArguments",
+    "properties": {
+     "id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Id"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_stash_pop",
+   "description": "Apply a stash cleanly and drop it only after the worktree update succeeds. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_stash_popArguments",
+    "properties": {
+     "id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Id"},
+     "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_git_stash_drop",
+   "description": "Delete a stash ref and its .coderadar/git_stashes.json metadata entry. Requires [git].allow_write unless dry_run is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_git_stash_dropArguments",
+    "properties": {
+     "id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Id"},
      "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     }

@@ -337,9 +337,15 @@ class CodeGraph:
         return _native.commit(message, repo or self._root(), paths, dry_run)
 
     def switch(
-        self, branch: str, repo: str | None = None, dry_run: bool = False
+        self,
+        branch: str,
+        repo: str | None = None,
+        dry_run: bool = False,
+        keep_dirty: bool = False,
     ) -> Any:
-        return _native.switch(branch, repo or self._root(), dry_run)
+        return _native.switch(
+            branch, repo or self._root(), keep_dirty, dry_run
+        )
 
     def merge(
         self,
@@ -354,6 +360,81 @@ class CodeGraph:
         self, target: str, repo: str | None = None, dry_run: bool = False
     ) -> Any:
         return _native.reset_soft(target, repo or self._root(), dry_run)
+
+    def cherry_pick(
+        self, rev: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.cherry_pick(rev, repo or self._root(), dry_run)
+
+    def revert(
+        self, rev: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.revert(rev, repo or self._root(), dry_run)
+
+    def rebase(
+        self,
+        onto: str,
+        repo: str | None = None,
+        flatten: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.rebase(onto, repo or self._root(), flatten, dry_run)
+
+    def reset_hard(
+        self, target: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.reset_hard(target, repo or self._root(), dry_run)
+
+    def clean(
+        self,
+        repo: str | None = None,
+        include_ignored: bool = False,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.clean(
+            repo or self._root(), include_ignored, force, dry_run
+        )
+
+    def checkpoint_restore(
+        self, id: str, repo: str | None = None, dry_run: bool = False
+    ) -> Any:
+        return _native.checkpoint_restore(id, repo or self._root(), dry_run)
+
+    def stash_push(
+        self,
+        repo: str | None = None,
+        message: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.stash_push(repo or self._root(), message, dry_run)
+
+    def stash_list(self, repo: str | None = None) -> Any:
+        return _native.stash_list(repo or self._root())
+
+    def stash_apply(
+        self,
+        id: str | None = None,
+        repo: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.stash_apply(id, repo or self._root(), dry_run)
+
+    def stash_pop(
+        self,
+        id: str | None = None,
+        repo: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.stash_pop(id, repo or self._root(), dry_run)
+
+    def stash_drop(
+        self,
+        id: str | None = None,
+        repo: str | None = None,
+        dry_run: bool = False,
+    ) -> Any:
+        return _native.stash_drop(id, repo or self._root(), dry_run)
 
     # Annotations / comments
     def annotate(self, about: str, body: str) -> Any:
@@ -628,7 +709,7 @@ def analyze(
 
 
 def load(snapshot: str, root: str | None = None) -> CodeGraph:
-    """Cold-start the in-memory graph from a Macrame ledger file."""
+    """Cold-start the in-memory graph from a snapshot path."""
     result = _native.load_snapshot_op(snapshot, root)
     graph = CodeGraph(snapshot)
     graph.stats_result = result if isinstance(result, dict) else {}

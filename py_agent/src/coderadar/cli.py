@@ -83,29 +83,17 @@ from .coldstart import (
 
 
 def _ensure_graph(path: str = "."):
-    """Return a CodeGraph with an index behind it, restoring one if a
-    store exists.
+    """Return a CodeGraph with an index behind it, loading a fresh cache.
 
-    The graph lives in the process that built it. `coderadar init` indexes
-    and exits, so every read-only command that followed it started with an
-    empty core. v0.8 P1: before re-indexing, the command tries a cold
-    start from the Macrame ledger - `load_snapshot` rebuilds the in-memory
-    graph from concept JSON v2 in milliseconds, instead of the full
-    analyze the re-analysis did before.
-
-    Order: reuse a matching loaded graph; else `_activate(path)` (the
-    effective config for every command is the one in the project -
-    BUGS_QUIRKS #3); else, if the store exists and is fresh, cold-start
-    from it; else (or on any load error - this is also the v1 -> v2 store
-    upgrade path) fall back to a full analyze. For an initialized project
-    that analyze attaches the store automatically, so the re-index
-    persists and the next command cold-starts.
+    Order: reuse a loaded graph for this directory; else activate config for
+    `path`; else, if the disposable cache exists and is fresh, cold-start from
+    it; else fall back to a full analyze (which also rebuilds a stale or
+    corrupt cache). For an initialized project, analyze attaches the cache so
+    the next command can cold-start.
 
     A loaded graph is only reused when it belongs to *this* directory: the
-    core records the root each index walked, and a graph from somewhere
-    else answers every question about this tree wrongly while looking
-    completely healthy. Different root - or no graph - means restore or
-    index here.
+    core records the root each index walked, and a graph from somewhere else
+    would answer questions about this tree wrongly while looking healthy.
     """
     import coderadar
     from coderadar._core import graph_stats
@@ -131,12 +119,12 @@ def _ensure_graph(path: str = "."):
         try:
             coderadar.load(str(db_path), str(root_path))
             err_console.print(
-                "[dim]Cold start: graph restored from the Macrame store.[/dim]")
+                "[dim]Cold start: graph restored from the disposable cache.[/dim]")
             return graph
         except Exception as exc:  # noqa: BLE001 - any load failure falls back to analyze
             err_console.print(
-                f"[yellow]Store load failed ({exc}); falling back to a full "
-                f"analyze (this also upgrades a v1 store).[/yellow]"
+                f"[yellow]Cache load failed ({exc}); falling back to a full "
+                f"analyze.[/yellow]"
             )
 
     err_console.print("[dim]No graph for this directory - indexing...[/dim]")
@@ -614,7 +602,7 @@ def module_children(module_id: str, fmt: str):
               help="Address a commit instead of a timestamp: a sha, a branch, or a "
               "{branch}#{n} generation. Never rounds to a neighbour.")
 @click.option("--branch", default="main", show_default=True,
-              help="Lineage to read. The valid axis is trunk-only until Macrame U-2.")
+              help="Lineage to read; the valid axis is trunk-only (a branch is refused).")
 @click.option("--valid", "valid", is_flag=True,
               help="Read the valid axis (what was true in the repository) instead "
               "of the recorded one (what the store had observed).")
@@ -642,7 +630,7 @@ def as_of(timestamp: str, symbols: tuple, query_text: str, at: str | None,
 @click.option("--scope", default=None,
               help="File path as indexed, or an id prefix. Omit for the whole universe.")
 @click.option("--branch", default="main", show_default=True,
-              help="Ledger branch to diff.")
+              help="Branch lineage to diff.")
 @click.option("--valid", "valid", is_flag=True,
               help="Diff the valid axis (what was true at each instant) instead of "
               "the recorded one.")
@@ -658,26 +646,23 @@ def changes_between(t1: str, t2: str, scope: str | None, branch: str,
 
 @main.command(name="migrate-to-commit-time")
 @click.option("--repo", required=True,
-              help="Git repository to migrate (history is read from git; "
-              "the working tree is never touched).")
+              help="Git repository to inspect.")
 @click.option("--store", "store_path", required=True,
-              help="Destination store file (a new commit-time store; "
-              "the old store is never touched). Re-runs resume per branch.")
+              help="Legacy destination store path (never written; migration "
+              "is unavailable).")
 @click.option("--branches", default=None,
-              help="Comma-separated branches to migrate (default: every "
-              "local branch, trunk first). The trunk is prepended when "
-              "missing and present — branch reads fall back to trunk rows.")
+              help="Legacy branch filter (accepted for compatibility).")
 @click.option("--parent-ref", default="main", show_default=True,
-              help="Trunk ref branch fork points are computed against.")
+              help="Trunk ref (accepted for compatibility).")
 @click.option("--no-embed", "no_embed", is_flag=True,
-              help="Skip the single compute_embeddings pass over the final state.")
+              help="Skip embeddings (accepted for compatibility).")
 @click.option("--no-verify", "no_verify", is_flag=True,
-              help="Skip the per-branch verify_history coverage sweep.")
+              help="Skip verification (accepted for compatibility).")
 @_format_option
 def migrate_to_commit_time(repo: str, store_path: str, branches: str | None,
                            parent_ref: str, no_embed: bool,
                            no_verify: bool, fmt: str):
-    """Build a commit-time store from a repository's git history (P5a.5, DR-41)."""
+    """Legacy commit-time migration; unavailable after the OKFgraph cutover."""
     from pathlib import Path as _Path
 
     from . import ops, render
@@ -1146,7 +1131,7 @@ def _status(fmt: str, load: bool) -> None:
 
 @main.group()
 def git():
-    """Git helpers: reads, branches, tags, marks, checkpoints and safe writes."""
+    """Git helpers: reads, history, branches, stashes, checkpoints and safe writes."""
 
 
 def _git_activate(repo: str) -> None:
@@ -1169,7 +1154,10 @@ def _git_write_text(result: dict) -> str:
     action = result.get("action", "git")
     state = "dry-run" if result.get("dry_run") else "done"
     lines = [f"{action}: {state}"]
-    for key in ("branch", "name", "id", "commit", "tree", "ref", "backup", "path"):
+    for key in (
+        "branch", "name", "id", "commit", "tree", "ref", "source", "onto",
+        "target", "from", "to", "checkpoint_ref", "backup", "path",
+    ):
         if result.get(key) not in (None, "", []):
             lines.append(f"  {key}: {result[key]}")
     if result.get("message"):
@@ -1520,6 +1508,21 @@ def git_checkpoint_delete(id: str, repo: str, dry_run: bool, fmt: str):
     )
 
 
+@git_checkpoint.command(name="restore")
+@click.argument("id")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_checkpoint_restore(id: str, repo: str, dry_run: bool, fmt: str):
+    """Restore worktree and index to a checkpoint (auto-checkpoint first)."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.checkpoint_restore(id, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
 @git_checkpoint.command(name="prune")
 @click.option("--repo", default=".", help="Repository root")
 @click.option("--keep", default=5, show_default=True, help="Number of newest checkpoints to keep")
@@ -1555,14 +1558,16 @@ def git_commit(message: str, repo: str, paths: tuple, dry_run: bool, fmt: str):
 @git.command(name="switch")
 @click.argument("branch")
 @click.option("--repo", default=".", help="Repository root")
+@click.option("--keep-dirty", is_flag=True,
+              help="Preserve non-overlapping dirty edits across the switch")
 @click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
 @_format_option
-def git_switch(branch: str, repo: str, dry_run: bool, fmt: str):
+def git_switch(branch: str, repo: str, keep_dirty: bool, dry_run: bool, fmt: str):
     """Switch to a local branch on a clean worktree."""
     _git_activate(repo)
     from . import ops
     _git_call(
-        lambda: ops.switch(branch, repo, dry_run),
+        lambda: ops.switch(branch, repo, dry_run, keep_dirty),
         fmt, _git_write_text,
     )
 
@@ -1594,6 +1599,165 @@ def git_reset_soft(target: str, repo: str, dry_run: bool, fmt: str):
     from . import ops
     _git_call(
         lambda: ops.reset_soft(target, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="cherry-pick")
+@click.argument("rev")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_cherry_pick(rev: str, repo: str, dry_run: bool, fmt: str):
+    """Cleanly cherry-pick REV onto HEAD; conflicts abort untouched."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.cherry_pick(rev, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="revert")
+@click.argument("rev")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_revert(rev: str, repo: str, dry_run: bool, fmt: str):
+    """Cleanly revert REV against HEAD; conflicts abort untouched."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.revert(rev, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="rebase")
+@click.argument("onto")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--flatten", is_flag=True, help="Skip merge commits in the replay range")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_rebase(onto: str, repo: str, flatten: bool, dry_run: bool, fmt: str):
+    """Linearly replay commits in ONTO..HEAD onto ONTO."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.rebase(onto, repo, flatten, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="reset-hard")
+@click.argument("target")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_reset_hard(target: str, repo: str, dry_run: bool, fmt: str):
+    """Reset HEAD, index and worktree to TARGET after a recovery checkpoint."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.reset_hard(target, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.command(name="clean")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--include-ignored", is_flag=True, help="Also remove ignored untracked files")
+@click.option("--force", is_flag=True, help="Delete files (default is a dry-run preview)")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_clean(repo: str, include_ignored: bool, force: bool, dry_run: bool, fmt: str):
+    """Preview or remove untracked files; deletion requires --force."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.clean(repo, include_ignored, force, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git.group(name="stash")
+def git_stash():
+    """Manage CodeRadar stashes under refs/coderadar/stashes."""
+
+
+@git_stash.command(name="push")
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--message", default=None, help="Stash message")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_stash_push(repo: str, message: str | None, dry_run: bool, fmt: str):
+    """Snapshot dirty work into a stash and return the worktree to HEAD."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.stash_push(repo, message, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_stash.command(name="list")
+@click.option("--repo", default=".", help="Repository root")
+@_format_option
+def git_stash_list(repo: str, fmt: str):
+    """List stashes, newest first."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.stash_list(repo), fmt,
+        lambda rows: "\n".join(
+            f"{row.get('id', '')}  {str(row.get('commit', ''))[:8]}  "
+            f"{row.get('message', '')}"
+            for row in rows
+        ) or "No stashes",
+    )
+
+
+@git_stash.command(name="apply")
+@click.argument("id", required=False, default=None)
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_stash_apply(id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Apply a stash to a clean worktree without dropping it."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.stash_apply(id, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_stash.command(name="pop")
+@click.argument("id", required=False, default=None)
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_stash_pop(id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Apply a stash cleanly and drop it only after success."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.stash_pop(id, repo, dry_run),
+        fmt, _git_write_text,
+    )
+
+
+@git_stash.command(name="drop")
+@click.argument("id", required=False, default=None)
+@click.option("--repo", default=".", help="Repository root")
+@click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
+@_format_option
+def git_stash_drop(id: str | None, repo: str, dry_run: bool, fmt: str):
+    """Delete a stash ref and its local metadata entry."""
+    _git_activate(repo)
+    from . import ops
+    _git_call(
+        lambda: ops.stash_drop(id, repo, dry_run),
         fmt, _git_write_text,
     )
 
@@ -1693,7 +1857,7 @@ def shell():
 @click.option("--root", default=None,
               help="Project root used with analyze (entity ids are path-keyed)")
 def load_snapshot(snapshot: str, root: str | None):
-    """Cold-start the in-memory graph from a Macrame ledger file."""
+    """Cold-start the in-memory graph from a snapshot path."""
     import coderadar
     try:
         graph = coderadar.load(snapshot, root)

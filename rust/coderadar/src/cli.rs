@@ -781,8 +781,8 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let sub = tail
                 .first()
                 .map(String::as_str)
-                .ok_or_else(|| "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|commit|switch|merge|reset-soft".to_string())?;
-            let nested = matches!(sub, "branch" | "tag" | "mark" | "checkpoint");
+                .ok_or_else(|| "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|stash|commit|switch|merge|reset-soft|reset-hard|clean|cherry-pick|revert|rebase".to_string())?;
+            let nested = matches!(sub, "branch" | "tag" | "mark" | "checkpoint" | "stash");
             let action = if nested {
                 tail.get(1).map(String::as_str).ok_or_else(|| {
                     format!("usage: git {sub} create|rename|delete|list|resolve|prune")
@@ -823,6 +823,9 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let format = external_format(tail)?;
             let dry_run = tail.iter().any(|value| value == "--dry-run");
             let force = tail.iter().any(|value| value == "--force");
+            let keep_dirty = tail.iter().any(|value| value == "--keep-dirty");
+            let flatten = tail.iter().any(|value| value == "--flatten");
+            let include_ignored = tail.iter().any(|value| value == "--include-ignored");
             let flag_repo = || external_flag("--repo").unwrap_or_else(|| ".".to_string());
             let repo_or_positional = |positional: Option<&String>| {
                 positional
@@ -1224,6 +1227,17 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     let result = core_indexer::api::git_checkpoint_delete(&repo, &id, dry_run)?;
                     write_output(result)?;
                 }
+                ("checkpoint", "restore") => {
+                    let id = args
+                        .first()
+                        .cloned()
+                        .or_else(|| external_flag("--id"))
+                        .ok_or_else(|| "usage: git checkpoint restore ID".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_checkpoint_restore(&repo, &id, dry_run)?;
+                    write_output(result)?;
+                }
                 ("checkpoint", "prune") => {
                     let repo = flag_repo();
                     core_indexer::api::activate_config(&repo);
@@ -1255,10 +1269,11 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     let branch = args
                         .first()
                         .cloned()
-                        .ok_or_else(|| "usage: git switch BRANCH".to_string())?;
+                        .ok_or_else(|| "usage: git switch BRANCH [--keep-dirty]".to_string())?;
                     let repo = flag_repo();
                     core_indexer::api::activate_config(&repo);
-                    let result = core_indexer::api::git_switch(&repo, &branch, dry_run)?;
+                    let result =
+                        core_indexer::api::git_switch(&repo, &branch, keep_dirty, dry_run)?;
                     write_output(result)?;
                 }
                 ("merge", _) => {
@@ -1283,6 +1298,104 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     let result = core_indexer::api::git_reset_soft(&repo, &target, dry_run)?;
                     write_output(result)?;
                 }
+                ("reset-hard", _) => {
+                    let target = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git reset-hard TARGET".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_reset_hard(&repo, &target, dry_run)?;
+                    write_output(result)?;
+                }
+                ("clean", _) => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result =
+                        core_indexer::api::git_clean(&repo, include_ignored, force, dry_run)?;
+                    write_output(result)?;
+                }
+                ("cherry-pick", _) => {
+                    let rev = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git cherry-pick REV".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_cherry_pick(&repo, &rev, dry_run)?;
+                    write_output(result)?;
+                }
+                ("revert", _) => {
+                    let rev = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git revert REV".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_revert(&repo, &rev, dry_run)?;
+                    write_output(result)?;
+                }
+                ("rebase", _) => {
+                    let onto = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "usage: git rebase ONTO".to_string())?;
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_rebase(&repo, &onto, flatten, dry_run)?;
+                    write_output(result)?;
+                }
+                ("stash", "push") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let message = external_flag("--message");
+                    let result =
+                        core_indexer::api::git_stash_push(&repo, message.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
+                ("stash", "list") => {
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let rows = core_indexer::api::git_stash_list(&repo)?;
+                    emit(&Value::Array(rows), &format, |value| {
+                        let rows = value.as_array().cloned().unwrap_or_default();
+                        if rows.is_empty() {
+                            return "No stashes".to_string();
+                        }
+                        rows.iter()
+                            .map(|row| {
+                                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                                let commit =
+                                    row.get("commit").and_then(Value::as_str).unwrap_or("");
+                                let message =
+                                    row.get("message").and_then(Value::as_str).unwrap_or("");
+                                format!("{id}  {}  {message}", &commit[..commit.len().min(8)])
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })?;
+                }
+                ("stash", "apply") => {
+                    let id = args.first().cloned();
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_stash_apply(&repo, id.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
+                ("stash", "pop") => {
+                    let id = args.first().cloned();
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_stash_pop(&repo, id.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
+                ("stash", "drop") => {
+                    let id = args.first().cloned();
+                    let repo = flag_repo();
+                    core_indexer::api::activate_config(&repo);
+                    let result = core_indexer::api::git_stash_drop(&repo, id.as_deref(), dry_run)?;
+                    write_output(result)?;
+                }
                 ("branch", _) => {
                     return Err("usage: git branch create|rename|delete".to_string());
                 }
@@ -1293,11 +1406,16 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     return Err("usage: git mark list|create|resolve|delete".to_string());
                 }
                 ("checkpoint", _) => {
-                    return Err("usage: git checkpoint create|list|delete|prune".to_string());
+                    return Err(
+                        "usage: git checkpoint create|list|restore|delete|prune".to_string()
+                    );
+                }
+                ("stash", _) => {
+                    return Err("usage: git stash push|list|apply|pop|drop".to_string());
                 }
                 _ => {
                     return Err(
-                        "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|commit|switch|merge|reset-soft"
+                        "usage: git head|status|is-clean|blame|diff|branches|init|branch|tag|mark|checkpoint|stash|commit|switch|merge|reset-soft|reset-hard|clean|cherry-pick|revert|rebase"
                             .to_string(),
                     );
                 }
@@ -1682,20 +1800,33 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             emit(&result, &format, render::json_text)?;
         }
         "migrate-to-commit-time" => {
-            let repo = tail
-                .first()
-                .ok_or_else(|| "missing repository path".to_string())?
-                .clone();
-            let store = tail
-                .get(1)
-                .ok_or_else(|| "missing destination store path".to_string())?
-                .clone();
             let flag = |name: &str| -> Option<String> {
                 tail.iter()
-                    .position(|v| v == name)
-                    .and_then(|i| tail.get(i + 1))
+                    .position(|value| value == name)
+                    .and_then(|index| tail.get(index + 1))
                     .cloned()
             };
+            let positional: Vec<&String> = tail
+                .iter()
+                .enumerate()
+                .filter(|(index, value)| {
+                    !value.starts_with('-')
+                        && !matches!(
+                            index
+                                .checked_sub(1)
+                                .and_then(|i| tail.get(i))
+                                .map(String::as_str),
+                            Some("--repo" | "--store" | "--branches" | "--parent-ref" | "--format")
+                        )
+                })
+                .map(|(_, value)| value)
+                .collect();
+            let repo = flag("--repo")
+                .or_else(|| positional.first().map(|value| (*value).clone()))
+                .ok_or_else(|| "missing repository path".to_string())?;
+            let store = flag("--store")
+                .or_else(|| positional.get(1).map(|value| (*value).clone()))
+                .ok_or_else(|| "missing destination store path".to_string())?;
             let branches = flag("--branches").map(|value| {
                 value
                     .split(',')
@@ -1890,7 +2021,20 @@ fn git_write_text(value: &Value) -> String {
     };
     let mut lines = vec![format!("{action}: {state}")];
     for key in [
-        "branch", "name", "id", "commit", "tree", "ref", "backup", "path",
+        "branch",
+        "name",
+        "id",
+        "commit",
+        "tree",
+        "ref",
+        "source",
+        "onto",
+        "target",
+        "from",
+        "to",
+        "checkpoint_ref",
+        "backup",
+        "path",
     ] {
         if let Some(field) = value.get(key)
             && !field.is_null()

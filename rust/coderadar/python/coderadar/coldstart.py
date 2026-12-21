@@ -31,7 +31,7 @@ def build_graph(root=".", create_store=False):
 
 
 def store_db_path(project_root):
-    """Where the Macrame store file lives for this project."""
+    """Runtime state path for this project: the disposable graph cache."""
     return Path(_store_db_path(str(project_root)))
 
 

@@ -3233,10 +3233,16 @@ pub fn git_commit(
     ))
 }
 
-pub fn git_switch(repo: &str, branch: &str, dry_run: bool) -> Result<Value, String> {
+pub fn git_switch(
+    repo: &str,
+    branch: &str,
+    keep_dirty: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
     map_write(crate::fs::git_write::switch_branch(
         repo,
         branch,
+        keep_dirty,
         dry_run,
         allow_write(),
     ))
@@ -3261,6 +3267,109 @@ pub fn git_reset_soft(repo: &str, target: &str, dry_run: bool) -> Result<Value, 
     map_write(crate::fs::git_write::reset_soft(
         repo,
         target,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_cherry_pick(repo: &str, rev: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::cherry_pick(
+        repo,
+        rev,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_revert(repo: &str, rev: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::revert(
+        repo,
+        rev,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_rebase(repo: &str, onto: &str, flatten: bool, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::rebase(
+        repo,
+        onto,
+        flatten,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_reset_hard(repo: &str, target: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::reset_hard(
+        repo,
+        target,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_clean(
+    repo: &str,
+    include_ignored: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    map_write(crate::fs::git_write::clean(
+        repo,
+        include_ignored,
+        force,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_checkpoint_restore(repo: &str, id: &str, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::restore_checkpoint(
+        repo,
+        id,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_stash_list(repo: &str) -> Result<Vec<Value>, String> {
+    crate::fs::git_write::list_stashes(repo).map_err(|error| error.to_string())
+}
+
+pub fn git_stash_push(repo: &str, message: Option<&str>, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::stash_push(
+        repo,
+        message,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_stash_apply(repo: &str, id: Option<&str>, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::stash_apply(
+        repo,
+        id,
+        false,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_stash_pop(repo: &str, id: Option<&str>, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::stash_apply(
+        repo,
+        id,
+        true,
+        dry_run,
+        allow_write(),
+    ))
+}
+
+pub fn git_stash_drop(repo: &str, id: Option<&str>, dry_run: bool) -> Result<Value, String> {
+    map_write(crate::fs::git_write::stash_drop(
+        repo,
+        id,
         dry_run,
         allow_write(),
     ))

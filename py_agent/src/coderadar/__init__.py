@@ -877,9 +877,10 @@ class CodeGraph:
         return ops.commit(message, repo or self._root or ".", paths, dry_run)
 
     def switch(self, branch: str, repo: str | None = None,
-               dry_run: bool = False) -> dict[str, Any]:
+               dry_run: bool = False, keep_dirty: bool = False) -> dict[str, Any]:
         from . import ops
-        return ops.switch(branch, repo or self._root or ".", dry_run)
+        return ops.switch(branch, repo or self._root or ".", dry_run,
+                          keep_dirty)
 
     def merge(self, target: str, repo: str | None = None,
               message: str | None = None,
@@ -891,6 +892,69 @@ class CodeGraph:
                    dry_run: bool = False) -> dict[str, Any]:
         from . import ops
         return ops.reset_soft(target, repo or self._root or ".", dry_run)
+
+    def cherry_pick(self, rev: str, repo: str | None = None,
+                    dry_run: bool = False) -> dict[str, Any]:
+        """Cherry-pick a commit cleanly; conflicts abort untouched."""
+        from . import ops
+        return ops.cherry_pick(rev, repo or self._root or ".", dry_run)
+
+    def revert(self, rev: str, repo: str | None = None,
+               dry_run: bool = False) -> dict[str, Any]:
+        """Revert a commit cleanly; conflicts abort untouched."""
+        from . import ops
+        return ops.revert(rev, repo or self._root or ".", dry_run)
+
+    def rebase(self, onto: str, repo: str | None = None,
+               flatten: bool = False,
+               dry_run: bool = False) -> dict[str, Any]:
+        """Linearly replay ``onto..HEAD`` onto ``onto``."""
+        from . import ops
+        return ops.rebase(onto, repo or self._root or ".", flatten, dry_run)
+
+    def reset_hard(self, target: str, repo: str | None = None,
+                   dry_run: bool = False) -> dict[str, Any]:
+        """Reset HEAD/index/worktree after a mandatory recovery checkpoint."""
+        from . import ops
+        return ops.reset_hard(target, repo or self._root or ".", dry_run)
+
+    def clean(self, repo: str | None = None, include_ignored: bool = False,
+              force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        """Preview or remove untracked files with explicit force."""
+        from . import ops
+        return ops.clean(repo or self._root or ".", include_ignored, force,
+                         dry_run)
+
+    def checkpoint_restore(self, id: str, repo: str | None = None,
+                           dry_run: bool = False) -> dict[str, Any]:
+        """Auto-checkpoint then restore worktree and index to checkpoint ``id``."""
+        from . import ops
+        return ops.checkpoint_restore(id, repo or self._root or ".", dry_run)
+
+    def stash_push(self, repo: str | None = None, message: str | None = None,
+                   dry_run: bool = False) -> dict[str, Any]:
+        """Shelve dirty work into a stash and clean the worktree."""
+        from . import ops
+        return ops.stash_push(repo or self._root or ".", message, dry_run)
+
+    def stash_list(self, repo: str | None = None) -> list[dict[str, Any]]:
+        from . import ops
+        return ops.stash_list(repo or self._root or ".")
+
+    def stash_apply(self, id: str | None = None, repo: str | None = None,
+                    dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.stash_apply(id, repo or self._root or ".", dry_run)
+
+    def stash_pop(self, id: str | None = None, repo: str | None = None,
+                  dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.stash_pop(id, repo or self._root or ".", dry_run)
+
+    def stash_drop(self, id: str | None = None, repo: str | None = None,
+                   dry_run: bool = False) -> dict[str, Any]:
+        from . import ops
+        return ops.stash_drop(id, repo or self._root or ".", dry_run)
 
     def annotate(self, about: str, body: str) -> dict[str, Any]:
         """Mint an annotation row on a concept (P6a, no MCP surface).
@@ -2247,25 +2311,20 @@ def _apply_star_exports(root: str) -> None:
 
 
 def load(db_path: str, root: str | None = None) -> CodeGraph:
-    """Cold-start a CodeGraph from a Macrame ledger (v0.8 P1).
+    """Cold-start a CodeGraph from the disposable cache.
 
-    Rebuilds the in-memory ProjectedGraph from the ledger instead of
-    re-parsing source: concept JSON v2 carries post-resolution state
-    (including `resolved_calls`), and the cheap resolution cascade is
-    re-run in memory. `indexed_at` comes from the store file's mtime.
+    The runtime no longer reads a Macrame ledger: the path is accepted for
+    compatibility, while the projection is rebuilt from Git/worktree and the
+    project's ``.coderadar/cache/graph.bin``.
 
     Args:
-        db_path: Path to a coderadar.db file (the Macrame store).
+        db_path: Path kept for compatibility with older callers.
         root: The project root used with `analyze` - entity ids are keyed
             by file path, so pass the same root. Stored as the indexed
             root for mutation policy and staleness checks.
 
     Returns:
-        A CodeGraph restored from the bitemporal ledger.
-
-    Raises:
-        ValueError: if the store holds concept-JSON v1 concepts (missing
-            `meta_version: 2`) - re-run `coderadar analyze` to upgrade it.
+        A CodeGraph loaded for the project.
     """
     try:
         from coderadar._core import load_snapshot as _ls

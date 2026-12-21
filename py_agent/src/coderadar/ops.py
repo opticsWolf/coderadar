@@ -1358,9 +1358,10 @@ def commit(message: str, repo: str | Path = ".",
 
 
 def switch(branch: str, repo: str | Path = ".",
-           dry_run: bool = False) -> dict:
-    """Switch to a local branch on a clean worktree."""
-    return dict(_core_git("git_switch", str(repo), str(branch), bool(dry_run)))
+           dry_run: bool = False, keep_dirty: bool = False) -> dict:
+    """Switch to a local branch; ``keep_dirty`` preserves non-overlapping edits."""
+    return dict(_core_git("git_switch", str(repo), str(branch),
+                          bool(keep_dirty), bool(dry_run)))
 
 
 def merge(target: str, repo: str | Path = ".", message: str | None = None,
@@ -1375,6 +1376,77 @@ def reset_soft(target: str, repo: str | Path = ".",
     """Move HEAD to ``target`` without touching index or worktree."""
     return dict(_core_git("git_reset_soft", str(repo), str(target),
                           bool(dry_run)))
+
+
+def cherry_pick(rev: str, repo: str | Path = ".",
+                dry_run: bool = False) -> dict:
+    """Cleanly cherry-pick ``rev`` onto HEAD with atomic conflict abort."""
+    return dict(_core_git("git_cherry_pick", str(repo), str(rev),
+                          bool(dry_run)))
+
+
+def revert(rev: str, repo: str | Path = ".",
+           dry_run: bool = False) -> dict:
+    """Cleanly revert ``rev`` against HEAD with atomic conflict abort."""
+    return dict(_core_git("git_revert", str(repo), str(rev), bool(dry_run)))
+
+
+def rebase(onto: str, repo: str | Path = ".", flatten: bool = False,
+           dry_run: bool = False) -> dict:
+    """Linearly replay commits in ``onto..HEAD`` onto ``onto``."""
+    return dict(_core_git("git_rebase", str(repo), str(onto),
+                          bool(flatten), bool(dry_run)))
+
+
+def reset_hard(target: str, repo: str | Path = ".",
+               dry_run: bool = False) -> dict:
+    """Reset HEAD, index and worktree after a mandatory recovery checkpoint."""
+    return dict(_core_git("git_reset_hard", str(repo), str(target),
+                          bool(dry_run)))
+
+
+def clean(repo: str | Path = ".", include_ignored: bool = False,
+          force: bool = False, dry_run: bool = False) -> dict:
+    """Preview or remove untracked files; deletion requires ``force=True``."""
+    return dict(_core_git("git_clean", str(repo), bool(include_ignored),
+                          bool(force), bool(dry_run)))
+
+
+def checkpoint_restore(id: str, repo: str | Path = ".",
+                       dry_run: bool = False) -> dict:
+    """Auto-checkpoint, then restore worktree and index to checkpoint ``id``."""
+    return dict(_core_git("git_checkpoint_restore", str(repo), str(id),
+                          bool(dry_run)))
+
+
+def stash_push(repo: str | Path = ".", message: str | None = None,
+               dry_run: bool = False) -> dict:
+    """Snapshot dirty workspace into a stash and clean the worktree."""
+    return dict(_core_git("git_stash_push", str(repo), message,
+                          bool(dry_run)))
+
+
+def stash_list(repo: str | Path = ".") -> list[dict]:
+    """List CodeRadar stashes under ``refs/coderadar/stashes/*``."""
+    return [dict(row) for row in _core_git("git_stash_list", str(repo))]
+
+
+def stash_apply(id: str | None = None, repo: str | Path = ".",
+                dry_run: bool = False) -> dict:
+    """Apply a stash to a clean worktree while keeping the stash."""
+    return dict(_core_git("git_stash_apply", str(repo), id, bool(dry_run)))
+
+
+def stash_pop(id: str | None = None, repo: str | Path = ".",
+              dry_run: bool = False) -> dict:
+    """Apply a stash cleanly and drop it only after success."""
+    return dict(_core_git("git_stash_pop", str(repo), id, bool(dry_run)))
+
+
+def stash_drop(id: str | None = None, repo: str | Path = ".",
+               dry_run: bool = False) -> dict:
+    """Delete a stash ref and its local metadata entry."""
+    return dict(_core_git("git_stash_drop", str(repo), id, bool(dry_run)))
 
 
 def as_of(timestamp: str, query: str = "", symbols: Sequence[str] | None = None,

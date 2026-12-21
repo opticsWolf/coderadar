@@ -60,8 +60,10 @@ service-facing probe/quiesce/close seam.
 | Branch CRUD | `coderadar git branch create/rename/delete` | `coderadar_git_branch_create/rename/delete` | `ops.branch_create/rename/delete` |
 | Tag CRUD | `coderadar git tag list/create/delete` | `coderadar_git_tags`, `…_tag_create`, `…_tag_delete` | `ops.tag_list/create/delete` |
 | Git-native marks | `coderadar git mark list/create/resolve/delete` | `coderadar_git_marks`, `…_mark_create/resolve/delete` | `ops.mark_list/create/resolve/delete` |
-| Shadow checkpoints | `coderadar git checkpoint create/list/delete/prune` | `coderadar_git_checkpoints`, `…_checkpoint_create/delete/prune` | `ops.checkpoint_create/list/delete/prune` |
-| Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
+| Shadow checkpoints | `coderadar git checkpoint create/list/delete/prune/restore` | `coderadar_git_checkpoints`, `…_checkpoint_create/delete/prune/restore` | `ops.checkpoint_create/list/delete/prune/restore` |
+| Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B [--keep-dirty]`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
+| History / recovery | `coderadar git cherry-pick REV`, `revert REV`, `rebase ONTO [--flatten]`, `reset-hard TARGET`, `clean [--force] [--include-ignored]` | `coderadar_git_cherry_pick/revert/rebase/reset_hard/clean` | `ops.cherry_pick/revert/rebase/reset_hard/clean` |
+| Stashes | `coderadar git stash push/list/apply/pop/drop` | `coderadar_git_stashes`, `…_stash_push/apply/pop/drop` | `ops.stash_push/list/apply/pop/drop` |
 | Blob bytes | `coderadar blob-get DIGEST`* | `coderadar_blob_get` | `ops.blob_get("…")` |
 | Annotate / comment | `coderadar annotate ABOUT BODY` / `comment ABOUT BODY` | — (write proxy) | `g.annotate(…)` / `g.comment(…)` |
 | Revise / retire | `coderadar revise-annotation ID BODY` / `retire-annotation ID` | — (write proxy) | `g.revise_annotation(…)` / `g.retire_annotation(…)` |
@@ -104,10 +106,19 @@ coderadar git branch create feature --start-point main
 coderadar git tag create v1 --message "release one"
 coderadar git mark create baseline --message "pre-refactor"
 coderadar git checkpoint create --id before-refactor
+coderadar git checkpoint restore before-refactor  # auto-checkpoints first
 coderadar git commit "add module" --path src/module.py
-coderadar git switch feature                # clean worktree required
+coderadar git switch feature                # clean by default; --keep-dirty preserves non-overlapping edits
 coderadar git merge feature                 # FF or clean 3-way; conflicts abort untouched
+coderadar git cherry-pick REV               # conflicts abort untouched
+coderadar git revert REV
+coderadar git rebase main                   # linear replay; --flatten skips merge commits
 coderadar git reset-soft HEAD~1             # moves HEAD only
+coderadar git reset-hard HEAD~1             # mandatory pre-reset checkpoint first
+coderadar git clean                         # preview; add --force to delete
+coderadar git stash push --message "wip"    # snapshot + clean; apply/pop need clean worktree
+coderadar git stash list
+coderadar git stash pop
 python -c "from coderadar import ops; print(ops.checkpoint_list())"
 ```
 
@@ -118,16 +129,24 @@ Storage conventions:
 - Shadow checkpoints: `refs/coderadar/checkpoints/<id>` (`cp-<millis>`
   default), commit chain queryable with `as_of("", at="<id>")` and
   `changes_between(..., branch="refs/coderadar/checkpoints/<id>")`; creation
-  never touches `HEAD`, index or worktree files.
+  never touches `HEAD`, index or worktree files and includes tracked dirty
+  files even when matched by `.gitignore`. `checkpoint restore` auto-creates a
+  pre-restore recovery checkpoint, restores worktree+index, leaves `HEAD`
+  untouched, and returns the recovery ref.
+- Stashes: `refs/coderadar/stashes/<id>` with metadata in
+  `.coderadar/git_stashes.json`; apply/pop preflight in memory and leave the
+  stash intact on conflict.
 - Safety backups: moving `HEAD` records `refs/coderadar/backup/<millis>` first.
 - `refs/coderadar/*` holds standard Git objects/refs, invisible to ordinary
   `git branch`/`git tag`; inspect with `git for-each-ref refs/coderadar`.
 - Pure-`gix` commits do not run `.git/hooks/*` or GPG/SSH signing
   (`hooks_run: false`, `signed: false`).
 
-Deferred: `push`, `clone`, `fetch`, `pull`; `rebase`/`cherry-pick`/`revert`/
-`stash` and conflict porcelain; dirty `switch`, `reset --hard`, `clean`;
-hooks, signing, LFS, clean/smudge filters and submodules.
+Deferred: Phase 6 feature-gated native `clone`/`fetch`/`pull` (default-on
+`git-network` feature, pure `gix`), read-only submodule inspection, and
+built-in `gix-filter` EOL handling. Out of the default product: `push`,
+interactive conflict-resolution porcelain/sequencer state, hooks, signing,
+LFS, custom external clean/smudge filters and recursive submodule updates.
 
 ## Optional LSP
 
@@ -206,9 +225,9 @@ could not use — a silent setting is a bug, report it.
 | Embedding pin mismatch | model/dimension/precision differ from persisted vectors → align `[embedding]` or pass `recompute=true` only where supported |
 | `ContentUnavailable` | fact exists but bytes are unavailable (e.g. outside Git history) — distinct from "not in graph" |
 | `GitWriteDisabled` | real Git write attempted while `[git] allow_write = false` — use `--dry-run` or set `allow_write = true` |
-| `DirtyWorktree` | `git switch` / `git merge` refused because tracked or untracked changes exist |
-| `MergeConflict` | `git merge` aborted; conflicting paths listed; worktree/index/HEAD untouched |
-| `ProtectedRef` | refusing to delete checked-out/unmerged branch or overwrite existing tag/mark/checkpoint |
+| `DirtyWorktree` | `git switch` / history / stash operations refused because tracked or untracked changes exist |
+| `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths; ODB/index/worktree/HEAD untouched |
+| `ProtectedRef` | refusing to delete checked-out/unmerged branch, overwrite existing tag/mark/checkpoint, or clean nested repositories/metadata |
 | AttributeError / unknown command for old names | removed in 0.13 (CLI aliases) or 0.17 (store-era operations) — use `reindex`, `update-file`, `status`, `as-of`, `history` |
 
 ## Version notes
@@ -222,8 +241,9 @@ fingerprint. `../CHANGELOG.md` is the per-version record.
 The Git surface is 100% pure `gix`: read parity on `Project`/CLI/MCP/Python,
 live branch planning, HEAD observation state in `.coderadar/git_state.json`,
 and `[git] allow_write`-gated writes (branches, tags, marks, shadow
-checkpoints, commit, clean switch/merge, reset --soft; 69 MCP tools = 33 shared
-+ 36 helpers).
+checkpoints/restore, commit, strict/keep-dirty switch, merge, cherry-pick,
+revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 80 MCP tools =
+33 shared + 47 helpers).
 
 0.19.0 adds per-root `Engine` instances with published `Generation` snapshots
 and per-canonical-root write permits (typed `Project` cutover), plus the

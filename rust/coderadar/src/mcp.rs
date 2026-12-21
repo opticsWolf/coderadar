@@ -1147,6 +1147,7 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
         "coderadar_git_switch" => api_project()
             .git_switch(crate::api::GitSwitchParams {
                 branch: a.str("branch"),
+                keep_dirty: a.bool("keep_dirty"),
                 dry_run: a.bool("dry_run"),
             })
             .map(Value::from),
@@ -1160,6 +1161,71 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
         "coderadar_git_reset_soft" => api_project()
             .git_reset_soft(crate::api::GitResetSoftParams {
                 target: a.str("target"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_reset_hard" => api_project()
+            .git_reset_hard(crate::api::GitResetHardParams {
+                target: a.str("target"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_clean" => api_project()
+            .git_clean(crate::api::GitCleanParams {
+                include_ignored: a.bool("include_ignored"),
+                force: a.bool("force"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_cherry_pick" => api_project()
+            .git_cherry_pick(crate::api::GitCherryPickParams {
+                rev: a.str("rev"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_revert" => api_project()
+            .git_revert(crate::api::GitRevertParams {
+                rev: a.str("rev"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_rebase" => api_project()
+            .git_rebase(crate::api::GitRebaseParams {
+                onto: a.str("onto"),
+                flatten: a.bool("flatten"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_checkpoint_restore" => api_project()
+            .git_checkpoint_restore(crate::api::GitCheckpointRestoreParams {
+                id: a.str("id"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_stashes" => api_project()
+            .git_stashes(crate::api::GitListParams {})
+            .map(|rows| Value::Array(api_rows(rows))),
+        "coderadar_git_stash_push" => api_project()
+            .git_stash_push(crate::api::GitStashPushParams {
+                message: a.opt_str("message"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_stash_apply" => api_project()
+            .git_stash_apply(crate::api::GitStashRefParams {
+                id: a.opt_str("id"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_stash_pop" => api_project()
+            .git_stash_pop(crate::api::GitStashRefParams {
+                id: a.opt_str("id"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
+        "coderadar_git_stash_drop" => api_project()
+            .git_stash_drop(crate::api::GitStashRefParams {
+                id: a.opt_str("id"),
                 dry_run: a.bool("dry_run"),
             })
             .map(Value::from),

@@ -1258,9 +1258,18 @@ fn commit(
 
 /// `switch`.
 #[pyfunction]
-#[pyo3(name = "switch", signature = (branch, repo=String::from("."), dry_run=false))]
-fn switch(py: Python<'_>, branch: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
-    value_result(py, core_indexer::api::git_switch(&repo, &branch, dry_run))
+#[pyo3(name = "switch", signature = (branch, repo=String::from("."), keep_dirty=false, dry_run=false))]
+fn switch(
+    py: Python<'_>,
+    branch: String,
+    repo: String,
+    keep_dirty: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_switch(&repo, &branch, keep_dirty, dry_run),
+    )
 }
 
 /// `merge`.
@@ -1286,6 +1295,145 @@ fn reset_soft(py: Python<'_>, target: String, repo: String, dry_run: bool) -> Py
     value_result(
         py,
         core_indexer::api::git_reset_soft(&repo, &target, dry_run),
+    )
+}
+
+/// `cherry_pick`.
+#[pyfunction]
+#[pyo3(name = "cherry_pick", signature = (rev, repo=String::from("."), dry_run=false))]
+fn cherry_pick(py: Python<'_>, rev: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_cherry_pick(&repo, &rev, dry_run))
+}
+
+/// `revert`.
+#[pyfunction]
+#[pyo3(name = "revert", signature = (rev, repo=String::from("."), dry_run=false))]
+fn revert(py: Python<'_>, rev: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(py, core_indexer::api::git_revert(&repo, &rev, dry_run))
+}
+
+/// `rebase`.
+#[pyfunction]
+#[pyo3(name = "rebase", signature = (onto, repo=String::from("."), flatten=false, dry_run=false))]
+fn rebase_op(
+    py: Python<'_>,
+    onto: String,
+    repo: String,
+    flatten: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_rebase(&repo, &onto, flatten, dry_run),
+    )
+}
+
+/// `reset_hard`.
+#[pyfunction]
+#[pyo3(name = "reset_hard", signature = (target, repo=String::from("."), dry_run=false))]
+fn reset_hard(py: Python<'_>, target: String, repo: String, dry_run: bool) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_reset_hard(&repo, &target, dry_run),
+    )
+}
+
+/// `clean`.
+#[pyfunction]
+#[pyo3(name = "clean", signature = (repo=String::from("."), include_ignored=false, force=false, dry_run=false))]
+fn clean(
+    py: Python<'_>,
+    repo: String,
+    include_ignored: bool,
+    force: bool,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_clean(&repo, include_ignored, force, dry_run),
+    )
+}
+
+/// `checkpoint_restore`.
+#[pyfunction]
+#[pyo3(name = "checkpoint_restore", signature = (id, repo=String::from("."), dry_run=false))]
+fn checkpoint_restore(
+    py: Python<'_>,
+    id: String,
+    repo: String,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_checkpoint_restore(&repo, &id, dry_run),
+    )
+}
+
+/// `stash_push`.
+#[pyfunction]
+#[pyo3(name = "stash_push", signature = (repo=String::from("."), message=None, dry_run=false))]
+fn stash_push(
+    py: Python<'_>,
+    repo: String,
+    message: Option<String>,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_stash_push(&repo, message.as_deref(), dry_run),
+    )
+}
+
+/// `stash_list`.
+#[pyfunction]
+#[pyo3(name = "stash_list", signature = (repo=String::from(".")))]
+fn stash_list(py: Python<'_>, repo: String) -> PyResult<Py<PyAny>> {
+    let rows = core_indexer::api::git_stash_list(&repo).map_err(error)?;
+    json_to_py_value(py, serde_json::Value::Array(rows))
+}
+
+/// `stash_apply`.
+#[pyfunction]
+#[pyo3(name = "stash_apply", signature = (id=None, repo=String::from("."), dry_run=false))]
+fn stash_apply(
+    py: Python<'_>,
+    id: Option<String>,
+    repo: String,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_stash_apply(&repo, id.as_deref(), dry_run),
+    )
+}
+
+/// `stash_pop`.
+#[pyfunction]
+#[pyo3(name = "stash_pop", signature = (id=None, repo=String::from("."), dry_run=false))]
+fn stash_pop(
+    py: Python<'_>,
+    id: Option<String>,
+    repo: String,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_stash_pop(&repo, id.as_deref(), dry_run),
+    )
+}
+
+/// `stash_drop`.
+#[pyfunction]
+#[pyo3(name = "stash_drop", signature = (id=None, repo=String::from("."), dry_run=false))]
+fn stash_drop(
+    py: Python<'_>,
+    id: Option<String>,
+    repo: String,
+    dry_run: bool,
+) -> PyResult<Py<PyAny>> {
+    value_result(
+        py,
+        core_indexer::api::git_stash_drop(&repo, id.as_deref(), dry_run),
     )
 }
 
@@ -3219,6 +3367,17 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(switch, m)?)?;
     m.add_function(wrap_pyfunction!(merge, m)?)?;
     m.add_function(wrap_pyfunction!(reset_soft, m)?)?;
+    m.add_function(wrap_pyfunction!(cherry_pick, m)?)?;
+    m.add_function(wrap_pyfunction!(revert, m)?)?;
+    m.add_function(wrap_pyfunction!(rebase_op, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_hard, m)?)?;
+    m.add_function(wrap_pyfunction!(clean, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_restore, m)?)?;
+    m.add_function(wrap_pyfunction!(stash_push, m)?)?;
+    m.add_function(wrap_pyfunction!(stash_list, m)?)?;
+    m.add_function(wrap_pyfunction!(stash_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(stash_pop, m)?)?;
+    m.add_function(wrap_pyfunction!(stash_drop, m)?)?;
     m.add_function(wrap_pyfunction!(as_of, m)?)?;
     m.add_function(wrap_pyfunction!(history_of, m)?)?;
     m.add_function(wrap_pyfunction!(changes_between, m)?)?;
