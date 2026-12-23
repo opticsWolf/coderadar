@@ -1,6 +1,6 @@
 # CodeRadar Quick Reference
 
-> v0.20.0 · Full design: `ARCHITECTURE.md` · Agent skills:
+> v0.20.1 · Full design: `ARCHITECTURE.md` · Agent skills:
 > `coderadar/skills/coderadar-{mcp,cli}/SKILL.md` (bundled; install with
 > `coderadar skills install`) · Query language:
 > `coderadar docs query-language` (generated — read it, don't guess fields).
@@ -279,7 +279,7 @@ could not use — a silent setting is a bug, report it.
 ## Version notes
 
 +0.0.1 per feature (`pyproject` + workspace `Cargo.toml`, one bump commit).
-Specs, tests, dep patches: no bump. Current: **0.20.0**. OKFgraph bridge target:
+Specs, tests, dep patches: no bump. Current: **0.20.1**. OKFgraph bridge target:
 **0.20.0** (schema v12). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.
@@ -293,6 +293,10 @@ revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 83 MCP tools =
 `issue draft`, `issue from-diff`) is available offline on every surface with
 deterministic `schema_version = 1` JSON and Markdown; see `docs/CI.md` for the
 GitHub Actions gate + sticky brief recipe.
+
+0.20.1 fixes Windows LSP workspace-root canonicalization for short 8.3 path
+aliases (rust-analyzer definitions and TypeScript provisional retries) and
+stabilizes CI/live-LSP test timeouts; no schema changes.
 
 0.20.0 adds offline, forge-agnostic Issue & PR Intelligence: semantic PR briefs
 (`pr brief` / `coderadar_pr_brief`), the `[pr.check]` policy gate

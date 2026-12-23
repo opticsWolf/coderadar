@@ -1,6 +1,6 @@
 # CodeRadar Architecture
 
-> **Living document.** Baseline: v0.20.0, OKFgraph 0.20.0
+> **Living document.** Baseline: v0.20.1, OKFgraph 0.20.0
 > (`okf-ops/1`, schema v12), Rust workspace `core_indexer` + `coderadar`.
 > Update with feature commits the way `CHANGELOG.md` is updated — a section
 > that describes behavior the code no longer has is a bug. Historical

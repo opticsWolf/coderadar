@@ -4,6 +4,34 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.20.1 (2026-12-23) — Windows LSP path fixes and CI stabilization
+
+Patch release fixing Windows LSP resolution when workspace paths use short
+8.3 aliases and stabilizing the CI/live-LSP test matrix. No schema or API
+surface changes.
+
+- **Canonical LSP workspace roots.** `LspContext` and the shared LSP pools
+  now canonicalize the workspace root before spawning servers, sending
+  `rootUri`, resolving compile databases and closing documents. On Windows
+  this keeps server roots and file URIs on the same long-path spelling
+  instead of pairing a `RUNNER~1`-style short root with a long-path
+  document, which made `rust-analyzer` treat open files as outside the
+  workspace and return no definitions.
+- **TypeScript provisional-definition matching.** `same_source_path` now
+  canonicalizes both sides before comparing, so provisional import locations
+  are detected reliably when paths arrive in short/long or aliased forms.
+- **Test and CI hardening.** Workflow golden comparisons normalize the host
+  OS/architecture at comparison time; live LSP tests allow slower cold
+  starts (30s request timeout, 60s clangd declaration retry) and match
+  canonical workspaces for clangd cleanup; the Live LSP workflow installs
+  `rust-src` explicitly. Rust API LSP tests allow 15s for fake-server
+  initialization on slow CI runners.
+- **Verification.** `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --locked`; CI Rust tests pass on Ubuntu and
+  Windows; Live LSP passes on Ubuntu and Windows
+  (Rust/C/C++/Go/Python/TypeScript).
+
 ## 0.20.0 (2026-12-21) — Issue & PR Intelligence: offline PR briefs, policy gates and issue drafts
 
 Adds offline, forge-agnostic PR and issue workflows built from the code graph
