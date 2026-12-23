@@ -65,6 +65,8 @@ service-facing probe/quiesce/close seam.
 | Semantic PR brief | `coderadar pr brief [--base R] [--head R \| --worktree] [--format md\|json]` | `coderadar_pr_brief` | `ops.pr_brief(repo, "…")` / `g.pr_brief(...)` |
 | Pre-PR policy gate | `coderadar pr check [--base R] [--strict] [--format text\|json]` | `coderadar_pr_check` | `ops.pr_check(repo, "…")` / `g.pr_check(...)` |
 | Issue draft | `coderadar issue draft [--symbol ID] [--at FILE:LINE] [--path F] [--trace T\|FILE\|-] [--compact]` | `coderadar_issue_draft` | `ops.issue_draft(repo, ...)` / `g.issue_draft(...)` |
+| File a pull request | `coderadar pr create [--title T] [--body-file F\|-] [--label L] [--draft] [--apply]` | `coderadar_pr_create` | — |
+| File an issue | `coderadar issue create [issue draft options] [--title T] [--label L] [--apply]` | `coderadar_issue_create` | — |
 | Findings-to-issue | `coderadar issue from-diff --base R [--max-drafts N]` | via `pr_check` + `issue_draft` | `ops.issue_from_diff(repo, "…")` / `g.issue_from_diff(...)` |
 | History / recovery | `coderadar git cherry-pick REV`, `revert REV`, `rebase ONTO [--flatten]`, `reset-hard TARGET`, `clean [--force] [--include-ignored]` | `coderadar_git_cherry_pick/revert/rebase/reset_hard/clean` | `ops.cherry_pick/revert/rebase/reset_hard/clean` |
 | Stashes | `coderadar git stash push/list/apply/pop/drop` | `coderadar_git_stashes`, `…_stash_push/apply/pop/drop` | `ops.stash_push/list/apply/pop/drop` |
@@ -249,6 +251,10 @@ db_path = "okfgraph.db"
 [git]
 allow_write = false                 # opt in to real pure-gix writes; dry-runs always work
 
+[github]
+allow_create = false                # opt in to filing issues/PRs through gh; dry runs always work
+# repo = "owner/name"               # default: the Git remote
+
 [mutation]
 default_dry_run = true
 ```
@@ -271,6 +277,9 @@ could not use — a silent setting is a bug, report it.
 | Embedding pin mismatch | model/dimension/precision differ from persisted vectors → align `[embedding]` or pass `recompute=true` only where supported |
 | `ContentUnavailable` | fact exists but bytes are unavailable (e.g. outside Git history) — distinct from "not in graph" |
 | `GitWriteDisabled` | real Git write attempted while `[git] allow_write = false` — use `--dry-run` or set `allow_write = true` |
+| `GitHubWriteDisabled` | `--apply` while `[github] allow_create = false` — drop `--apply` for a dry run or opt in |
+| `GitHubUnavailable` | `gh` was not found → install it from https://cli.github.com and run `gh auth login` |
+| `BranchNotPushed` | `pr create` never pushes → `git push -u origin BRANCH` first |
 | `DirtyWorktree` | `git switch` / history / stash operations refused because tracked or untracked changes exist |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths; ODB/index/worktree/HEAD untouched |
 | `ProtectedRef` | refusing to delete checked-out/unmerged branch, overwrite existing tag/mark/checkpoint, or clean nested repositories/metadata |
@@ -288,11 +297,12 @@ The Git surface is 100% pure `gix`: read parity on `Project`/CLI/MCP/Python,
 live branch planning, HEAD observation state in `.coderadar/git_state.json`,
 and `[git] allow_write`-gated writes (branches, tags, marks, shadow
 checkpoints/restore, commit, strict/keep-dirty switch, merge, cherry-pick,
-revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 83 MCP tools =
-33 shared + 50 helpers). Issue & PR intelligence (`pr brief`, `pr check`,
+revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 85 MCP tools =
+33 shared + 52 helpers). Issue & PR intelligence (`pr brief`, `pr check`,
 `issue draft`, `issue from-diff`) is available offline on every surface with
 deterministic `schema_version = 1` JSON and Markdown; see `docs/CI.md` for the
-GitHub Actions gate + sticky brief recipe.
+GitHub Actions gate + sticky brief recipe. `pr create` and `issue create`
+file them on GitHub through `gh`, once `[github] allow_create` is on.
 
 0.20.1 fixes Windows LSP workspace-root canonicalization for short 8.3 path
 aliases (rust-analyzer definitions and TypeScript provisional retries) and

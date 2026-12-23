@@ -1004,6 +1004,66 @@ fn call_tool(name: &str, raw: &Value) -> Result<String, String> {
     }
 }
 
+fn brief_params(a: &Args<'_>) -> Result<crate::api::PrBriefParams, String> {
+    let max_items = a.i64("max_items");
+    let reviewer_limit = a.i64("reviewer_limit");
+    let history_limit = a.i64("history_limit");
+    if max_items <= 0 {
+        return Err("InvalidRequest: max_items must be at least 1".to_string());
+    }
+    if reviewer_limit < 0 || history_limit < 0 {
+        return Err(
+            "InvalidRequest: reviewer_limit and history_limit must not be negative".to_string(),
+        );
+    }
+    Ok(crate::api::PrBriefParams {
+        base: a.opt_str("base"),
+        head: a.opt_str("head"),
+        worktree: false,
+        max_items: max_items as usize,
+        reviewer_limit: reviewer_limit as usize,
+        history_limit: history_limit as usize,
+        include_emails: a.bool("include_emails"),
+        exclude_authors: a.strings("exclude_authors").unwrap_or_default(),
+        include_bots: a.bool("include_bots"),
+    })
+}
+
+fn draft_params(a: &Args<'_>) -> Result<crate::api::IssueDraftParams, String> {
+    let depth = a.i64("depth");
+    let history_limit = a.i64("history_limit");
+    let owner_limit = a.i64("owner_limit");
+    let max_callers = a.i64("max_callers");
+    let max_callees = a.i64("max_callees");
+    let max_targets = a.i64("max_targets");
+    if !(1..=10).contains(&depth) {
+        return Err("InvalidRequest: depth must be between 1 and 10".to_string());
+    }
+    if history_limit < 0 || owner_limit < 0 || max_callers < 0 || max_callees < 0 || max_targets < 1
+    {
+        return Err(
+            "InvalidRequest: limits must be non-negative and max_targets must be at least 1"
+                .to_string(),
+        );
+    }
+    Ok(crate::api::IssueDraftParams {
+        symbols: a.strings("symbols").unwrap_or_default(),
+        at: a.strings("at").unwrap_or_default(),
+        paths: a.strings("paths").unwrap_or_default(),
+        trace: a.opt_str("trace"),
+        depth: depth as usize,
+        history_limit: history_limit as usize,
+        owner_limit: owner_limit as usize,
+        max_callers: max_callers as usize,
+        max_callees: max_callees as usize,
+        max_targets: max_targets as usize,
+        include_emails: a.bool("include_emails"),
+        exclude_authors: a.strings("exclude_authors").unwrap_or_default(),
+        include_bots: a.bool("include_bots"),
+        compact: a.bool("compact"),
+    })
+}
+
 fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, String> {
     match name {
         "coderadar_blob_get" => {
@@ -1020,33 +1080,23 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
                 .ok_or_else(|| "ContentUnavailable: no source for that entity".to_string())
         }
         "coderadar_history_of" => crate::port::history_of(a.str("file"), None),
-        "coderadar_pr_brief" => {
-            let max_items = a.i64("max_items");
-            let reviewer_limit = a.i64("reviewer_limit");
-            let history_limit = a.i64("history_limit");
-            if max_items <= 0 {
-                return Err("InvalidRequest: max_items must be at least 1".to_string());
-            }
-            if reviewer_limit < 0 || history_limit < 0 {
-                return Err(
-                    "InvalidRequest: reviewer_limit and history_limit must not be negative"
-                        .to_string(),
-                );
-            }
-            api_project()
-                .pr_brief(crate::api::PrBriefParams {
-                    base: a.opt_str("base"),
-                    head: a.opt_str("head"),
-                    worktree: a.bool("worktree"),
-                    max_items: max_items as usize,
-                    reviewer_limit: reviewer_limit as usize,
-                    history_limit: history_limit as usize,
-                    include_emails: a.bool("include_emails"),
-                    exclude_authors: a.strings("exclude_authors").unwrap_or_default(),
-                    include_bots: a.bool("include_bots"),
-                })
-                .map(Value::from)
-        }
+        "coderadar_pr_brief" => api_project()
+            .pr_brief(crate::api::PrBriefParams {
+                worktree: a.bool("worktree"),
+                ..brief_params(a)?
+            })
+            .map(Value::from),
+        "coderadar_pr_create" => api_project()
+            .pr_create(crate::api::PrCreateParams {
+                brief: brief_params(a)?,
+                title: a.opt_str("title"),
+                body: a.opt_str("body"),
+                labels: a.strings("labels").unwrap_or_default(),
+                repo: a.opt_str("repo"),
+                draft: a.bool("draft"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
         "coderadar_pr_check" => {
             let max_items = a.i64("max_items");
             if max_items <= 0 {
@@ -1062,46 +1112,18 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
                 })
                 .map(Value::from)
         }
-        "coderadar_issue_draft" => {
-            let depth = a.i64("depth");
-            let history_limit = a.i64("history_limit");
-            let owner_limit = a.i64("owner_limit");
-            let max_callers = a.i64("max_callers");
-            let max_callees = a.i64("max_callees");
-            let max_targets = a.i64("max_targets");
-            if !(1..=10).contains(&depth) {
-                return Err("InvalidRequest: depth must be between 1 and 10".to_string());
-            }
-            if history_limit < 0
-                || owner_limit < 0
-                || max_callers < 0
-                || max_callees < 0
-                || max_targets < 1
-            {
-                return Err(
-                    "InvalidRequest: limits must be non-negative and max_targets must be at least 1"
-                        .to_string(),
-                );
-            }
-            api_project()
-                .issue_draft(crate::api::IssueDraftParams {
-                    symbols: a.strings("symbols").unwrap_or_default(),
-                    at: a.strings("at").unwrap_or_default(),
-                    paths: a.strings("paths").unwrap_or_default(),
-                    trace: a.opt_str("trace"),
-                    depth: depth as usize,
-                    history_limit: history_limit as usize,
-                    owner_limit: owner_limit as usize,
-                    max_callers: max_callers as usize,
-                    max_callees: max_callees as usize,
-                    max_targets: max_targets as usize,
-                    include_emails: a.bool("include_emails"),
-                    exclude_authors: a.strings("exclude_authors").unwrap_or_default(),
-                    include_bots: a.bool("include_bots"),
-                    compact: a.bool("compact"),
-                })
-                .map(Value::from)
-        }
+        "coderadar_issue_draft" => api_project().issue_draft(draft_params(a)?).map(Value::from),
+        "coderadar_issue_create" => api_project()
+            .issue_create(crate::api::IssueCreateParams {
+                draft: draft_params(a)?,
+                title: a.opt_str("title"),
+                body: a.opt_str("body"),
+                labels: a.strings("labels").unwrap_or_default(),
+                repo: a.opt_str("repo"),
+                allow_duplicate: a.bool("allow_duplicate"),
+                dry_run: a.bool("dry_run"),
+            })
+            .map(Value::from),
         "coderadar_branches" => api_project()
             .branches(crate::api::GitBranchesParams {
                 parent_ref: a.opt_str("parent_ref"),

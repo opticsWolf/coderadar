@@ -80,6 +80,7 @@ Need more? Call it again with more specific names.
 - `coderadar_get_smells`, `coderadar_dead_code`, `coderadar_find_clones`, `coderadar_find_scaffolding` — quality findings. Dead code is ranked evidence, not proof: check `coderadar_affected` before deleting.
 - `coderadar_cycles` — call-graph strongly connected components (file/function/type); `coderadar_coupling` — function hubs and per-type fan-in/fan-out/WMC metrics.
 - `coderadar_pr_brief` — offline PR brief over the semantic diff (entity/public delta, blast radius, graph delta, reviewers); `coderadar_pr_check` — pre-PR policy gate (`pass`/`warn`/`fail`, `[pr.check]` rules); `coderadar_issue_draft` — symbol/file/stack-trace anchored issue draft with call-graph, churn, ownership and environment.
+- `coderadar_pr_create` / `coderadar_issue_create` — file that brief or draft on GitHub through the user's `gh`. Dry run by default: show the user the preview, and pass dry_run=False only when they asked you to publish. Needs `[github] allow_create = true`; branches are never pushed for you.
 - `coderadar_diagnose` — graph self-health (unresolved targets, ambiguous bases); empty reads as clean.
 
 ## Editing

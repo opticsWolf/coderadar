@@ -29,6 +29,8 @@ pub struct GraphConfig {
     pub okfgraph: OkfgraphConfig,
     /// `[pr]` — pre-PR policy gate configuration (`[pr.check]`).
     pub pr: PrConfig,
+    /// `[github]` — filing issues and pull requests through `gh`.
+    pub github: GithubConfig,
 }
 
 /// What `analyze` walks.
@@ -369,6 +371,17 @@ impl Default for WatchConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitConfig {
     pub allow_write: bool,
+}
+
+/// `[github]` — filing issues and pull requests through the `gh` CLI.
+///
+/// `allow_create` is `false` by default, so nothing is posted until a project
+/// opts in. Dry runs work either way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GithubConfig {
+    pub allow_create: bool,
+    /// `owner/name` or `host/owner/name`. Empty means the Git remote.
+    pub repo: String,
 }
 
 /// `[pr]` — PR intelligence policy configuration.

@@ -45,7 +45,7 @@ Six ideas explain the design:
 ```
 ┌─ Surfaces ──────────────────────────────────────────────────────┐
 │  Rust library: `coderadar::api::Project` (typed params/rows)      │
-│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (83 tools)│
+│  Standalone Rust binary: CLI (`coderadar`) + MCP stdio (85 tools)│
 │  Python wheel shim: `coderadar` console script + CodeGraph API   │
 │  Bundled resources: coderadar-{cli,mcp} skills, query-language   │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -125,7 +125,7 @@ core_indexer/                  Rust library crate (`coderadar._core` + rlib)
     query/                     Pest grammar, executor, schema
     mutation/                  plans, apply, edit/indent, write guard, rollback
     cache.rs                   disposable `.coderadar/cache/graph.bin` (postcard)
-    workflow/                  offline PR brief/check, issue draft/from-diff
+    workflow/                  offline PR brief/check, issue draft/from-diff; `gh` filing
     git_history.rs             gix commits/trees/blobs/diffs/path history
     git_graph.rs               historical projections (`as_of`/`changes_between`)
     lexical.rs                 in-memory lexical index
@@ -344,9 +344,24 @@ deterministic contracts (`schema_version = 1`) exposed identically by
   `truncated`). Removed/deleted entities fall back to an empty-target draft
   with related files rather than inventing an entity.
 
-The module is read-only, offline and forge-agnostic: no OAuth/token/network
-client code exists in `core_indexer`; posting is an external `gh`/`glab` step
-(see `docs/CI.md`).
+These four are read-only, offline and forge-agnostic: no OAuth, token or
+GitHub client code exists in `core_indexer`.
+
+**Filing** (`github.rs`: `pr create`, `issue create`; Rust, CLI and MCP) is the
+one exception to "offline". It starts the user's `gh`, which signs in and sends
+the request:
+
+- Dry run by default, and a dry run never starts `gh`. Real filing needs
+  `[github].allow_create`, read from the project's own settings. The section is
+  left out of the config fingerprint, so toggling it keeps the cache.
+- Text goes to `gh` as arguments and stdin, never through a shell. The target
+  repository is always passed with its host.
+- `pr create` compares the branch with its remote-tracking ref and refuses an
+  unpushed one; it never pushes. `issue create` looks for an open issue with
+  the same title first.
+- Generated text has its `@mentions` muted. The caller's own text is untouched.
+
+Other forges stay an external `glab`-style step (see `docs/CI.md`).
 
 ## 5. Hashing contract (BLAKE3)
 
@@ -506,6 +521,10 @@ never returns present-tense data for a failed historical lookup.
 | `ContentUnavailable` | fact exists but bytes are not available (names context) |
 | `EngineError` / `OKF_UNAVAILABLE` | engine/bridge failure; `OKF_UNAVAILABLE` names the OKFgraph remedy |
 | `GitWriteDisabled` | real Git write attempted while `[git].allow_write = false` (dry-run plans still allowed) |
+| `GitHubWriteDisabled` | real filing attempted while `[github].allow_create = false` (dry runs still allowed) |
+| `BranchNotPushed` | `pr create` for a branch that is not on the remote, or differs from it |
+| `AlreadyExists` | `issue create` found an open issue with the same title |
+| `GitHubUnavailable` / `GitHubError` | `gh` is missing or could not start / `gh` refused the request (its message follows) |
 | `DirtyWorktree` | clean-worktree operation (`switch`/`merge`/history/stash apply) saw modified/untracked files |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths (rebase names the offending commit); ODB/index/worktree/HEAD untouched |
 | `ProtectedRef` | refusing to delete the checked-out/unmerged branch, overwrite an existing tag/mark/checkpoint, or clean nested repositories/metadata |
@@ -523,10 +542,11 @@ never returns present-tense data for a failed historical lookup.
   `find_scaffolding`, `replace_body`, `update_signature`, `rename`,
   `create_entity`, `reindex`, `update_file`, `status`, `set_project`,
   `callers`, `callees`, `diagnose`.
-- **MCP:** Rust server exposes the 33 shared tools plus 50 Rust-only helpers
-  = 83 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
+- **MCP:** Rust server exposes the 33 shared tools plus 52 Rust-only helpers
+  = 85 tools: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
-  `cycles`, `coupling`, `pr_brief`, `pr_check`, `issue_draft`, plus 36 Git
+  `cycles`, `coupling`, `pr_brief`, `pr_check`, `issue_draft`,
+  `pr_create`, `issue_create`, plus 36 Git
   extras (`coderadar_git_head`, `status`,
   `is_clean`, `blame`, `diff`, `branches`, `tags`, `tag_create`, `tag_delete`,
   `branch_create`, `branch_rename`, `branch_delete`, `marks`, `mark_create`,
@@ -579,6 +599,9 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   mapped to the cache/runtime; never opens a database.
 - `[git]` — `allow_write` (default `false`): opts into real pure-`gix` writes;
   dry-run plans and all reads work while disabled.
+- `[github]` — `allow_create` (default `false`): opts into filing issues and
+  pull requests through `gh`; `repo` (default: the Git remote) names the target
+  as `owner/name` or `host/owner/name`.
 - `[pr.check]` — offline pre-PR policy gate: `max_new_unresolved` (default
   `0`), `allow_public_breaks` (`false`), `blast_radius_warn_threshold`
   (`5.0`; `0` disables), `forbid_new_cycles` (`true`), `mode`

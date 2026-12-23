@@ -439,11 +439,12 @@ fn flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 
 fn run_pr_command(tail: &[String], project: &Path) -> Result<(), String> {
     let Some(sub) = tail.first().map(String::as_str) else {
-        return Err("usage: pr brief|check".to_string());
+        return Err("usage: pr brief|check|create".to_string());
     };
     match sub {
         "brief" => run_pr_brief(&tail[1..], project),
         "check" => run_pr_check(&tail[1..], project),
+        "create" => run_pr_create(&tail[1..], project),
         other => Err(format!("usage: No such command 'pr {other}'.")),
     }
 }
@@ -512,10 +513,11 @@ fn run_pr_check(args: &[String], project: &Path) -> Result<(), String> {
 
 fn run_issue_command(tail: &[String], project: &Path) -> Result<(), String> {
     let Some(sub) = tail.first().map(String::as_str) else {
-        return Err("usage: issue draft|from-diff".to_string());
+        return Err("usage: issue draft|create|from-diff".to_string());
     };
     match sub {
         "draft" => run_issue_draft(&tail[1..], project),
+        "create" => run_issue_create(&tail[1..], project),
         "from-diff" => run_issue_from_diff(&tail[1..], project),
         other => Err(format!("usage: No such command 'issue {other}'.")),
     }
@@ -531,6 +533,23 @@ fn parse_md_json_format(value: &str) -> Result<String, String> {
 }
 
 fn run_issue_draft(args: &[String], project: &Path) -> Result<(), String> {
+    let (params, format) = parse_issue_draft(args, &mut |_, _| Ok(false))?;
+    if format == "json" {
+        let value: Value = api_project(project).issue_draft(params)?.into();
+        println!("{}", pretty(&value)?);
+    } else {
+        println!("{}", api_project(project).issue_draft_markdown(params)?);
+    }
+    Ok(())
+}
+
+/// Reads one option the shared parsers do not know. Returns whether it did.
+type ExtraFlag<'a> = &'a mut dyn FnMut(&[String], &mut usize) -> Result<bool, String>;
+
+fn parse_issue_draft(
+    args: &[String],
+    extra: ExtraFlag<'_>,
+) -> Result<(crate::api::IssueDraftParams, String), String> {
     let mut symbols = Vec::new();
     let mut at = Vec::new();
     let mut paths = Vec::new();
@@ -548,6 +567,10 @@ fn run_issue_draft(args: &[String], project: &Path) -> Result<(), String> {
     let mut format = "md".to_string();
     let mut index = 0usize;
     while index < args.len() {
+        if extra(args, &mut index)? {
+            index += 1;
+            continue;
+        }
         match args[index].as_str() {
             "--symbol" => symbols.push(flag_value(args, &mut index, "--symbol")?),
             "--at" => at.push(flag_value(args, &mut index, "--at")?),
@@ -620,29 +643,25 @@ fn run_issue_draft(args: &[String], project: &Path) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let params = crate::api::IssueDraftParams {
-        symbols,
-        at,
-        paths,
-        trace,
-        depth: depth as usize,
-        history_limit: history_limit as usize,
-        owner_limit: owner_limit as usize,
-        max_callers: max_callers as usize,
-        max_callees: max_callees as usize,
-        max_targets: max_targets as usize,
-        include_emails,
-        exclude_authors,
-        include_bots,
-        compact,
-    };
-    if format == "json" {
-        let value: Value = api_project(project).issue_draft(params)?.into();
-        println!("{}", pretty(&value)?);
-    } else {
-        println!("{}", api_project(project).issue_draft_markdown(params)?);
-    }
-    Ok(())
+    Ok((
+        crate::api::IssueDraftParams {
+            symbols,
+            at,
+            paths,
+            trace,
+            depth: depth as usize,
+            history_limit: history_limit as usize,
+            owner_limit: owner_limit as usize,
+            max_callers: max_callers as usize,
+            max_callees: max_callees as usize,
+            max_targets: max_targets as usize,
+            include_emails,
+            exclude_authors,
+            include_bots,
+            compact,
+        },
+        format,
+    ))
 }
 
 fn run_issue_from_diff(args: &[String], project: &Path) -> Result<(), String> {
@@ -711,6 +730,20 @@ fn run_issue_from_diff(args: &[String], project: &Path) -> Result<(), String> {
 }
 
 fn run_pr_brief(args: &[String], project: &Path) -> Result<(), String> {
+    let (params, format) = parse_pr_brief(args, &mut |_, _| Ok(false))?;
+    if format == "json" {
+        let value: Value = api_project(project).pr_brief(params)?.into();
+        println!("{}", pretty(&value)?);
+    } else {
+        println!("{}", api_project(project).pr_brief_markdown(params)?);
+    }
+    Ok(())
+}
+
+fn parse_pr_brief(
+    args: &[String],
+    extra: ExtraFlag<'_>,
+) -> Result<(crate::api::PrBriefParams, String), String> {
     let mut base: Option<String> = None;
     let mut head: Option<String> = None;
     let mut worktree = false;
@@ -723,6 +756,10 @@ fn run_pr_brief(args: &[String], project: &Path) -> Result<(), String> {
     let mut format = "md".to_string();
     let mut index = 0usize;
     while index < args.len() {
+        if extra(args, &mut index)? {
+            index += 1;
+            continue;
+        }
         let arg = args[index].as_str();
         match arg {
             "--base" => base = Some(flag_value(args, &mut index, "--base")?),
@@ -776,24 +813,125 @@ fn run_pr_brief(args: &[String], project: &Path) -> Result<(), String> {
             "InvalidRequest: reviewer_limit and history_limit must not be negative".to_string(),
         );
     }
-    let params = crate::api::PrBriefParams {
-        base,
-        head,
-        worktree,
-        max_items: max_items as usize,
-        reviewer_limit: reviewer_limit as usize,
-        history_limit: history_limit as usize,
-        include_emails,
-        exclude_authors,
-        include_bots,
-    };
-    if format == "json" {
-        let value: Value = api_project(project).pr_brief(params)?.into();
-        println!("{}", pretty(&value)?);
-    } else {
-        println!("{}", api_project(project).pr_brief_markdown(params)?);
+    Ok((
+        crate::api::PrBriefParams {
+            base,
+            head,
+            worktree,
+            max_items: max_items as usize,
+            reviewer_limit: reviewer_limit as usize,
+            history_limit: history_limit as usize,
+            include_emails,
+            exclude_authors,
+            include_bots,
+        },
+        format,
+    ))
+}
+
+/// Options that `issue create` and `pr create` add to `draft` and `brief`.
+#[derive(Default)]
+struct FilingFlags {
+    title: Option<String>,
+    body: Option<String>,
+    body_file: Option<String>,
+    labels: Vec<String>,
+    repo: Option<String>,
+    draft: bool,
+    allow_duplicate: bool,
+    apply: bool,
+    json: bool,
+}
+
+impl FilingFlags {
+    fn take(&mut self, issue: bool, args: &[String], index: &mut usize) -> Result<bool, String> {
+        match args[*index].as_str() {
+            "--title" => self.title = Some(flag_value(args, index, "--title")?),
+            "--body" => self.body = Some(flag_value(args, index, "--body")?),
+            "--body-file" => self.body_file = Some(flag_value(args, index, "--body-file")?),
+            "--label" => self.labels.push(flag_value(args, index, "--label")?),
+            "--repo" => self.repo = Some(flag_value(args, index, "--repo")?),
+            "--apply" => self.apply = true,
+            "--allow-duplicate" if issue => self.allow_duplicate = true,
+            "--draft" if !issue => self.draft = true,
+            "--format" => {
+                let value = flag_value(args, index, "--format")?;
+                self.json = match value.as_str() {
+                    "text" => false,
+                    "json" => true,
+                    other => {
+                        return Err(format!(
+                            "usage: Invalid value for '--format': '{other}' is not one of 'text', 'json'."
+                        ));
+                    }
+                };
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn own_text(&mut self) -> Result<Option<String>, String> {
+        match (self.body.take(), self.body_file.take()) {
+            (Some(_), Some(_)) => {
+                Err("usage: pass either --body or --body-file, not both".to_string())
+            }
+            (None, Some(path)) if path == "-" => read_stdin().map(Some),
+            (None, Some(path)) => std::fs::read_to_string(&path)
+                .map(Some)
+                .map_err(|error| format!("InvalidRequest: cannot read {path}: {error}")),
+            (body, None) => Ok(body),
+        }
+    }
+}
+
+fn print_filing(report: &core_indexer::workflow::FilingReport, json: bool) -> Result<(), String> {
+    if json {
+        println!("{}", pretty(&report.to_json()?)?);
+        return Ok(());
+    }
+    println!("{}", report.to_text());
+    if report.dry_run {
+        eprintln!("\nNothing was sent. Pass --apply to file it.");
     }
     Ok(())
+}
+
+fn run_issue_create(args: &[String], project: &Path) -> Result<(), String> {
+    let reads_stdin = |flag: &str| {
+        args.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == "-")
+    };
+    if reads_stdin("--trace") && reads_stdin("--body-file") {
+        return Err("usage: only one of --trace and --body-file can read stdin".to_string());
+    }
+    let mut flags = FilingFlags::default();
+    let (draft, _) = parse_issue_draft(args, &mut |args, index| flags.take(true, args, index))?;
+    let report = api_project(project).issue_create_typed(crate::api::IssueCreateParams {
+        draft,
+        body: flags.own_text()?,
+        title: flags.title,
+        labels: flags.labels,
+        repo: flags.repo,
+        allow_duplicate: flags.allow_duplicate,
+        dry_run: !flags.apply,
+    })?;
+    print_filing(&report, flags.json)
+}
+
+fn run_pr_create(args: &[String], project: &Path) -> Result<(), String> {
+    let mut flags = FilingFlags::default();
+    let (brief, _) = parse_pr_brief(args, &mut |args, index| flags.take(false, args, index))?;
+    let report = api_project(project).pr_create_typed(crate::api::PrCreateParams {
+        brief,
+        body: flags.own_text()?,
+        title: flags.title,
+        labels: flags.labels,
+        repo: flags.repo,
+        draft: flags.draft,
+        dry_run: !flags.apply,
+    })?;
+    print_filing(&report, flags.json)
 }
 
 fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {

@@ -33,6 +33,7 @@ future schema move instead of silently filtering zero rows.
 | `pr check`, `coderadar_pr_check` | one object | top-level `schema_version` |
 | `issue draft`, `coderadar_issue_draft` | one object | top-level `schema_version` |
 | `issue from-diff` | one object | top-level `schema_version` |
+| `pr create`, `coderadar_pr_create`, `issue create`, `coderadar_issue_create` (Rust only) | one object | top-level `schema_version` |
 
 Other commands (`status`, `node`, `search`, `explore`, `reindex`, mutations,
 history, annotations) are not covered by this version stamp yet; their shapes

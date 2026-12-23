@@ -132,6 +132,8 @@ fn annotations_for(name: &str) -> Option<Value> {
         | "coderadar_git_stash_pop"
         | "coderadar_git_stash_drop"
         | "coderadar_git_init" => (false, false, false),
+        // Reaches GitHub, and filing twice makes two of them.
+        "coderadar_pr_create" | "coderadar_issue_create" => (false, false, true),
         "coderadar_resolve" | "coderadar_as_of" | "coderadar_changes_between" => (true, true, true),
         "coderadar_explore"
         | "coderadar_history_of"
@@ -406,6 +408,52 @@ const ARG_ORDER: &[(&str, &[&str])] = &[
             "exclude_authors",
             "include_bots",
             "compact",
+            "project_path",
+        ],
+    ),
+    (
+        "coderadar_pr_create",
+        &[
+            "title",
+            "body",
+            "labels",
+            "repo",
+            "draft",
+            "base",
+            "head",
+            "max_items",
+            "reviewer_limit",
+            "history_limit",
+            "include_emails",
+            "exclude_authors",
+            "include_bots",
+            "dry_run",
+            "project_path",
+        ],
+    ),
+    (
+        "coderadar_issue_create",
+        &[
+            "title",
+            "body",
+            "labels",
+            "repo",
+            "allow_duplicate",
+            "symbols",
+            "at",
+            "paths",
+            "trace",
+            "depth",
+            "history_limit",
+            "owner_limit",
+            "max_callers",
+            "max_callees",
+            "max_targets",
+            "include_emails",
+            "exclude_authors",
+            "include_bots",
+            "compact",
+            "dry_run",
             "project_path",
         ],
     ),
@@ -1055,11 +1103,11 @@ mod tests {
     #[test]
     fn catalogue_parses_and_has_no_duplicates() {
         let specs = specs();
-        assert_eq!(specs.len(), 83);
+        assert_eq!(specs.len(), 85);
         let mut names: Vec<&str> = specs.iter().map(ToolSpec::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 83);
+        assert_eq!(names.len(), 85);
     }
 
     #[test]

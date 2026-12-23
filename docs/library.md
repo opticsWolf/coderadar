@@ -121,7 +121,8 @@ offending commit OID) without writing objects, index, worktree or `HEAD`.
 
 Workflow methods on `Project` return typed structs or JSON rows with
 `schema_version = 1` and deterministic ordering. They are read-only, offline
-and forge-agnostic — no GitHub/GitLab tokens or network clients.
+and forge-agnostic — no GitHub/GitLab tokens or network clients. Filing on
+GitHub is separate, [below](#filing-on-github).
 
 | Typed arguments | Typed result | Row / render methods |
 |---|---|---|
@@ -170,6 +171,36 @@ let draft = project.issue_draft_typed(IssueDraftParams {
 let _ = (brief.schema_version, row, markdown, strict, draft.title);
 # Ok::<(), String>(())
 ```
+
+#### Filing on GitHub
+
+`issue_create` and `pr_create` file those outputs through the user's `gh` CLI
+and return a `FilingReport` (`repo`, `title`, `body`, `created`, `url`,
+`warnings`, …). `dry_run` defaults to `true` and never contacts GitHub; real
+filing needs `[github].allow_create` in the project's settings and, for a pull
+request, a branch that is already pushed. Refusals start with
+`GitHubWriteDisabled:`, `BranchNotPushed:`, `AlreadyExists:`,
+`GitHubUnavailable:` or `GitHubError:`.
+
+```rust
+use coderadar::api::{IssueCreateParams, IssueDraftParams, Project, ProjectConfig};
+
+let project = Project::open("/path/to/repo", ProjectConfig::default())?;
+let report = project.issue_create_typed(IssueCreateParams {
+    draft: IssueDraftParams {
+        symbols: vec!["src/auth.py::validate_user".into()],
+        ..Default::default()
+    },
+    title: Some("Expired tokens pass validation".into()),
+    labels: vec!["bug".into()],
+    dry_run: false,
+    ..Default::default()
+})?;
+println!("{:?}", report.url);
+# Ok::<(), String>(())
+```
+
+#### Results
 
 `pr_check` findings carry `file`, `line`, `col`, `entity_id`, `rule`, `severity`
 and `related_ids`; `issue_draft` never fabricates missing symbols (`NotFound:`)

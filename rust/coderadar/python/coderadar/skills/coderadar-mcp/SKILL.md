@@ -62,6 +62,7 @@ context belongs in a symbol-anchored issue draft.
 | `coderadar_pr_brief` | offline PR brief: entity/public-surface delta, blast radius, graph delta, reviewers |
 | `coderadar_pr_check` | offline pre-PR gate: new unresolved calls, public API breaks, blast radius, new cycles |
 | `coderadar_issue_draft` | symbol/file/stack-trace anchored issue draft with call graph, churn, ownership, environment |
+| `coderadar_pr_create` / `coderadar_issue_create` | file that brief or draft on GitHub through `gh`; dry run by default |
 | `coderadar_as_of` | names+entities at timestamp T, on either axis (`valid`); `at=` takes a sha, branch or `{branch}#n` |
 | `coderadar_changes_between` | entity diff between two instants from hashes (works at 0% coverage); `valid` diffs the repository's states |
 | `coderadar_annotations_on` / `coderadar_comments_on` | annotation/comment versions on a concept, newest first (the why) |
@@ -147,10 +148,15 @@ coderadar_issue_draft(symbols=[], at=[], paths=[], trace=None, depth=2,
                       history_limit=10, owner_limit=3, max_callers=50,
                       max_callees=50, max_targets=50, include_emails=False,
                       exclude_authors=[], include_bots=False, compact=False)
+# plus every argument of pr_brief (except worktree) / issue_draft:
+coderadar_pr_create(title=None, body=None, labels=[], repo=None,
+                    draft=False, dry_run=True)
+coderadar_issue_create(title=None, body=None, labels=[], repo=None,
+                       allow_duplicate=False, dry_run=True)
 ```
 
-These tools are offline and forge-agnostic: they never call GitHub/GitLab or
-read tokens; posting stays in the caller's forge tool. Every result is a
+The first three are offline and forge-agnostic: they never call GitHub/GitLab
+or read tokens. The two `create` tools file on GitHub. Every result is a
 `schema_version = 1` JSON object with deterministic ordering and explicit
 `truncated` / `truncation` metadata. `head`/`base` default to `HEAD` and the
 repo default branch; `worktree=True` diffs uncommitted edits against the base
@@ -176,6 +182,16 @@ or SHAs in CI.
   rename-aware churn, exact-span ownership, environment (branch, HEAD,
   cleanliness, OS, pure LSP config summary), related files, and explicit
   truncation. Unknown targets return `NotFound`; `compact` shrinks Markdown.
+- `coderadar_pr_create` / `coderadar_issue_create` publish under the user's
+  name through their `gh` CLI. Call them with the default `dry_run=True`, show
+  the user the title, body and repo, and pass `dry_run=False` only when they
+  asked you to file it. `body` is your own text; the brief or draft follows it.
+  - `GitHubWriteDisabled`: the project has not set `[github] allow_create =
+    true`. That is the user's choice; do not edit the config unasked.
+  - `BranchNotPushed`: the tool never pushes; the user or your own Git step
+    has to.
+  - `AlreadyExists`: an open issue has this title; read it before filing with
+    `allow_duplicate=True`.
 - Findings-to-issue export (`coderadar issue from-diff` on the CLI/Python) is
   built from the same `pr_check` report and attaches each finding as
   `policy_finding` to one draft, with honest empty targets for removed or

@@ -3103,6 +3103,25 @@ pub fn issue_from_diff_markdown(
     })
 }
 
+/// File an issue draft on GitHub through `gh`. A dry run unless
+/// `options.dry_run` is `false`; needs `[github].allow_create`.
+pub fn issue_create(
+    root: &str,
+    options: crate::workflow::IssueCreateOptions,
+) -> Result<crate::workflow::FilingReport, String> {
+    crate::workflow::create_issue(Path::new(root), &options)
+}
+
+/// Open a pull request on GitHub through `gh`. A dry run unless
+/// `options.dry_run` is `false`; needs `[github].allow_create` and a pushed
+/// branch.
+pub fn pr_create(
+    root: &str,
+    options: crate::workflow::PrCreateOptions,
+) -> Result<crate::workflow::FilingReport, String> {
+    crate::workflow::create_pr(Path::new(root), &options)
+}
+
 // ── Unit 14: git-sync primitives (pure Rust) ────────────────────────────
 
 pub fn branch_plan(repo: &str, parent_ref: &str) -> Result<Vec<Value>, String> {
