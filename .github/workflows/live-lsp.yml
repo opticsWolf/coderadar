@@ -48,7 +48,7 @@ jobs:
           python -m pip install clangd==22.1.1
           echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
-          rustup component add rust-analyzer
+          rustup component add rust-analyzer rust-src
           go install golang.org/x/tools/gopls@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
@@ -59,7 +59,7 @@ jobs:
           python -m pip install clangd==22.1.1
           echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           npm install -g pyright@1.1.414 typescript@6.0.3 typescript-language-server@6.1.0
-          rustup component add rust-analyzer
+          rustup component add rust-analyzer rust-src
           go install golang.org/x/tools/gopls@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 

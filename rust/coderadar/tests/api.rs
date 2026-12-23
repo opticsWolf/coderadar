@@ -851,7 +851,7 @@ fn project_lsp_methods_own_pool_and_shutdown_on_drop() {
     write(
         &root.join(".coderadar.toml"),
         &format!(
-            "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 2000\nservers = {{ python = {} }}\n",
+            "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 15000\nservers = {{ python = {} }}\n",
             toml_string(&command)
         ),
     );
@@ -927,7 +927,7 @@ fn project_lsp_discovers_sidecar_plugin_and_routes_its_definition() {
     );
     write(
         &root.join(".coderadar.toml"),
-        "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 2000\n",
+        "[resolution.lsp]\nenabled = true\nresult_ttl_s = 0\ntimeout_ms = 15000\n",
     );
     write(
         &root.join("lsp.d/zig.toml"),

@@ -1341,6 +1341,12 @@ impl Pools {
         if !cfg.enabled {
             return Ok(None);
         }
+        // Keep the server root and source URIs on the same canonical spelling.
+        // On Windows a short 8.3 workspace alias (e.g. RUNNER~1) must not be
+        // paired with a long-path file URI: rust-analyzer then treats the open
+        // document as outside the workspace and never resolves definitions.
+        let workspace = canonical_workspace_path(workspace);
+        let workspace = workspace.as_path();
         let registry = LspRegistry::from_config(cfg);
         let Some(route) = registry.resolve(language, path) else {
             return Ok(None);
@@ -1452,6 +1458,8 @@ impl Pools {
         let Some(route) = resolve_route(cfg, "", path) else {
             return;
         };
+        let workspace = canonical_workspace_path(workspace);
+        let workspace = workspace.as_path();
         let command = resolved_server_command(&route, workspace, false);
         let workspace_key = crate::engine::root_key(workspace);
         let key = format!("{workspace_key}\n{command}");
@@ -1573,8 +1581,9 @@ pub struct LspContext {
 impl LspContext {
     /// Create a context whose pools are owned by this value.
     pub fn new(root: impl Into<PathBuf>, config: crate::graph::LSPConfig) -> Self {
+        let root = canonical_workspace_path(&root.into());
         Self {
-            root: crate::fs::strip_verbatim_prefix(root.into()),
+            root,
             config,
             pools: Pools::default(),
         }
@@ -2571,6 +2580,23 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn short_path_alias(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt as _;
+        let mut command = Command::new("cmd");
+        command.args(["/D", "/S", "/C"]);
+        command.raw_arg(format!("for %I in (\"{}\") do @echo %~sI", path.display()));
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+
     fn fake_command(mode: &str, log: &Path) -> String {
         format!(
             "{} {} --mode {} --log {}",
@@ -3065,7 +3091,7 @@ mod tests {
         assert_eq!(initialize[0]["id"], 1);
         assert_eq!(
             initialize[0]["params"]["rootUri"],
-            json!(file_uri(&fixture.workspace))
+            json!(file_uri(&canonical_workspace_path(&fixture.workspace)))
         );
         let initialized = methods(&entries, "initialized");
         assert_eq!(initialized.len(), 1);
@@ -3092,6 +3118,62 @@ mod tests {
             result["uri"],
             definitions[0]["params"]["textDocument"]["uri"]
         );
+    }
+
+    #[test]
+    fn workspace_alias_uses_canonical_root_for_server_and_source() {
+        let fixture = FakeFixture::new("location");
+        let alias = {
+            #[cfg(windows)]
+            {
+                short_path_alias(&fixture.workspace).unwrap_or_else(|| fixture.workspace.clone())
+            }
+            #[cfg(not(windows))]
+            {
+                let alias = fixture._dir.path().join("workspace-link");
+                std::os::unix::fs::symlink(&fixture.workspace, &alias).expect("workspace symlink");
+                alias
+            }
+        };
+        let canonical_root = canonical_workspace_path(&fixture.workspace);
+        assert_eq!(canonical_workspace_path(&alias), canonical_root);
+
+        let cfg = fixture.config(300, 60, 2000);
+        let context = LspContext::new(alias.clone(), cfg.clone());
+        assert_eq!(context.root(), canonical_root.as_path());
+        drop(context);
+
+        let pools = Pools::default();
+        let location = pools
+            .definition(&cfg, "python", &alias, Path::new("main.py"), 0, 0)
+            .expect("alias definition")
+            .expect("alias location");
+        let uri = location["uri"].as_str().expect("location URI");
+        assert!(uri.ends_with("/main.py"), "{uri}");
+        let returned = crate::mcp_runtime::uri_to_file_path(uri).expect("location path");
+        assert_eq!(
+            canonical_workspace_path(&returned),
+            canonical_root.join("main.py")
+        );
+
+        let entries = wait_for_log(&fixture.log, "alias handshake and definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 1
+        });
+        let initialize = methods(&entries, "initialize")[0];
+        assert_eq!(
+            initialize["params"]["rootUri"],
+            json!(file_uri(&canonical_root))
+        );
+        let opened_uri = methods(&entries, "textDocument/didOpen")[0]["params"]["textDocument"]
+            ["uri"]
+            .as_str()
+            .expect("didOpen URI");
+        let opened = crate::mcp_runtime::uri_to_file_path(opened_uri).expect("didOpen path");
+        assert_eq!(
+            canonical_workspace_path(&opened),
+            canonical_root.join("main.py")
+        );
+        pools.evict_all();
     }
 
     #[test]

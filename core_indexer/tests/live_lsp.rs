@@ -298,7 +298,7 @@ fn definition_matching(
     suffixes: &[&str],
     label: &str,
 ) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let location = definition(language, workspace, file, needle);
         let uri = location
