@@ -58,13 +58,36 @@ fn temp_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
     temp_fixture_at(name, name)
 }
 
+fn canonical_workspace(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    if let Some(rest) = canonical.to_string_lossy().strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    canonical
+}
+
 fn clangd_pids_for(workspace: &Path) -> Vec<u32> {
-    let path = workspace.to_string_lossy();
+    let canonical = canonical_workspace(workspace);
+    let paths: Vec<String> = [workspace, canonical.as_path()]
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
     #[cfg(windows)]
     {
-        let escaped = path.replace('\'', "''");
+        let mut unique = paths;
+        unique.sort();
+        unique.dedup();
+        let patterns = unique
+            .iter()
+            .map(|path| {
+                let escaped = path.replace('\'', "''");
+                format!("($_.CommandLine -like '*{escaped}*')")
+            })
+            .collect::<Vec<_>>()
+            .join(" -or ");
         let script = format!(
-            "Get-CimInstance Win32_Process -Filter \"Name='clangd.exe'\" | Where-Object {{ $_.CommandLine -like '*{escaped}*' }} | ForEach-Object {{ $_.ProcessId }}"
+            "Get-CimInstance Win32_Process -Filter \"Name='clangd.exe'\" | Where-Object {{ {patterns} }} | ForEach-Object {{ $_.ProcessId }}"
         );
         let output = Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
@@ -85,7 +108,9 @@ fn clangd_pids_for(workspace: &Path) -> Vec<u32> {
         };
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter(|line| line.contains("clangd") && line.contains(path.as_ref()))
+            .filter(|line| {
+                line.contains("clangd") && paths.iter().any(|path| line.contains(path.as_str()))
+            })
             .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
             .collect()
     }
