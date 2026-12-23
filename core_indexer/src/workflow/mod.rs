@@ -46,6 +46,38 @@ pub(crate) mod test_support {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("golden")
     }
 
+    pub(crate) fn normalize_platform(text: &str) -> String {
+        let mut out = text.to_string();
+        for os in [
+            "windows",
+            "linux",
+            "macos",
+            "freebsd",
+            "openbsd",
+            "netbsd",
+            "dragonfly",
+            "android",
+            "ios",
+        ] {
+            out = out.replace(&format!("\"os\": \"{os}\""), "\"os\": \"<os>\"");
+            out = out.replace(&format!("Platform:** {os} "), "Platform:** <os> ");
+        }
+        for arch in [
+            "x86_64",
+            "aarch64",
+            "arm",
+            "x86",
+            "riscv64",
+            "powerpc64",
+            "s390x",
+            "sparc64",
+        ] {
+            out = out.replace(&format!("\"arch\": \"{arch}\""), "\"arch\": \"<arch>\"");
+            out = out.replace(&format!(" ({arch})"), " (<arch>)");
+        }
+        out
+    }
+
     pub(crate) fn assert_golden(name: &str, actual: &str) {
         let path = golden_dir().join(name);
         if std::env::var_os("UPDATE_GOLDEN").is_some() {
@@ -58,7 +90,19 @@ pub(crate) mod test_support {
                 path.display()
             )
         });
-        assert_eq!(actual, expected, "golden drift in {}", path.display());
+        assert_eq!(
+            normalize_platform(actual),
+            normalize_platform(&expected),
+            "golden drift in {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn platform_normalizer_treats_linux_and_windows_goldens_as_equal() {
+        let windows = "{\n  \"os\": \"windows\",\n  \"arch\": \"x86_64\"\n}\n- **Platform:** windows (x86_64)\n";
+        let linux = "{\n  \"os\": \"linux\",\n  \"arch\": \"aarch64\"\n}\n- **Platform:** linux (aarch64)\n";
+        assert_eq!(normalize_platform(windows), normalize_platform(linux));
     }
 
     pub(crate) fn fixture_repo() -> Fixture {

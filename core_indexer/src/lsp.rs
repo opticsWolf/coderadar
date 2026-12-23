@@ -1948,6 +1948,12 @@ fn is_script_language_id(language_id: &str) -> bool {
 }
 
 fn same_source_path(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        crate::fs::strip_verbatim_prefix(resolved)
+    };
+    let left = canonical(left);
+    let right = canonical(right);
     #[cfg(windows)]
     {
         left.to_string_lossy()

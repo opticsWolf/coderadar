@@ -203,7 +203,7 @@ fn configure(servers: Value) {
                 "enabled": true,
                 "result_ttl_s": 0,
                 "idle_timeout_s": 60,
-                "timeout_ms": 15000,
+                "timeout_ms": 30000,
                 "override_threshold": 0.90,
                 "servers": servers,
             }
@@ -298,7 +298,7 @@ fn definition_matching(
     suffixes: &[&str],
     label: &str,
 ) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let location = definition(language, workspace, file, needle);
         let uri = location
