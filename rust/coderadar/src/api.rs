@@ -132,9 +132,29 @@ fn load_project_root(root: &Path, config: &ProjectConfig) -> Result<(), String> 
     Ok(())
 }
 
+/// The configuration one project was opened with.
+///
+/// Kept next to the engine rather than read from it: engines are shared by
+/// cache fingerprint, which leaves out `[pr.check]`, so two projects with
+/// different policies can legitimately share one engine.
+#[derive(Clone)]
+struct Settings {
+    config: Arc<core_indexer::graph::GraphConfig>,
+    fingerprint: [u8; 32],
+}
+
+impl From<&core_indexer::config_activation::LoadedConfig> for Settings {
+    fn from(loaded: &core_indexer::config_activation::LoadedConfig) -> Self {
+        Settings {
+            config: Arc::clone(&loaded.config),
+            fingerprint: loaded.fingerprint,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Target {
-    Owned(Arc<Engine>),
+    Owned(Arc<Engine>, Settings),
     Attached(PathBuf),
 }
 
@@ -179,10 +199,13 @@ impl Project {
         {
             config.config_file = Some(root.join(file));
         }
+        let loaded = match &config.config_file {
+            Some(file) => core_indexer::config_activation::load_file_config(file)?,
+            None => core_indexer::config_activation::load_root_config(&root)?,
+        };
         let engine = Engine::open(&root, config.config_file.as_deref(), config.ensure_index)?;
-        // Git write wrappers read the process-wide active configuration (the
-        // same source every other front door uses); publish this project's
-        // effective `.coderadar.toml` so `[git].allow_write` is honored here.
+        // This handle keeps its own settings. The process-wide configuration
+        // is still published for callers that use `core_indexer::api` directly.
         match &config.config_file {
             Some(file) => {
                 core_indexer::config_activation::activate_file(file)?;
@@ -192,7 +215,7 @@ impl Project {
             }
         }
         Ok(Project {
-            target: RwLock::new(Target::Owned(engine)),
+            target: RwLock::new(Target::Owned(engine, Settings::from(&loaded))),
             config,
             lsp: Mutex::new(None),
         })
@@ -224,7 +247,7 @@ impl Project {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            Target::Owned(engine) => engine.root().to_path_buf(),
+            Target::Owned(engine, _) => engine.root().to_path_buf(),
             Target::Attached(root) => root.clone(),
         }
     }
@@ -235,7 +258,7 @@ impl Project {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            Target::Owned(engine) => Some(Arc::clone(engine)),
+            Target::Owned(engine, _) => Some(Arc::clone(engine)),
             Target::Attached(_) => None,
         }
     }
@@ -246,7 +269,7 @@ impl Project {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            Target::Owned(engine) => (
+            Target::Owned(engine, _) => (
                 engine.root().to_path_buf(),
                 engine.config().resolution.lsp.clone(),
             ),
@@ -256,6 +279,25 @@ impl Project {
                     .resolution
                     .lsp
                     .clone(),
+            ),
+        }
+    }
+
+    /// This project's root and the configuration it was opened with.
+    /// Attached handles follow the process-wide default adapter.
+    fn settings(&self) -> (PathBuf, Settings) {
+        match &*self
+            .target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Target::Owned(engine, settings) => (engine.root().to_path_buf(), settings.clone()),
+            Target::Attached(root) => (
+                root.clone(),
+                Settings {
+                    config: core_indexer::api::active_config_arc(),
+                    fingerprint: core_indexer::cache::config_fingerprint(),
+                },
             ),
         }
     }
@@ -298,7 +340,7 @@ impl Project {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         match target {
-            Target::Owned(engine) => {
+            Target::Owned(engine, _) => {
                 let generation = engine.capture().ok_or_else(no_graph_error)?;
                 Ok(Captured::Owned { engine, generation })
             }
@@ -802,7 +844,7 @@ impl Project {
                 let _ = current;
                 Ok(Row(opened))
             }
-            Target::Owned(engine) => {
+            Target::Owned(engine, _) => {
                 if same_root(engine.root(), &new_root) {
                     let stats = engine
                         .capture()
@@ -840,7 +882,8 @@ impl Project {
                 *self
                     .target
                     .write()
-                    .map_err(|_| lock_error("project target"))? = Target::Owned(new_engine);
+                    .map_err(|_| lock_error("project target"))? =
+                    Target::Owned(new_engine, Settings::from(&loaded));
                 self.clear_lsp_context();
                 Ok(Row(json!({
                     "root": selected.path.to_string_lossy(),
@@ -905,6 +948,13 @@ impl Project {
         self.root().to_string_lossy().into_owned()
     }
 
+    /// Run a Git operation under this project's own `[git].allow_write` and
+    /// `[project].exclude`, whatever else is open in the process.
+    fn with_git<T>(&self, operation: impl FnOnce(&str) -> T) -> T {
+        let (root, settings) = self.settings();
+        core_indexer::api::with_config(settings.config, || operation(&root.to_string_lossy()))
+    }
+
     /// HEAD branch/OID, detached and unborn state.
     pub fn head(&self, _params: GitHeadParams) -> Result<Row, String> {
         core_indexer::api::git_head(&self.git_root()).map(Row)
@@ -961,45 +1011,48 @@ impl Project {
 
     /// Rich Git diagnostics: branch, dirty set, marks/checkpoints, gate.
     pub fn git_status(&self, _params: GitStatusParams) -> Result<Row, String> {
-        core_indexer::api::git_status(&self.git_root()).map(Row)
+        self.with_git(core_indexer::api::git_status).map(Row)
     }
 
     /// Initialize a repository at a path (defaults to this project root).
     pub fn git_init(&self, params: GitInitParams) -> Result<Row, String> {
         let path = params.path.unwrap_or_else(|| self.git_root());
-        core_indexer::api::git_init(&path, params.default_branch.as_deref(), params.dry_run)
-            .map(Row)
+        self.with_git(|_| {
+            core_indexer::api::git_init(&path, params.default_branch.as_deref(), params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_branch_create(&self, params: GitBranchCreateParams) -> Result<Row, String> {
-        core_indexer::api::git_branch_create(
-            &self.git_root(),
-            &params.name,
-            params.start_point.as_deref(),
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_branch_create(
+                root,
+                &params.name,
+                params.start_point.as_deref(),
+                params.force,
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
     pub fn git_branch_rename(&self, params: GitBranchRenameParams) -> Result<Row, String> {
-        core_indexer::api::git_branch_rename(
-            &self.git_root(),
-            &params.old,
-            &params.new,
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_branch_rename(
+                root,
+                &params.old,
+                &params.new,
+                params.force,
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
     pub fn git_branch_delete(&self, params: GitBranchDeleteParams) -> Result<Row, String> {
-        core_indexer::api::git_branch_delete(
-            &self.git_root(),
-            &params.name,
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_branch_delete(root, &params.name, params.force, params.dry_run)
+        })
         .map(Row)
     }
 
@@ -1009,19 +1062,22 @@ impl Project {
     }
 
     pub fn git_tag_create(&self, params: GitTagCreateParams) -> Result<Row, String> {
-        core_indexer::api::git_tag_create(
-            &self.git_root(),
-            &params.name,
-            params.target.as_deref(),
-            params.message.as_deref(),
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_tag_create(
+                root,
+                &params.name,
+                params.target.as_deref(),
+                params.message.as_deref(),
+                params.force,
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
     pub fn git_tag_delete(&self, params: GitNamedDeleteParams) -> Result<Row, String> {
-        core_indexer::api::git_tag_delete(&self.git_root(), &params.name, params.dry_run).map(Row)
+        self.with_git(|root| core_indexer::api::git_tag_delete(root, &params.name, params.dry_run))
+            .map(Row)
     }
 
     pub fn git_marks(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
@@ -1030,14 +1086,16 @@ impl Project {
     }
 
     pub fn git_mark_create(&self, params: GitMarkCreateParams) -> Result<Row, String> {
-        core_indexer::api::git_mark_create(
-            &self.git_root(),
-            &params.name,
-            params.target.as_deref(),
-            params.message.as_deref(),
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_mark_create(
+                root,
+                &params.name,
+                params.target.as_deref(),
+                params.message.as_deref(),
+                params.force,
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
@@ -1046,7 +1104,8 @@ impl Project {
     }
 
     pub fn git_mark_delete(&self, params: GitNamedDeleteParams) -> Result<Row, String> {
-        core_indexer::api::git_mark_delete(&self.git_root(), &params.name, params.dry_run).map(Row)
+        self.with_git(|root| core_indexer::api::git_mark_delete(root, &params.name, params.dry_run))
+            .map(Row)
     }
 
     pub fn git_checkpoints(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
@@ -1055,88 +1114,92 @@ impl Project {
     }
 
     pub fn git_checkpoint_create(&self, params: GitCheckpointCreateParams) -> Result<Row, String> {
-        core_indexer::api::git_checkpoint_create(
-            &self.git_root(),
-            params.id.as_deref(),
-            params.message.as_deref(),
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_checkpoint_create(
+                root,
+                params.id.as_deref(),
+                params.message.as_deref(),
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
     pub fn git_checkpoint_delete(&self, params: GitCheckpointDeleteParams) -> Result<Row, String> {
-        core_indexer::api::git_checkpoint_delete(&self.git_root(), &params.id, params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_checkpoint_delete(root, &params.id, params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_checkpoint_prune(&self, params: GitCheckpointPruneParams) -> Result<Row, String> {
-        core_indexer::api::git_checkpoint_prune(&self.git_root(), params.keep, params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_checkpoint_prune(root, params.keep, params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_commit(&self, params: GitCommitParams) -> Result<Row, String> {
-        core_indexer::api::git_commit(
-            &self.git_root(),
-            &params.message,
-            params.paths,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_commit(root, &params.message, params.paths, params.dry_run)
+        })
         .map(Row)
     }
 
     pub fn git_switch(&self, params: GitSwitchParams) -> Result<Row, String> {
-        core_indexer::api::git_switch(
-            &self.git_root(),
-            &params.branch,
-            params.keep_dirty,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_switch(root, &params.branch, params.keep_dirty, params.dry_run)
+        })
         .map(Row)
     }
 
     pub fn git_merge(&self, params: GitMergeParams) -> Result<Row, String> {
-        core_indexer::api::git_merge(
-            &self.git_root(),
-            &params.target,
-            params.message.as_deref(),
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_merge(
+                root,
+                &params.target,
+                params.message.as_deref(),
+                params.dry_run,
+            )
+        })
         .map(Row)
     }
 
     pub fn git_reset_soft(&self, params: GitResetSoftParams) -> Result<Row, String> {
-        core_indexer::api::git_reset_soft(&self.git_root(), &params.target, params.dry_run).map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_reset_soft(root, &params.target, params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_cherry_pick(&self, params: GitCherryPickParams) -> Result<Row, String> {
-        core_indexer::api::git_cherry_pick(&self.git_root(), &params.rev, params.dry_run).map(Row)
+        self.with_git(|root| core_indexer::api::git_cherry_pick(root, &params.rev, params.dry_run))
+            .map(Row)
     }
 
     pub fn git_revert(&self, params: GitRevertParams) -> Result<Row, String> {
-        core_indexer::api::git_revert(&self.git_root(), &params.rev, params.dry_run).map(Row)
+        self.with_git(|root| core_indexer::api::git_revert(root, &params.rev, params.dry_run))
+            .map(Row)
     }
 
     pub fn git_rebase(&self, params: GitRebaseParams) -> Result<Row, String> {
-        core_indexer::api::git_rebase(
-            &self.git_root(),
-            &params.onto,
-            params.flatten,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_rebase(root, &params.onto, params.flatten, params.dry_run)
+        })
         .map(Row)
     }
 
     pub fn git_reset_hard(&self, params: GitResetHardParams) -> Result<Row, String> {
-        core_indexer::api::git_reset_hard(&self.git_root(), &params.target, params.dry_run).map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_reset_hard(root, &params.target, params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_clean(&self, params: GitCleanParams) -> Result<Row, String> {
-        core_indexer::api::git_clean(
-            &self.git_root(),
-            params.include_ignored,
-            params.force,
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_clean(root, params.include_ignored, params.force, params.dry_run)
+        })
         .map(Row)
     }
 
@@ -1144,8 +1207,10 @@ impl Project {
         &self,
         params: GitCheckpointRestoreParams,
     ) -> Result<Row, String> {
-        core_indexer::api::git_checkpoint_restore(&self.git_root(), &params.id, params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_checkpoint_restore(root, &params.id, params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_stashes(&self, _params: GitListParams) -> Result<Vec<Row>, String> {
@@ -1154,27 +1219,31 @@ impl Project {
     }
 
     pub fn git_stash_push(&self, params: GitStashPushParams) -> Result<Row, String> {
-        core_indexer::api::git_stash_push(
-            &self.git_root(),
-            params.message.as_deref(),
-            params.dry_run,
-        )
+        self.with_git(|root| {
+            core_indexer::api::git_stash_push(root, params.message.as_deref(), params.dry_run)
+        })
         .map(Row)
     }
 
     pub fn git_stash_apply(&self, params: GitStashRefParams) -> Result<Row, String> {
-        core_indexer::api::git_stash_apply(&self.git_root(), params.id.as_deref(), params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_stash_apply(root, params.id.as_deref(), params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_stash_pop(&self, params: GitStashRefParams) -> Result<Row, String> {
-        core_indexer::api::git_stash_pop(&self.git_root(), params.id.as_deref(), params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_stash_pop(root, params.id.as_deref(), params.dry_run)
+        })
+        .map(Row)
     }
 
     pub fn git_stash_drop(&self, params: GitStashRefParams) -> Result<Row, String> {
-        core_indexer::api::git_stash_drop(&self.git_root(), params.id.as_deref(), params.dry_run)
-            .map(Row)
+        self.with_git(|root| {
+            core_indexer::api::git_stash_drop(root, params.id.as_deref(), params.dry_run)
+        })
+        .map(Row)
     }
 
     /// Typed semantic PR brief for this project.
@@ -1182,7 +1251,13 @@ impl Project {
         &self,
         params: PrBriefParams,
     ) -> Result<core_indexer::workflow::PrBrief, String> {
-        core_indexer::workflow::build_pr_brief(&self.root(), &params)
+        let (root, settings) = self.settings();
+        core_indexer::workflow::build_pr_brief_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
     }
 
     /// Semantic PR brief for this project (`schema_version = 1`).
@@ -1200,7 +1275,13 @@ impl Project {
         &self,
         params: PrCheckParams,
     ) -> Result<core_indexer::workflow::PrCheckReport, String> {
-        core_indexer::workflow::build_pr_check(&self.root(), &params)
+        let (root, settings) = self.settings();
+        core_indexer::workflow::build_pr_check_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
     }
 
     /// Pre-PR policy gate as a JSON row (`schema_version = 1`).
@@ -1218,7 +1299,13 @@ impl Project {
         &self,
         params: IssueDraftParams,
     ) -> Result<core_indexer::workflow::IssueDraft, String> {
-        core_indexer::workflow::build_issue_draft(&self.root(), &params)
+        let (root, settings) = self.settings();
+        core_indexer::workflow::build_issue_draft_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
     }
 
     /// Issue draft as a JSON row (`schema_version = 1`).
@@ -1242,7 +1329,13 @@ impl Project {
         &self,
         params: IssueFromDiffParams,
     ) -> Result<core_indexer::workflow::IssueFromDiffReport, String> {
-        core_indexer::workflow::build_issue_from_diff(&self.root(), &params)
+        let (root, settings) = self.settings();
+        core_indexer::workflow::build_issue_from_diff_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
     }
 
     /// Findings-to-issue export as a JSON row (`schema_version = 1`).

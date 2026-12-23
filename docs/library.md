@@ -100,8 +100,8 @@ Git reads and writes are also typed `Project` methods (all 100% pure `gix`):
   `git_cherry_pick`, `git_revert`, `git_rebase` (with optional `flatten`),
   `git_stashes`/`git_stash_push`/`git_stash_apply`/`git_stash_pop`/`git_stash_drop`.
 
-Writes honor `[git].allow_write` (default `false`; `Project::open` activates the
-project's `.coderadar.toml` or configured `config_file`). Every write parameter
+Writes honor `[git].allow_write` (default `false`) from the `.coderadar.toml` or
+`config_file` this handle was opened with. Every write parameter
 struct has `dry_run: bool`; plans work while writes are disabled, and refusals
 start with `GitWriteDisabled:`, `DirtyWorktree:`, `MergeConflict:`,
 `ProtectedRef:` or `InvalidRequest:`. Moving `HEAD` records a
@@ -182,7 +182,9 @@ CLI syntax.
 same canonical root again with a matching effective configuration reuses the
 resident engine (including Windows `\\?\` and case aliases); a different
 effective configuration gets its own engine while still sharing that root's
-write permit. `set_project` swaps this handle's target atomically: in-flight
+write permit. Git writes and the PR/issue workflows use the settings the handle
+was opened with, so opening another project never changes them; reopen the
+project to pick up an edited config. `set_project` swaps this handle's target atomically: in-flight
 operations keep their original target and generation, and a failed switch
 leaves the current target untouched. The CLI, MCP server and Python bindings
 are thin layers over this API and use an attached handle bound to the process

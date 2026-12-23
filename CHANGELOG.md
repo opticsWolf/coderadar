@@ -4,6 +4,16 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## Unreleased
+
+- **Projects keep their own settings.** `Project`'s PR brief, PR check, issue
+  draft, findings export and Git status/write methods read the process-wide
+  configuration, which belongs to whichever project was opened last. A strict
+  `[pr.check]` could pass, and `[git].allow_write = true` in one project could
+  allow writes in another. Each handle now uses the settings it was opened
+  with, including after `set_project` and when two projects share an engine.
+  CLI, MCP and Python behaviour is unchanged.
+
 ## 0.20.1 (2026-12-23) — Windows LSP path fixes and CI stabilization
 
 Patch release fixing Windows LSP resolution when workspace paths use short
