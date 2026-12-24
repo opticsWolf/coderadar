@@ -88,6 +88,13 @@ pub fn active_config_arc() -> Arc<crate::graph::GraphConfig> {
     crate::active_config()
 }
 
+/// Run `operation` with an explicit configuration instead of the process-wide
+/// one, e.g. so Git writes follow one project's `[git].allow_write`. Covers
+/// configuration read on the calling thread, not on threads it spawns.
+pub fn with_config<T>(config: Arc<crate::graph::GraphConfig>, operation: impl FnOnce() -> T) -> T {
+    crate::with_scoped_config(config, operation)
+}
+
 /// Legacy global graph revision and indexed-at timestamp.
 pub fn global_generation_meta() -> (Option<i64>, f64) {
     let revision = *crate::LEDGER_REVISION.read();

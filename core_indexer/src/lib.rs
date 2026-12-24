@@ -104,8 +104,40 @@ pub(crate) static ACTIVE_CONFIG: std::sync::LazyLock<RwLock<Arc<graph::GraphConf
 static LEDGER_REVISION: std::sync::LazyLock<RwLock<Option<i64>>> =
     std::sync::LazyLock::new(|| RwLock::new(None));
 
+thread_local! {
+    /// Configuration in force for the current [`with_scoped_config`] call.
+    static SCOPED_CONFIG: std::cell::RefCell<Option<Arc<graph::GraphConfig>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The configuration for the current call: the scoped one inside
+/// [`with_scoped_config`], otherwise the process-wide active one.
 pub(crate) fn active_config() -> Arc<graph::GraphConfig> {
+    if let Some(config) = SCOPED_CONFIG.with(|slot| slot.borrow().clone()) {
+        return config;
+    }
     ACTIVE_CONFIG.read().clone()
+}
+
+/// Run `operation` with `config` in force on this thread.
+///
+/// Project handles use this so one project's settings never decide what
+/// happens in another. The previous scope comes back on return and on unwind.
+/// The scope is per thread: `operation` must read its configuration on the
+/// calling thread, not on threads it spawns.
+pub(crate) fn with_scoped_config<T>(
+    config: Arc<graph::GraphConfig>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Arc<graph::GraphConfig>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            SCOPED_CONFIG.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(SCOPED_CONFIG.with(|slot| slot.borrow_mut().replace(config)));
+    operation()
 }
 
 /// Process-wide per-root disk-attempt mutexes.
