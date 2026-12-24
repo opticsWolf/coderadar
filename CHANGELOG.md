@@ -4,7 +4,9 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
-## Unreleased
+## 0.20.2 (2026-12-24) — Per-project settings and opt-in GitHub filing
+
+Fixes #3 and #5. No JSON schema changes (`schema_version` remains `1`).
 
 - **File issues and pull requests on GitHub.** `coderadar issue create` and
   `coderadar pr create` (MCP `coderadar_issue_create` / `coderadar_pr_create`,
@@ -22,6 +24,12 @@ in `docs/` (v1 frozen, consolidated trio authoritative).
   allow writes in another. Each handle now uses the settings it was opened
   with, including after `set_project` and when two projects share an engine.
   CLI, MCP and Python behaviour is unchanged.
+- **Docs, contracts and verification.** README, architecture, quick reference,
+  install, library, CI, JSON schema and bundled CLI/MCP skills document the
+  new filing surface and `[github]` config; CLI/MCP goldens cover 85 tools and
+  72 Rust / 62 Python parity commands. `cargo fmt`, clippy, workspace tests,
+  pure-gix tests, ruff, pytest (1240 passed, 58 skipped), CLI parity, MCP
+  conformance, import surface and cutover verification pass.
 
 ## 0.20.1 (2026-12-23) — Windows LSP path fixes and CI stabilization
 

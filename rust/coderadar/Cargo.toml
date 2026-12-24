@@ -14,7 +14,7 @@ description = "Live semantic code graph: CLI, MCP server, and Python bindings"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-core_indexer = { version = "=0.20.1", path = "../../core_indexer", default-features = false }
+core_indexer = { version = "=0.20.2", path = "../../core_indexer", default-features = false }
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"], optional = true }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }

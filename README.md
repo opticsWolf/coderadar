@@ -1,4 +1,4 @@
-# CodeRadar v0.20.1
+# CodeRadar v0.20.2
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -37,7 +37,7 @@ that foundation with capabilities CodeGraph doesn't have:
 answers that **and** "what was it last week?" **and** "what would it look like
 if I changed X?" **and** "apply that change safely."
 
-## Library use (0.20.1)
+## Library use (0.20.2)
 
 `coderadar` can be linked as a plain Rust library without Python or ONNX
 Runtime: `Project::open(root, ProjectConfig::default())` returns a

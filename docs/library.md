@@ -1,4 +1,4 @@
-# CodeRadar as a Rust library (0.20.1)
+# CodeRadar as a Rust library (0.20.2)
 
 `coderadar` is usable as a plain Rust crate (`coderadar::api`) without pyo3 or
 ONNX Runtime in the dependency tree.
