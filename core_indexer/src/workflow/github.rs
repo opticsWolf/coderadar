@@ -3,11 +3,15 @@
 //! This is the only workflow step that can reach the network. CodeRadar holds
 //! no token and has no HTTP client: `gh` signs in and sends the request.
 //! Filing is a dry run unless asked otherwise, needs `[github].allow_create`,
-//! and never pushes a branch.
+//! and never pushes a branch. Each `gh` call has a time limit
+//! (`[github].timeout_secs`), and a caller can cancel it.
 
-use std::io::Write as _;
+use std::ffi::OsString;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gix::bstr::ByteSlice as _;
 use serde::{Deserialize, Serialize};
@@ -178,14 +182,36 @@ pub fn create_issue(root: &Path, options: &IssueCreateOptions) -> Result<FilingR
 ///
 /// # Errors
 /// Everything `issue draft` returns, plus `GitHubWriteDisabled`,
-/// `AlreadyExists`, `GitHubUnavailable` and `GitHubError`.
+/// `AlreadyExists`, `GitHubUnavailable`, `GitHubError`, `GitHubTimeout` and
+/// `FilingUnconfirmed`.
 pub fn create_issue_with_config(
     root: &Path,
     options: &IssueCreateOptions,
     config: &GraphConfig,
     fingerprint: [u8; 32],
 ) -> Result<FilingReport, String> {
-    create_issue_through(&GhCli::new(root), root, options, config, fingerprint)
+    create_issue_cancellable(root, options, config, fingerprint, &|| false)
+}
+
+/// [`create_issue_with_config`] for a caller that can cancel.
+///
+/// `cancelled` is asked before each `gh` call and several times a second while
+/// one runs. Once it returns `true`, `gh` is stopped. Building the draft is not
+/// interrupted.
+///
+/// # Errors
+/// Those of [`create_issue_with_config`], plus `Cancelled` when nothing was
+/// posted. `FilingUnconfirmed` means `gh` was stopped while it created the
+/// issue, so GitHub may have it.
+pub fn create_issue_cancellable(
+    root: &Path,
+    options: &IssueCreateOptions,
+    config: &GraphConfig,
+    fingerprint: [u8; 32],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FilingReport, String> {
+    let gh = GhCli::new(root, config, cancelled);
+    create_issue_through(&gh, root, options, config, fingerprint)
 }
 
 fn create_issue_through(
@@ -252,14 +278,32 @@ pub fn create_pr(root: &Path, options: &PrCreateOptions) -> Result<FilingReport,
 ///
 /// # Errors
 /// Everything `pr brief` returns, plus `GitHubWriteDisabled`,
-/// `BranchNotPushed`, `GitHubUnavailable` and `GitHubError`.
+/// `BranchNotPushed`, `GitHubUnavailable`, `GitHubError` and
+/// `FilingUnconfirmed`.
 pub fn create_pr_with_config(
     root: &Path,
     options: &PrCreateOptions,
     config: &GraphConfig,
     fingerprint: [u8; 32],
 ) -> Result<FilingReport, String> {
-    create_pr_through(&GhCli::new(root), root, options, config, fingerprint)
+    create_pr_cancellable(root, options, config, fingerprint, &|| false)
+}
+
+/// [`create_pr_with_config`] for a caller that can cancel; see
+/// [`create_issue_cancellable`].
+///
+/// # Errors
+/// Those of [`create_pr_with_config`], plus `Cancelled` when nothing was
+/// posted.
+pub fn create_pr_cancellable(
+    root: &Path,
+    options: &PrCreateOptions,
+    config: &GraphConfig,
+    fingerprint: [u8; 32],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FilingReport, String> {
+    let gh = GhCli::new(root, config, cancelled);
+    create_pr_through(&gh, root, options, config, fingerprint)
 }
 
 fn create_pr_through(
@@ -689,21 +733,100 @@ trait Gh {
     fn run(&self, args: &[String], stdin: Option<&str>) -> Result<String, String>;
 }
 
-struct GhCli {
+/// How often a running `gh` is checked on.
+const POLL: Duration = Duration::from_millis(50);
+/// How long to wait for the rest of the output once `gh` has ended: a process
+/// it started may still hold the pipe.
+const DRAIN: Duration = Duration::from_secs(5);
+
+struct GhCli<'a> {
+    program: OsString,
     cwd: PathBuf,
+    /// For each call; `None` waits as long as it takes.
+    limit: Option<Duration>,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
-impl GhCli {
-    fn new(root: &Path) -> Self {
+impl<'a> GhCli<'a> {
+    fn new(root: &Path, config: &GraphConfig, cancelled: &'a dyn Fn() -> bool) -> Self {
+        let secs = config.github.timeout_secs;
         GhCli {
+            program: "gh".into(),
             cwd: crate::fs::strip_verbatim_prefix(root.to_path_buf()),
+            limit: (secs > 0).then(|| Duration::from_secs(secs)),
+            cancelled,
         }
+    }
+
+    /// Why a `gh` call that began at `started` has to stop now, if it does.
+    fn stop_reason(&self, started: Instant) -> Option<Stop> {
+        if (self.cancelled)() {
+            return Some(Stop::Cancelled);
+        }
+        self.limit
+            .filter(|limit| started.elapsed() >= *limit)
+            .map(Stop::TimedOut)
     }
 }
 
-impl Gh for GhCli {
+#[derive(Clone, Copy)]
+enum Stop {
+    Cancelled,
+    TimedOut(Duration),
+}
+
+impl Stop {
+    /// The error for a stopped `gh <what>`. Only a create that had started can
+    /// have reached GitHub.
+    fn error(self, what: &str, creating: bool) -> String {
+        let why = match self {
+            Stop::Cancelled => format!("`gh {what}` was cancelled"),
+            Stop::TimedOut(limit) => format!(
+                "`gh {what}` did not finish within {} s and was stopped",
+                limit.as_secs()
+            ),
+        };
+        if creating {
+            return format!(
+                "FilingUnconfirmed: {why}; it may have been posted, so check GitHub before \
+                 trying again"
+            );
+        }
+        let kind = match self {
+            Stop::Cancelled => "Cancelled",
+            Stop::TimedOut(_) => "GitHubTimeout",
+        };
+        format!("{kind}: {why}; nothing was posted")
+    }
+}
+
+/// Read `pipe` to its end on a thread, so that a full pipe never blocks `gh`.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+impl Gh for GhCli<'_> {
     fn run(&self, args: &[String], stdin: Option<&str>) -> Result<String, String> {
-        let mut command = Command::new("gh");
+        let what = args
+            .iter()
+            .take(2)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let creating = args.get(1).is_some_and(|verb| verb == "create");
+        let started = Instant::now();
+        if (self.cancelled)() {
+            return Err(Stop::Cancelled.error(&what, false));
+        }
+        let mut command = Command::new(&self.program);
         command
             .args(args)
             .current_dir(&self.cwd)
@@ -734,28 +857,43 @@ impl Gh for GhCli {
             }
         })?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A failed write means `gh` quit early; its own error says why.
-            let _ = pipe.write_all(text.as_bytes());
+            let text = text.to_string();
+            // On a thread: the write blocks while `gh` is not reading. A failed
+            // write means `gh` quit early; its own error says why.
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(text.as_bytes());
+            });
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| format!("GitHubUnavailable: `gh` did not finish: {error}"))?;
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let failed = |error| format!("GitHubUnavailable: `gh` did not finish: {error}");
+        let mut stopped = None;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(failed)? {
+                break status;
+            }
+            if let Some(stop) = self.stop_reason(started) {
+                stopped = Some(stop);
+                let _ = child.kill();
+                break child.wait().map_err(failed)?;
+            }
+            std::thread::sleep(POLL);
+        };
+        // A `gh` that succeeded just before it was stopped did its work.
+        if let Some(stop) = stopped.filter(|_| !status.success()) {
+            return Err(stop.error(&what, creating));
         }
-        let detail = String::from_utf8_lossy(&output.stderr);
+        if status.success() {
+            let output = stdout.recv_timeout(DRAIN).unwrap_or_default();
+            return Ok(String::from_utf8_lossy(&output).into_owned());
+        }
+        let detail = stderr.recv_timeout(DRAIN).unwrap_or_default();
+        let detail = String::from_utf8_lossy(&detail);
         let detail = match detail.trim() {
             "" => "no error message",
             text => text,
         };
-        Err(format!(
-            "GitHubError: `gh {}` failed: {detail}",
-            args.iter()
-                .take(2)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ")
-        ))
+        Err(format!("GitHubError: `gh {what}` failed: {detail}"))
     }
 }
 
@@ -1042,6 +1180,114 @@ mod tests {
         };
         let error = issue(&gh, root, &options, &enabled()).unwrap_err();
         assert!(error.starts_with("GitHubError:"), "{error}");
+    }
+
+    /// Not a test: [`GhCli`] runs this test binary as its `gh`, and the extra
+    /// argument, a filter that matches no test, says how to behave.
+    #[test]
+    fn stand_in_gh() {
+        let told = |what: &str| std::env::args().any(|arg| arg == what);
+        if told("stand-in-hangs") {
+            std::thread::sleep(Duration::from_secs(60));
+        } else if told("stand-in-echoes") {
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body).unwrap();
+            println!(
+                "{body}\nhttps://github.com/acme/widgets/issues/{}",
+                body.len()
+            );
+        } else if told("stand-in-fails") {
+            eprintln!("stand-in refused");
+            std::process::exit(1);
+        }
+    }
+
+    /// Run the stand-in as `gh --nocapture <verb>` with a body larger than a
+    /// pipe holds.
+    fn stand_in(
+        verb: &str,
+        mode: &str,
+        limit: Option<Duration>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let gh = GhCli {
+            program: std::env::current_exe().unwrap().into(),
+            cwd: std::env::temp_dir(),
+            limit,
+            cancelled,
+        };
+        let args = strings(&[
+            "--nocapture",
+            verb,
+            "--exact",
+            "workflow::github::tests::stand_in_gh",
+            mode,
+        ]);
+        gh.run(&args, Some(&"x".repeat(1_000_000)))
+    }
+
+    #[test]
+    fn a_hanging_gh_is_stopped_at_the_time_limit() {
+        let started = Instant::now();
+        let limit = Some(Duration::from_secs(1));
+        let list = stand_in("list", "stand-in-hangs", limit, &|| false).unwrap_err();
+        assert!(list.starts_with("GitHubTimeout:"), "{list}");
+        assert!(
+            list.contains("within 1 s") && list.ends_with("nothing was posted"),
+            "{list}"
+        );
+        let create = stand_in("create", "stand-in-hangs", limit, &|| false).unwrap_err();
+        assert!(create.starts_with("FilingUnconfirmed:"), "{create}");
+        assert!(create.contains("may have been posted"), "{create}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_running_gh_can_be_cancelled() {
+        let started = Instant::now();
+        let soon = || started.elapsed() > Duration::from_millis(500);
+        let create = stand_in("create", "stand-in-hangs", None, &soon).unwrap_err();
+        assert!(create.starts_with("FilingUnconfirmed:"), "{create}");
+        assert!(create.contains("cancelled"), "{create}");
+        // Cancelled by now, so `gh` is not even started.
+        let create = stand_in("create", "stand-in-hangs", None, &soon).unwrap_err();
+        assert!(create.starts_with("Cancelled:"), "{create}");
+        assert!(create.ends_with("nothing was posted"), "{create}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn gh_output_and_errors_are_read_in_full() {
+        let limit = Some(Duration::from_secs(60));
+        let output = stand_in("create", "stand-in-echoes", limit, &|| false).unwrap();
+        assert!(
+            output.contains(&"x".repeat(1_000_000)),
+            "{} bytes",
+            output.len()
+        );
+        assert!(output.contains("/issues/1000000"));
+        let error = stand_in("create", "stand-in-fails", limit, &|| false).unwrap_err();
+        assert!(error.starts_with("GitHubError:"), "{error}");
+        assert!(error.contains("stand-in refused"), "{error}");
+    }
+
+    #[test]
+    fn a_cancelled_caller_files_nothing() {
+        let fixture = pr_repo();
+        let root = fixture.dir.path();
+        pushed(root, "origin", "feature");
+        let mut options = issue_options();
+        options.dry_run = false;
+        let error =
+            create_issue_cancellable(root, &options, &enabled(), [3u8; 32], &|| true).unwrap_err();
+        assert!(error.starts_with("Cancelled:"), "{error}");
+        let options = PrCreateOptions {
+            dry_run: false,
+            ..PrCreateOptions::default()
+        };
+        let error =
+            create_pr_cancellable(root, &options, &enabled(), [3u8; 32], &|| true).unwrap_err();
+        assert!(error.starts_with("Cancelled:"), "{error}");
     }
 
     #[test]

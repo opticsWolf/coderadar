@@ -389,6 +389,13 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
             bool
         );
         take!(github, "repo", "github.repo", config.github.repo, String);
+        take!(
+            github,
+            "timeout_secs",
+            "github.timeout_secs",
+            config.github.timeout_secs,
+            u64
+        );
     }
 
     if let Some(retention) = section(root, "retention")? {
@@ -1024,7 +1031,11 @@ const WATCH_SCHEMA: &[(&str, Schema)] = &[
     ("max_file_size_bytes", Schema::Leaf),
 ];
 const GIT_SCHEMA: &[(&str, Schema)] = &[("allow_write", Schema::Leaf)];
-const GITHUB_SCHEMA: &[(&str, Schema)] = &[("allow_create", Schema::Leaf), ("repo", Schema::Leaf)];
+const GITHUB_SCHEMA: &[(&str, Schema)] = &[
+    ("allow_create", Schema::Leaf),
+    ("repo", Schema::Leaf),
+    ("timeout_secs", Schema::Leaf),
+];
 const PR_CHECK_SCHEMA: &[(&str, Schema)] = &[
     ("max_new_unresolved", Schema::Leaf),
     ("allow_public_breaks", Schema::Leaf),
@@ -1396,9 +1407,13 @@ mod tests {
         assert!(!graph::GraphConfig::default().github.allow_create);
         let off = apply_config(&json!({})).expect("valid config");
         let on = apply_config(&json!({
-            "github": {"allow_create": true, "repo": "acme/widgets", "token": "x"},
+            "github": {
+                "allow_create": true, "repo": "acme/widgets", "timeout_secs": 5, "token": "x",
+            },
         }))
         .expect("valid config");
+        assert_eq!(off.config.github.timeout_secs, 60);
+        assert_eq!(on.config.github.timeout_secs, 5);
         assert!(on.config.github.allow_create);
         assert_eq!(on.config.github.repo, "acme/widgets");
         assert_eq!(on.ignored, vec!["github.token"]);

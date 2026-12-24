@@ -377,11 +377,23 @@ pub struct GitConfig {
 ///
 /// `allow_create` is `false` by default, so nothing is posted until a project
 /// opts in. Dry runs work either way.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubConfig {
     pub allow_create: bool,
     /// `owner/name` or `host/owner/name`. Empty means the Git remote.
     pub repo: String,
+    /// Stop a `gh` call that takes longer than this. `0` never stops one.
+    pub timeout_secs: u64,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            allow_create: false,
+            repo: String::new(),
+            timeout_secs: 60,
+        }
+    }
 }
 
 /// `[pr]` — PR intelligence policy configuration.

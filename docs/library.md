@@ -182,6 +182,14 @@ request, a branch that is already pushed. Refusals start with
 `GitHubWriteDisabled:`, `BranchNotPushed:`, `AlreadyExists:`,
 `GitHubUnavailable:` or `GitHubError:`.
 
+A `gh` call that takes longer than `[github].timeout_secs` (60 by default) is
+stopped. The error is `GitHubTimeout:` when nothing was posted, and
+`FilingUnconfirmed:` when `gh` was already creating the issue or pull request:
+GitHub may have it, so check before trying again. To cancel a filing yourself,
+use `create_issue_cancellable` or `create_pr_cancellable` in
+`core_indexer::workflow`; they take a check that `gh` is stopped by, and add
+the error `Cancelled:`.
+
 ```rust
 use coderadar::api::{IssueCreateParams, IssueDraftParams, Project, ProjectConfig};
 

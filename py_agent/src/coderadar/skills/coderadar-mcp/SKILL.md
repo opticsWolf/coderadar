@@ -192,6 +192,9 @@ or SHAs in CI.
     has to.
   - `AlreadyExists`: an open issue has this title; read it before filing with
     `allow_duplicate=True`.
+  - `GitHubTimeout`: `gh` took too long; nothing was posted.
+  - `FilingUnconfirmed`: `gh` was stopped while posting. Look on GitHub before
+    trying again.
 - Findings-to-issue export (`coderadar issue from-diff` on the CLI/Python) is
   built from the same `pr_check` report and attaches each finding as
   `policy_finding` to one draft, with honest empty targets for removed or

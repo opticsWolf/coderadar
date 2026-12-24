@@ -819,6 +819,7 @@ allow_write = false
 # Filing issues and PRs through `gh` is opt-in. Dry runs always work.
 allow_create = false
 # repo = "owner/name"       # default: the Git remote
+timeout_secs = 60           # stop a `gh` call after this long; 0 = no limit
 
 [embedding]
 # CodeRadar's explicit pins for its own OKFgraph DB. Mismatched spaces are

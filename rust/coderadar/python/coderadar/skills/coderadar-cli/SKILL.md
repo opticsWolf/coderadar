@@ -220,7 +220,9 @@ publishes under the user's name, so use it only when they asked for that. It
 needs `[github] allow_create = true` in `.coderadar.toml` (the user's choice:
 do not add it unasked) and, for a pull request, a branch that is already
 pushed. Refusals: `GitHubWriteDisabled`, `BranchNotPushed`, `AlreadyExists` (an
-open issue has this title), `GitHubUnavailable` (no `gh`), `GitHubError`.
+open issue has this title), `GitHubUnavailable` (no `gh`), `GitHubError`,
+`GitHubTimeout` (nothing was posted). After `FilingUnconfirmed` it may have
+been posted: look on GitHub before trying again.
 
 The Markdown also pipes into any forge CLI:
 
