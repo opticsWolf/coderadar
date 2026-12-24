@@ -691,6 +691,62 @@
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     }
    }
+  },
+  {
+   "name": "coderadar_pr_create",
+   "description": "Open a pull request on GitHub with the semantic PR brief as its description; `body` is your own text, placed above it. Dry run by default: returns what would be filed without contacting GitHub. dry_run=false publishes it through the user's `gh` CLI and requires [github].allow_create. base and head name branches; head must already be pushed, this never pushes.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_pr_createArguments",
+    "properties": {
+     "title": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Title"},
+     "body": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Body"},
+     "labels": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Labels"},
+     "repo": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Repo"},
+     "draft": {"type": "boolean", "default": false, "title": "Draft"},
+     "base": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Base"},
+     "head": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Head"},
+     "max_items": {"type": "integer", "minimum": 1, "default": 200, "title": "Max Items"},
+     "reviewer_limit": {"type": "integer", "minimum": 0, "default": 3, "title": "Reviewer Limit"},
+     "history_limit": {"type": "integer", "minimum": 0, "default": 10, "title": "History Limit"},
+     "include_emails": {"type": "boolean", "default": false, "title": "Include Emails"},
+     "exclude_authors": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Exclude Authors"},
+     "include_bots": {"type": "boolean", "default": false, "title": "Include Bots"},
+     "dry_run": {"type": "boolean", "default": true, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
+  },
+  {
+   "name": "coderadar_issue_create",
+   "description": "File a symbol-anchored issue draft on GitHub; `body` is your own text, placed above it. Takes the anchors of coderadar_issue_draft. Dry run by default: returns what would be filed without contacting GitHub. dry_run=false publishes it through the user's `gh` CLI and requires [github].allow_create. Refuses when an open issue already has the title, unless allow_duplicate is true.",
+   "inputSchema": {
+    "type": "object",
+    "title": "coderadar_issue_createArguments",
+    "properties": {
+     "title": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Title"},
+     "body": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Body"},
+     "labels": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Labels"},
+     "repo": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Repo"},
+     "allow_duplicate": {"type": "boolean", "default": false, "title": "Allow Duplicate"},
+     "symbols": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Symbols"},
+     "at": {"type": "array", "items": {"type": "string"}, "default": [], "title": "At"},
+     "paths": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Paths"},
+     "trace": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Trace"},
+     "depth": {"type": "integer", "minimum": 1, "maximum": 10, "default": 2, "title": "Depth"},
+     "history_limit": {"type": "integer", "minimum": 0, "default": 10, "title": "History Limit"},
+     "owner_limit": {"type": "integer", "minimum": 0, "default": 3, "title": "Owner Limit"},
+     "max_callers": {"type": "integer", "minimum": 0, "default": 50, "title": "Max Callers"},
+     "max_callees": {"type": "integer", "minimum": 0, "default": 50, "title": "Max Callees"},
+     "max_targets": {"type": "integer", "minimum": 1, "default": 50, "title": "Max Targets"},
+     "include_emails": {"type": "boolean", "default": false, "title": "Include Emails"},
+     "exclude_authors": {"type": "array", "items": {"type": "string"}, "default": [], "title": "Exclude Authors"},
+     "include_bots": {"type": "boolean", "default": false, "title": "Include Bots"},
+     "compact": {"type": "boolean", "default": false, "title": "Compact"},
+     "dry_run": {"type": "boolean", "default": true, "title": "Dry Run"},
+     "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
+    }
+   }
   }
  ]
 }

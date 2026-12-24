@@ -437,7 +437,7 @@ pub fn build_pr_brief_with_config(
     })
 }
 
-fn resolve_commit(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, String> {
+pub(crate) fn resolve_commit(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, String> {
     let id = repo
         .rev_parse_single(gix::bstr::BStr::new(rev))
         .map_err(|_| format!("InvalidRequest: unknown revision {rev:?}"))?;
@@ -450,7 +450,7 @@ fn resolve_commit(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, St
     Ok(commit.id)
 }
 
-fn default_base_ref(root: &Path, repo: &gix::Repository) -> Result<String, String> {
+pub(crate) fn default_base_ref(root: &Path, repo: &gix::Repository) -> Result<String, String> {
     let branches = crate::fs::git::list_branches(&root.to_string_lossy()).unwrap_or_default();
     for candidate in ["main", "master"] {
         if branches.iter().any(|name| name == candidate) {

@@ -204,7 +204,25 @@ invented.
 `drafts_total` and `truncated`; removed/deleted targets keep an honest
 empty-target draft with related files.
 
-Forge posting stays outside CodeRadar (no tokens, no network calls):
+`pr create` and `issue create` file the brief or draft on GitHub through the
+user's `gh` CLI. They take the options of `pr brief` (except `--worktree`) and
+`issue draft`, plus:
+
+```bash
+coderadar pr create    [--title T] [--body T | --body-file FILE|-] [--label L]... \
+                       [--repo OWNER/NAME] [--draft] [--apply] [--format text|json]
+coderadar issue create [--title T] [--body T | --body-file FILE|-] [--label L]... \
+                       [--repo OWNER/NAME] [--allow-duplicate] [--apply] [--format text|json]
+```
+
+Without `--apply` they print what would be filed and send nothing. `--apply`
+publishes under the user's name, so use it only when they asked for that. It
+needs `[github] allow_create = true` in `.coderadar.toml` (the user's choice:
+do not add it unasked) and, for a pull request, a branch that is already
+pushed. Refusals: `GitHubWriteDisabled`, `BranchNotPushed`, `AlreadyExists` (an
+open issue has this title), `GitHubUnavailable` (no `gh`), `GitHubError`.
+
+The Markdown also pipes into any forge CLI:
 
 ```bash
 # PR body from the semantic brief, then local policy gate before push

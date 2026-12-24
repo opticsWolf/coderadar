@@ -378,6 +378,19 @@ pub fn parse_config(value: &Value) -> Result<ActivationReport, String> {
         );
     }
 
+    // Like `[pr.check]`, absent from `config_json`: it does not change what is
+    // indexed, so it must not change the cache fingerprint.
+    if let Some(github) = section(root, "github")? {
+        take!(
+            github,
+            "allow_create",
+            "github.allow_create",
+            config.github.allow_create,
+            bool
+        );
+        take!(github, "repo", "github.repo", config.github.repo, String);
+    }
+
     if let Some(retention) = section(root, "retention")? {
         take!(
             retention,
@@ -1011,6 +1024,7 @@ const WATCH_SCHEMA: &[(&str, Schema)] = &[
     ("max_file_size_bytes", Schema::Leaf),
 ];
 const GIT_SCHEMA: &[(&str, Schema)] = &[("allow_write", Schema::Leaf)];
+const GITHUB_SCHEMA: &[(&str, Schema)] = &[("allow_create", Schema::Leaf), ("repo", Schema::Leaf)];
 const PR_CHECK_SCHEMA: &[(&str, Schema)] = &[
     ("max_new_unresolved", Schema::Leaf),
     ("allow_public_breaks", Schema::Leaf),
@@ -1050,6 +1064,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("query", Schema::Table(QUERY_SCHEMA)),
     ("watch", Schema::Table(WATCH_SCHEMA)),
     ("git", Schema::Table(GIT_SCHEMA)),
+    ("github", Schema::Table(GITHUB_SCHEMA)),
     ("pr", Schema::Table(PR_SCHEMA)),
     ("okfgraph", Schema::Table(OKFGRAPH_SCHEMA)),
     (
@@ -1374,6 +1389,22 @@ mod tests {
         assert_eq!(report.config.mutation.deny, vec!["vendor/"]);
         assert_eq!(report.config.watch.debounce_ms, 250);
         assert!(report.ignored.is_empty());
+    }
+
+    #[test]
+    fn github_filing_is_opt_in_and_keeps_the_cache() {
+        assert!(!graph::GraphConfig::default().github.allow_create);
+        let off = apply_config(&json!({})).expect("valid config");
+        let on = apply_config(&json!({
+            "github": {"allow_create": true, "repo": "acme/widgets", "token": "x"},
+        }))
+        .expect("valid config");
+        assert!(on.config.github.allow_create);
+        assert_eq!(on.config.github.repo, "acme/widgets");
+        assert_eq!(on.ignored, vec!["github.token"]);
+        assert_eq!(config_json(&off.config), config_json(&on.config));
+        let error = apply_config(&json!({"github": {"allow_create": "yes"}})).unwrap_err();
+        assert!(error.contains("github.allow_create"), "{error}");
     }
 
     #[test]

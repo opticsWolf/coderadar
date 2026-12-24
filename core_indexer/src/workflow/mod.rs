@@ -1,11 +1,16 @@
 //! Offline, forge-agnostic workflow outputs (PR briefs, issue drafts, policy
 //! gates). This module composes existing graph and Git primitives into a
 //! deterministic, typed contract shared by the Rust API, CLI, MCP and Python.
+//!
+//! [`github`] is the one exception to "offline": it can file those outputs on
+//! GitHub through the user's `gh` CLI, when the project opts in.
 
+pub mod github;
 pub mod issue_draft;
 pub mod pr_brief;
 pub mod pr_check;
 
+pub use github::*;
 pub use issue_draft::*;
 pub use pr_brief::*;
 pub use pr_check::*;

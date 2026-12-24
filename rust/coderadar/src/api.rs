@@ -1324,6 +1324,52 @@ impl Project {
         })
     }
 
+    /// File a symbol-anchored issue on GitHub through the `gh` CLI.
+    ///
+    /// Only reports what it would file unless `params.dry_run` is `false`,
+    /// which needs `[github].allow_create` in this project's settings.
+    pub fn issue_create_typed(
+        &self,
+        params: IssueCreateParams,
+    ) -> Result<core_indexer::workflow::FilingReport, String> {
+        let (root, settings) = self.settings();
+        core_indexer::workflow::create_issue_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
+    }
+
+    /// [`Project::issue_create_typed`] as a JSON row (`schema_version = 1`).
+    pub fn issue_create(&self, params: IssueCreateParams) -> Result<Row, String> {
+        self.issue_create_typed(params)?.to_json().map(Row)
+    }
+
+    /// Open a pull request on GitHub through the `gh` CLI, with the semantic
+    /// brief as its description.
+    ///
+    /// Only reports what it would open unless `params.dry_run` is `false`,
+    /// which needs `[github].allow_create` in this project's settings and a
+    /// branch that is already pushed.
+    pub fn pr_create_typed(
+        &self,
+        params: PrCreateParams,
+    ) -> Result<core_indexer::workflow::FilingReport, String> {
+        let (root, settings) = self.settings();
+        core_indexer::workflow::create_pr_with_config(
+            &root,
+            &params,
+            &settings.config,
+            settings.fingerprint,
+        )
+    }
+
+    /// [`Project::pr_create_typed`] as a JSON row (`schema_version = 1`).
+    pub fn pr_create(&self, params: PrCreateParams) -> Result<Row, String> {
+        self.pr_create_typed(params)?.to_json().map(Row)
+    }
+
     /// Typed findings-to-issue export for this project.
     pub fn issue_from_diff_typed(
         &self,
@@ -1368,6 +1414,12 @@ pub type PrCheckParams = core_indexer::workflow::PrCheckOptions;
 
 /// Options for [`Project::issue_draft`].
 pub type IssueDraftParams = core_indexer::workflow::IssueDraftOptions;
+
+/// Options for [`Project::issue_create`].
+pub type IssueCreateParams = core_indexer::workflow::IssueCreateOptions;
+
+/// Options for [`Project::pr_create`].
+pub type PrCreateParams = core_indexer::workflow::PrCreateOptions;
 
 /// Options for [`Project::issue_from_diff`].
 pub type IssueFromDiffParams = core_indexer::workflow::IssueFromDiffOptions;

@@ -7,8 +7,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use coderadar::api::{
-    GitBranchCreateParams, GitStatusParams, IssueFromDiffParams, PrCheckParams, Project,
-    ProjectConfig, SetProjectParams,
+    GitBranchCreateParams, GitStatusParams, IssueFromDiffParams, PrCheckParams, PrCreateParams,
+    Project, ProjectConfig, SetProjectParams,
 };
 
 const STRICT: &str = "[pr.check]\nmode = \"fail\"\n";
@@ -185,4 +185,29 @@ fn set_project_switches_the_settings_too() {
     assert_eq!(status(&project), "fail");
     let error = create_branch(&project).expect_err("write must be refused");
     assert!(error.starts_with("GitWriteDisabled:"), "{error}");
+}
+
+#[test]
+fn github_filing_follows_each_project() {
+    let filing = |project: &Project, dry_run: bool| {
+        project.pr_create_typed(PrCreateParams {
+            dry_run,
+            ..PrCreateParams::default()
+        })
+    };
+    let (_a, closed_root) = repo("[github]\nrepo = \"acme/closed\"\n");
+    let (_b, open_root) = repo("[github]\nallow_create = true\nrepo = \"acme/open\"\n");
+    let closed = open(&closed_root);
+    let opened = open(&open_root);
+
+    // Neither branch is pushed, so nothing here can reach GitHub.
+    let error = filing(&closed, false).expect_err("filing must be refused");
+    assert!(error.starts_with("GitHubWriteDisabled:"), "{error}");
+    let preview = filing(&closed, true).expect("dry run");
+    assert_eq!(preview.repo, "github.com/acme/closed");
+    assert!(preview.dry_run && !preview.created);
+
+    let _closed_again = open(&closed_root);
+    let error = filing(&opened, false).expect_err("nothing is pushed");
+    assert!(error.starts_with("BranchNotPushed:"), "{error}");
 }

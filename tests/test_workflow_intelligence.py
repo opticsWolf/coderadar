@@ -556,11 +556,101 @@ def test_rust_cli_outputs_and_exit_codes(repo: Path) -> None:
     assert "| Entity | Depth |" not in export_compact.stdout
 
 
+def _split_branches(repo: Path, base: str) -> None:
+    """The fixture's change as branch `feature` on top of `main`."""
+    _git(repo, "checkout", "-q", "-B", "feature")
+    _git(repo, "branch", "-f", "main", base)
+
+
+def test_rust_cli_files_on_github_only_when_asked(repo: Path, tmp_path: Path) -> None:
+    base = _git(repo, "rev-list", "--max-parents=0", "HEAD")
+    _split_branches(repo, base)
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    # The real `gh` must stay out of reach whatever happens below.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+
+    def run(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(debug_binary()), "-C", str(repo), *args],
+            env={**os.environ, "PATH": str(tools), "FAKE_GH": str(tmp_path)},
+            input=stdin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    issue = ("issue", "create", "--symbol", "core.py::public_api")
+    preview = run(*issue, "--title", "Broken", "--label", "bug")
+    assert preview.returncode == 0, preview.stderr
+    assert preview.stdout.startswith(
+        "Dry run: would create this issue in github.com/acme/widgets"
+    )
+    assert "Labels: bug" in preview.stdout
+    assert "--apply" in preview.stderr
+
+    as_json = run("pr", "create", "--body-file", "-", "--format", "json", stdin="Mine.")
+    assert as_json.returncode == 0, as_json.stderr
+    report = json.loads(as_json.stdout)
+    assert report["schema_version"] == 1
+    assert (report["base"], report["head"]) == ("main", "feature")
+    assert report["body"].startswith("Mine.\n\n# PR Brief")
+    assert "`main`" in report["body"] and "refs/heads" not in report["body"]
+    assert any("git push" in warning for warning in report["warnings"])
+
+    for args, text in (
+        (("--body", "a", "--body-file", "b"), "not both"),
+        (("--trace", "-", "--body-file", "-"), "stdin"),
+        (("--draft",), "No such option"),
+        (("--format", "md"), "--format"),
+    ):
+        wrong = run(*issue, *args)
+        assert wrong.returncode == 2 and text in wrong.stderr, wrong.stderr
+
+    refused = run(*issue, "--apply")
+    assert refused.returncode == 1
+    assert "GitHubWriteDisabled" in refused.stderr
+
+    _write(repo / ".coderadar.toml", "[github]\nallow_create = true\n")
+    unpushed = run("pr", "create", "--apply")
+    assert unpushed.returncode == 1 and "BranchNotPushed" in unpushed.stderr
+    missing = run(*issue, "--apply")
+    assert missing.returncode == 1 and "GitHubUnavailable" in missing.stderr
+
+    if os.name == "nt":
+        return  # A script cannot stand in for `gh.exe`.
+    fake = tools / "gh"
+    _write(
+        fake,
+        "#!/bin/sh\n"
+        'echo "$@" >> "$FAKE_GH/calls"\n'
+        'if [ "$2" = list ]; then echo "[]"; exit 0; fi\n'
+        '/bin/cat > "$FAKE_GH/body"\n'
+        "echo https://github.com/acme/widgets/pull/7\n",
+    )
+    fake.chmod(0o755)
+    _git(repo, "update-ref", "refs/remotes/origin/feature", "refs/heads/feature")
+    filed = run("pr", "create", "--draft", "--title", "Mine", "--apply")
+    assert filed.returncode == 0, filed.stderr
+    assert filed.stdout.strip() == (
+        "Created draft pull request: https://github.com/acme/widgets/pull/7"
+    )
+    assert (tmp_path / "calls").read_text().strip() == (
+        "pr create --repo github.com/acme/widgets --title Mine --body-file - "
+        "--base main --head feature --draft"
+    )
+    assert "# PR Brief" in (tmp_path / "body").read_text(encoding="utf-8")
+    assert run(*issue, "--apply").returncode == 0
+    assert "issue create" in (tmp_path / "calls").read_text().splitlines()[-1]
+
+
 def test_rust_mcp_workflow_tools(repo: Path) -> None:
     from mcp_conformance import Client
 
     binary = debug_binary()
     base = _git(repo, "rev-list", "--max-parents=0", "HEAD")
+    _split_branches(repo, base)
     client = Client(binary, repo)
     try:
         init = client.call(
@@ -578,7 +668,16 @@ def test_rust_mcp_workflow_tools(repo: Path) -> None:
             "coderadar_pr_brief",
             "coderadar_pr_check",
             "coderadar_issue_draft",
+            "coderadar_pr_create",
+            "coderadar_issue_create",
         } <= names
+        hints = {
+            tool["name"]: tool.get("annotations") for tool in listed["result"]["tools"]
+        }
+        for name in ("coderadar_pr_create", "coderadar_issue_create"):
+            assert hints[name]["readOnlyHint"] is False
+            assert hints[name]["idempotentHint"] is False
+            assert hints[name]["openWorldHint"] is True
 
         def call(name: str, arguments: dict) -> dict:
             reply = client.call(
@@ -617,6 +716,22 @@ def test_rust_mcp_workflow_tools(repo: Path) -> None:
         assert draft["targets"][0]["entity_id"] == "core.py::public_api"
         assert len(draft["ownership"]) == 1
         assert draft["call_graph"]["max_depth"] == 1
+
+        # Both filing tools default to a dry run and stay offline.
+        for name, arguments in (
+            ("coderadar_pr_create", {"head": "feature", "base": "main"}),
+            ("coderadar_issue_create", {"symbols": ["core.py::public_api"]}),
+        ):
+            arguments |= {"repo": "acme/widgets", "project_path": str(repo)}
+            filing = call(name, arguments)
+            assert filing["dry_run"] is True and filing["created"] is False
+            assert filing["repo"] == "github.com/acme/widgets"
+            refused = client.call(
+                "tools/call",
+                {"name": name, "arguments": arguments | {"dry_run": False}},
+            )["result"]
+            assert refused.get("isError") is True
+            assert "GitHubWriteDisabled" in refused["content"][0]["text"]
 
         bad = client.call(
             "tools/call",

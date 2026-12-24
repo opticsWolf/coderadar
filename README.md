@@ -26,7 +26,7 @@ that foundation with capabilities CodeGraph doesn't have:
 | **Mutate code** | ❌ Read-only | ✅ AST-aware body replacement, indent preservation, WriteGuard safety |
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
 | **History & Git management** | ❌ | ✅ 100% pure-`gix` Git in Rust: history/bytes (`as-of`, `changes-between`, `history`), blame/diff/branches, marks, shadow checkpoints, stashes, safe history/recovery writes and opt-in local writes |
-| **PR & issue intelligence** | ❌ | ✅ Offline, forge-agnostic semantic PR briefs, pre-PR policy gates, symbol/stack-trace issue drafts and findings-to-issue export (`gh`/`glab` piping) |
+| **PR & issue intelligence** | ❌ | ✅ Offline, forge-agnostic semantic PR briefs, pre-PR policy gates, symbol/stack-trace issue drafts and findings-to-issue export (`gh`/`glab` piping, opt-in GitHub filing) |
 | **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.20 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
 | **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
 | **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
@@ -103,7 +103,7 @@ committed bytes come from `.git` through `gix`.
 |--------|-------|
 | **Languages indexed** | 41 (12 Tier 1, 29 Tier 2, 330+ Tier 3) |
 | **Operations** | 33 shared operations with one name on every surface: MCP `coderadar_<op>`, CLI `coderadar <op>`, Python `CodeGraph.<op>()` (project switching is `coderadar_set_project` on MCP and `-C/--project` on the CLI) |
-| **Surfaces** | Rust library `Project` API · CLI · MCP 83 tools (33 shared + 50 Rust-only helpers) · Python shim `coderadar` |
+| **Surfaces** | Rust library `Project` API · CLI · MCP 85 tools (33 shared + 52 Rust-only helpers) · Python shim `coderadar` |
 | **Query surface** | Pest structural queries + in-memory lexical search + embedding similarity/hybrid search |
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
@@ -149,6 +149,7 @@ coderadar pr brief --base origin/main --format md | gh pr create --fill-first --
 coderadar pr check --base origin/main --strict
 coderadar issue draft --at src/auth.py:42 --format md | gh issue create --title "Bad token check" --body-file -
 coderadar issue from-diff --base origin/main --format json
+coderadar pr create --title "Rework auth"        # GitHub dry run; --apply files it
 
 # Annotations, comments and open items (requires live OKFgraph owner)
 coderadar annotate "src/auth.py::validate_user" "- [ ] validate email domain"
@@ -304,8 +305,9 @@ described above.
 Issue & PR Intelligence is **offline-first and forge-agnostic**: CodeRadar
 reads `.git` through pure `gix` and the code graph, never embeds GitHub/GitLab
 tokens or network clients, and emits deterministic `schema_version = 1` JSON
-plus Markdown for `gh`/`glab` or agent tools. Every capability is available
-across typed Rust `Project`, CLI, MCP and Python:
+plus Markdown for `gh`/`glab` or agent tools. These capabilities are available
+across typed Rust `Project`, CLI, MCP and Python; filing on GitHub is a
+separate opt-in step, [below](#filing-on-github):
 
 | Capability | CLI | MCP | Python |
 | :--- | :--- | :--- | :--- |
@@ -353,7 +355,39 @@ forbid_new_cycles = true
 mode = "warn"   # "fail" gates CI without --strict
 ```
 
-Zero-friction forge piping (posting stays outside CodeRadar):
+### Filing on GitHub
+
+`coderadar issue create` and `coderadar pr create` post the draft or brief for
+you. They run the [GitHub CLI](https://cli.github.com) (`gh auth login` once),
+so CodeRadar holds no token. Filing is off until the project opts in:
+
+```toml
+[github]
+allow_create = true
+# repo = "owner/name"   # default: the Git remote; host/owner/name for Enterprise
+```
+
+```bash
+coderadar issue create --at src/lsp.rs:214 --title "LSP timeout"   # dry run
+coderadar issue create --at src/lsp.rs:214 --title "LSP timeout" --label bug --apply
+git push -u origin my-branch
+coderadar pr create --title "Fix LSP timeout" --body-file notes.md --draft --apply
+```
+
+- Without `--apply` nothing is sent: the command prints the title, body and
+  target. MCP (`coderadar_issue_create`, `coderadar_pr_create`) and Rust
+  (`Project::issue_create`, `Project::pr_create`) likewise default to
+  `dry_run = true`. Python scripts can pipe the `ops.*_markdown` output to `gh`.
+- `--body` / `--body-file` is your own text, placed above the generated part.
+- `pr create` never pushes. A branch that is missing on the remote, or differs
+  from its last fetched or pushed state, is refused with `BranchNotPushed:`.
+- `issue create` refuses with `AlreadyExists:` when an open issue has the same
+  title, unless `--allow-duplicate` is given.
+- `@names` in generated text do not notify anyone; those in your text do.
+
+### Piping to other tools
+
+The Markdown also pipes into any forge CLI, with no opt-in needed:
 
 ```bash
 # PR body from the semantic brief
@@ -481,15 +515,17 @@ The server key is yours: `"cr"` works identically and keeps client configs
 short. Tool names keep the full `coderadar_` prefix either way — the key names
 the server, the prefix names the tools.
 
-The Rust MCP server exposes 83 tools: the 33 shared `coderadar_*` tools plus
-50 Rust-only helpers:
+The Rust MCP server exposes 85 tools: the 33 shared `coderadar_*` tools plus
+52 Rust-only helpers:
 
 - Existing helpers: `blob_get`, `stale_files`, `read_source`, `history_of`,
   `branches`, `context`, `lsp_status`, `lsp_definition`, `lsp_override`,
   `cycles`, `coupling`.
 - Workflow extras: `coderadar_pr_brief`, `coderadar_pr_check`,
   `coderadar_issue_draft` (offline PR brief, policy gate, and anchored issue
-  draft; findings-to-issue export is the CLI/Python `issue from-diff`).
+  draft; findings-to-issue export is the CLI/Python `issue from-diff`), and
+  `coderadar_pr_create` / `coderadar_issue_create` (GitHub filing through
+  `gh`; dry run by default, real filing needs `[github].allow_create`).
 - Git extras: `coderadar_git_head`, `coderadar_git_status`,
   `coderadar_git_is_clean`, `coderadar_git_blame`, `coderadar_git_diff`,
   `coderadar_git_branches`, `coderadar_git_tags`, `coderadar_git_tag_create`,
@@ -778,6 +814,11 @@ exclude = ["**/__pycache__/**", "**/.venv/**"]
 [git]
 # Pure-gix writes are opt-in. Dry-run plans work with writes disabled.
 allow_write = false
+
+[github]
+# Filing issues and PRs through `gh` is opt-in. Dry runs always work.
+allow_create = false
+# repo = "owner/name"       # default: the Git remote
 
 [embedding]
 # CodeRadar's explicit pins for its own OKFgraph DB. Mismatched spaces are

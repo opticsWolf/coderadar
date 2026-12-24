@@ -6,6 +6,15 @@ in `docs/` (v1 frozen, consolidated trio authoritative).
 
 ## Unreleased
 
+- **File issues and pull requests on GitHub.** `coderadar issue create` and
+  `coderadar pr create` (MCP `coderadar_issue_create` / `coderadar_pr_create`,
+  Rust `Project::issue_create` / `pr_create`) post an issue draft or PR brief
+  through the user's `gh` CLI; CodeRadar still holds no token and has no
+  GitHub client. Off by default: the project opts in with
+  `[github] allow_create = true`, and every call is a dry run unless it passes
+  `--apply` / `dry_run=false`. Branches are never pushed, an unpushed branch
+  is refused, an issue whose title is already open is not filed twice, and
+  `@names` in generated text do not notify anyone. MCP serves 85 tools.
 - **Projects keep their own settings.** `Project`'s PR brief, PR check, issue
   draft, findings export and Git status/write methods read the process-wide
   configuration, which belongs to whichever project was opened last. A strict

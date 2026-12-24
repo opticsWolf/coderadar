@@ -3,7 +3,9 @@
 CodeRadar's Issue & PR Intelligence is **offline and forge-agnostic**. The
 commands below read the local Git repository through pure `gix` and the code
 graph; they never call GitHub/GitLab APIs and never need tokens. Posting to a
-forge stays a thin outer shell step using `gh` or `glab`.
+forge stays a thin outer shell step using `gh` or `glab`. (`coderadar pr create`
+and `issue create` can file on GitHub from a workstation; see the README. In CI
+the separate step keeps write tokens away from code under review.)
 
 For a useful diff, check out enough history that the merge-base with the target
 branch exists (`fetch-depth: 0` in GitHub Actions). `pr brief` and `pr check`
