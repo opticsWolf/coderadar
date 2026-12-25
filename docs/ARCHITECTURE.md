@@ -356,6 +356,10 @@ the request:
   left out of the config fingerprint, so toggling it keeps the cache.
 - Text goes to `gh` as arguments and stdin, never through a shell. The target
   repository is always passed with its host.
+- Each `gh` call is stopped after `[github].timeout_secs`. Rust callers can also
+  cancel one (`core_indexer::workflow::create_issue_cancellable` /
+  `create_pr_cancellable`). If `gh` was creating the issue or pull request when
+  it was stopped, the error is `FilingUnconfirmed`, because GitHub may have it.
 - `pr create` compares the branch with its remote-tracking ref and refuses an
   unpushed one; it never pushes. `issue create` looks for an open issue with
   the same title first.
@@ -525,6 +529,8 @@ never returns present-tense data for a failed historical lookup.
 | `BranchNotPushed` | `pr create` for a branch that is not on the remote, or differs from it |
 | `AlreadyExists` | `issue create` found an open issue with the same title |
 | `GitHubUnavailable` / `GitHubError` | `gh` is missing or could not start / `gh` refused the request (its message follows) |
+| `GitHubTimeout` / `Cancelled` | `gh` was stopped at `[github].timeout_secs` / by the caller, before anything was posted |
+| `FilingUnconfirmed` | `gh` was stopped while it created the issue or pull request: GitHub may have it, so check before trying again |
 | `DirtyWorktree` | clean-worktree operation (`switch`/`merge`/history/stash apply) saw modified/untracked files |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths (rebase names the offending commit); ODB/index/worktree/HEAD untouched |
 | `ProtectedRef` | refusing to delete the checked-out/unmerged branch, overwrite an existing tag/mark/checkpoint, or clean nested repositories/metadata |
@@ -601,7 +607,8 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   dry-run plans and all reads work while disabled.
 - `[github]` — `allow_create` (default `false`): opts into filing issues and
   pull requests through `gh`; `repo` (default: the Git remote) names the target
-  as `owner/name` or `host/owner/name`.
+  as `owner/name` or `host/owner/name`; `timeout_secs` (default `60`, `0` for
+  no limit) stops a `gh` call that takes longer.
 - `[pr.check]` — offline pre-PR policy gate: `max_new_unresolved` (default
   `0`), `allow_public_breaks` (`false`), `blast_radius_warn_threshold`
   (`5.0`; `0` disables), `forbid_new_cycles` (`true`), `mode`

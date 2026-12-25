@@ -4,6 +4,16 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## Unreleased
+
+- **Filing on GitHub no longer waits forever.** Each `gh` call behind
+  `issue create` and `pr create` is stopped after `[github] timeout_secs`
+  (default `60`, `0` for no limit). Rust callers can cancel one with
+  `core_indexer::workflow::create_issue_cancellable` and
+  `create_pr_cancellable`. New errors: `GitHubTimeout` and `Cancelled` mean
+  nothing was posted; `FilingUnconfirmed` means `gh` was stopped while it was
+  posting, so check GitHub before trying again. Fixes #7.
+
 ## 0.20.2 (2026-12-24) — Per-project settings and opt-in GitHub filing
 
 Fixes #3 and #5. No JSON schema changes (`schema_version` remains `1`).

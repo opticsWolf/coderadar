@@ -254,6 +254,7 @@ allow_write = false                 # opt in to real pure-gix writes; dry-runs a
 [github]
 allow_create = false                # opt in to filing issues/PRs through gh; dry runs always work
 # repo = "owner/name"               # default: the Git remote
+timeout_secs = 60                   # stop a gh call after this long; 0 = no limit
 
 [mutation]
 default_dry_run = true
@@ -279,6 +280,8 @@ could not use — a silent setting is a bug, report it.
 | `GitWriteDisabled` | real Git write attempted while `[git] allow_write = false` — use `--dry-run` or set `allow_write = true` |
 | `GitHubWriteDisabled` | `--apply` while `[github] allow_create = false` — drop `--apply` for a dry run or opt in |
 | `GitHubUnavailable` | `gh` was not found → install it from https://cli.github.com and run `gh auth login` |
+| `GitHubTimeout` | `gh` took longer than `[github] timeout_secs`; nothing was posted → check the connection, or raise the limit |
+| `FilingUnconfirmed` | `gh` was stopped while creating the issue or PR → look on GitHub before trying again |
 | `BranchNotPushed` | `pr create` never pushes → `git push -u origin BRANCH` first |
 | `DirtyWorktree` | `git switch` / history / stash operations refused because tracked or untracked changes exist |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths; ODB/index/worktree/HEAD untouched |
