@@ -1,6 +1,6 @@
 # CodeRadar Quick Reference
 
-> v0.20.2 · Full design: `ARCHITECTURE.md` · Agent skills:
+> v0.20.3 · Full design: `ARCHITECTURE.md` · Agent skills:
 > `coderadar/skills/coderadar-{mcp,cli}/SKILL.md` (bundled; install with
 > `coderadar skills install`) · Query language:
 > `coderadar docs query-language` (generated — read it, don't guess fields).
@@ -291,7 +291,7 @@ could not use — a silent setting is a bug, report it.
 ## Version notes
 
 +0.0.1 per feature (`pyproject` + workspace `Cargo.toml`, one bump commit).
-Specs, tests, dep patches: no bump. Current: **0.20.2**. OKFgraph bridge target:
+Specs, tests, dep patches: no bump. Current: **0.20.3**. OKFgraph bridge target:
 **0.20.0** (schema v12). Embedding runtime: `embroider 0.17.1` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.
@@ -306,6 +306,12 @@ revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 85 MCP tools =
 deterministic `schema_version = 1` JSON and Markdown; see `docs/CI.md` for the
 GitHub Actions gate + sticky brief recipe. `pr create` and `issue create`
 file them on GitHub through `gh`, once `[github] allow_create` is on.
+
+0.20.3 bounds GitHub filing: each `gh` call stops after `[github] timeout_secs`
+(60s default, `0` disables), Rust callers can cancel through
+`create_issue_cancellable` / `create_pr_cancellable`, and errors distinguish
+nothing posted (`GitHubTimeout`, `Cancelled`) from possibly posted
+(`FilingUnconfirmed`). No schema changes.
 
 0.20.2 keeps each open `Project` handle on its own settings (`[pr.check]`,
 Git write/exclude policy and cache fingerprint, including after `set_project`)

@@ -24,7 +24,7 @@ import threading
 #: installed wheel/sdist reports its own version) and falls back to the
 #: release constant below, which MUST be kept in sync with pyproject.toml
 #: and Cargo.toml [workspace.package] on every bump.
-_FALLBACK_VERSION = "0.20.2"
+_FALLBACK_VERSION = "0.20.3"
 
 
 def _resolve_version() -> str:

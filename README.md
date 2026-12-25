@@ -1,4 +1,4 @@
-# CodeRadar v0.20.2
+# CodeRadar v0.20.3
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -37,7 +37,7 @@ that foundation with capabilities CodeGraph doesn't have:
 answers that **and** "what was it last week?" **and** "what would it look like
 if I changed X?" **and** "apply that change safely."
 
-## Library use (0.20.2)
+## Library use (0.20.3)
 
 `coderadar` can be linked as a plain Rust library without Python or ONNX
 Runtime: `Project::open(root, ProjectConfig::default())` returns a
@@ -365,6 +365,7 @@ so CodeRadar holds no token. Filing is off until the project opts in:
 [github]
 allow_create = true
 # repo = "owner/name"   # default: the Git remote; host/owner/name for Enterprise
+timeout_secs = 60       # stop a `gh` call after this long; 0 = no limit
 ```
 
 ```bash
@@ -384,6 +385,11 @@ coderadar pr create --title "Fix LSP timeout" --body-file notes.md --draft --app
 - `issue create` refuses with `AlreadyExists:` when an open issue has the same
   title, unless `--allow-duplicate` is given.
 - `@names` in generated text do not notify anyone; those in your text do.
+- Each `gh` call is stopped after `[github].timeout_secs` (default `60`; `0`
+  disables the limit). `GitHubTimeout:` and `Cancelled:` mean nothing was
+  posted; `FilingUnconfirmed:` means `gh` was stopped while creating the issue
+  or PR, so check GitHub before trying again. Rust callers can cancel a filing
+  through `create_issue_cancellable` / `create_pr_cancellable`.
 
 ### Piping to other tools
 

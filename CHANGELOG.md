@@ -4,15 +4,27 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
-## Unreleased
+## 0.20.3 (2026-12-25) — Bounded and cancellable GitHub filing
 
-- **Filing on GitHub no longer waits forever.** Each `gh` call behind
-  `issue create` and `pr create` is stopped after `[github] timeout_secs`
-  (default `60`, `0` for no limit). Rust callers can cancel one with
-  `core_indexer::workflow::create_issue_cancellable` and
-  `create_pr_cancellable`. New errors: `GitHubTimeout` and `Cancelled` mean
-  nothing was posted; `FilingUnconfirmed` means `gh` was stopped while it was
-  posting, so check GitHub before trying again. Fixes #7.
+Fixes #7. No JSON schema changes (`schema_version` remains `1`).
+
+- **Time limit on every `gh` call.** `[github] timeout_secs` stops a filing
+  call after 60 seconds by default (`0` disables the limit), covering CLI,
+  MCP, Python and Rust `Project` callers without API changes.
+- **Rust cancellation.** `core_indexer::workflow::create_issue_cancellable`
+  and `create_pr_cancellable` take a check consulted before and during each
+  `gh` call. Stopping `gh` also works when stdin is larger than a pipe buffer
+  or a child holds stdout/stderr open, because both are serviced on threads.
+- **Honest errors.** `GitHubTimeout:` and `Cancelled:` mean nothing was posted;
+  `FilingUnconfirmed:` means `gh` was stopped while creating the issue or pull
+  request, so GitHub may already have it. A `gh` that completes successfully
+  just as it is stopped counts as filed.
+- **Docs and verification.** README, architecture, quick reference, library
+  docs, changelog and bundled CLI/MCP skills document the timeout, cancel API
+  and error contract. Tests run real hanging, failing and 1 MB-echoing child
+  processes; `cargo fmt`, clippy, workspace tests, pure-gix tests, Python
+  suite, CLI parity, MCP conformance, import surface and cutover verification
+  pass.
 
 ## 0.20.2 (2026-12-24) — Per-project settings and opt-in GitHub filing
 
