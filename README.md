@@ -1,4 +1,4 @@
-# CodeRadar v0.20.3
+# CodeRadar v0.20.4
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -27,7 +27,7 @@ that foundation with capabilities CodeGraph doesn't have:
 | **Static analysis suite** | ❌ | ✅ Dead-code detection with confidence tiers, Type-1–3 clone detection with TED verification, scaffolding/secrets scan, CFG metrics, harmonic centrality |
 | **History & Git management** | ❌ | ✅ 100% pure-`gix` Git in Rust: history/bytes (`as-of`, `changes-between`, `history`), blame/diff/branches, marks, shadow checkpoints, stashes, safe history/recovery writes and opt-in local writes |
 | **PR & issue intelligence** | ❌ | ✅ Offline, forge-agnostic semantic PR briefs, pre-PR policy gates, symbol/stack-trace issue drafts and findings-to-issue export (`gh`/`glab` piping, opt-in GitHub filing) |
-| **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.20 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
+| **Durable annotations & provenance** | ❌ | ✅ OKFgraph 0.21 annotations/comments, open items, edit-event provenance chains, optional entity vectors |
 | **Rewrite safety** | ❌ | ✅ Dry-run mutation plans, stale-write rejection, verified rollback and recovery paths |
 | **Native embeddings** | ❌ | ✅ ONNX `embroider` runtime — `google/embeddinggemma-2`, 512d INT8 on CPU, no Python ML runtime |
 | **Zero runtime boot** | 1.4s Node.js startup | ✅ <50ms — standalone Rust binary |
@@ -37,7 +37,7 @@ that foundation with capabilities CodeGraph doesn't have:
 answers that **and** "what was it last week?" **and** "what would it look like
 if I changed X?" **and** "apply that change safely."
 
-## Library use (0.20.3)
+## Library use (0.20.4)
 
 `coderadar` can be linked as a plain Rust library without Python or ONNX
 Runtime: `Project::open(root, ProjectConfig::default())` returns a
@@ -80,10 +80,10 @@ core_indexer
   Cache:    disposable .coderadar/cache/graph.bin (postcard, BLAKE3 fingerprint)
   History:  .git via pure gix — trees/blobs/diffs/path history, reads,
             refs/coderadar/* marks/checkpoints, opt-in safe local writes
-  Embed:    embroider 0.17.1 + ort 2.0.0-rc.13, Gemma-2 512d INT8 CPU,
+  Embed:    embroider 0.17.2 + ort 2.0.0-rc.13, Gemma-2 512d INT8 CPU,
             or OpenAI-compatible HTTP /v1/embeddings
         │
-        │ okf-ops/1 HTTP via `okf serve` (OKFgraph 0.20.0, schema v12)
+        │ okf-ops/1 HTTP via `okf serve` (OKFgraph 0.21.5, schema v12)
         ▼
 OKFgraph: annotations/comments, open items, EditEvent provenance chains,
 Commit anchors, optional CodeEntity vectors (HNSW)
@@ -95,7 +95,7 @@ that is rebuilt when missing, corrupt, or stale. Durable user data
 (annotations, comments, provenance events, optional code-entity vectors) lives
 only in OKFgraph and is reached through a single-writer `okf serve` owner over
 HTTP; CodeRadar never opens `okfgraph.db` and never links OKFgraph's store
-features. The client crate is pinned to `okfgraph = "=0.20.0"` with
+features. The client crate is pinned to `okfgraph = "=0.21.5"` with
 `default-features = false, features = ["client-blocking"]`. Git history and
 committed bytes come from `.git` through `gix`.
 
@@ -108,7 +108,7 @@ committed bytes come from `.git` through `gix`.
 | **Frameworks** | Django, Flask, FastAPI, Go, Actix, Express, Spring Boot, Laravel, ASP.NET, Rails, NestJS, Vue Router, React Router |
 | **Hashing** | BLAKE3 domain-separated contract (`coderadar.file.v1`, `coderadar.cache.v1`, `coderadar.embed_body.v1`) |
 | **Embeddings** | `google/embeddinggemma-2`, 512d, INT8 CPU (FP16 CUDA when configured), preprocessing `pp2` |
-| **Durable store** | OKFgraph 0.20.0 (`okf serve`, HTTP `okf-ops/1`, schema v12) for annotations/comments/provenance/entity vectors |
+| **Durable store** | OKFgraph 0.21.5 (`okf serve`, HTTP `okf-ops/1`, schema v12) for annotations/comments/provenance/entity vectors |
 
 ## Quick Start
 
@@ -690,7 +690,7 @@ patterns to handler functions via `callers()` / `callees()`.
   before-history and unavailable-content cases; no history ledger is
   persisted outside Git.
 - **Annotations, comments and open items.** All annotation operations are
-  proxies over OKFgraph 0.20.0 `okf-ops/1` (`annotations_*`, `comments_*`,
+  proxies over OKFgraph 0.21.5 `okf-ops/1` (`annotations_*`, `comments_*`,
   `open_items`). The deterministic markdown lint/repair boundary stays in
   Rust. Without `[okfgraph] enabled = true` and a live `okf serve` owner they
   fail with `OKF_UNAVAILABLE` naming the remedy.
@@ -699,7 +699,7 @@ patterns to handler functions via `callers()` / `callees()`.
   using BLAKE3 `coderadar.file.v1` pre/post hashes, unified diffs, session ids,
   HEAD-aware `based_on`, and lazy `external_edit` detection. Chains verify via
   `provenance_verify_chain` and `provenance_agent_blame`.
-- **Embeddings and vectors.** `embroider 0.17.1` with `ort 2.0.0-rc.13` runs
+- **Embeddings and vectors.** `embroider 0.17.2` with `ort 2.0.0-rc.13` runs
   `google/embeddinggemma-2` at 512 dimensions, INT8 precision on CPU (FP16 on
   CUDA when explicitly configured), preprocessing `pp2`. Dedup keys use
   `{model}#pp2#{BLAKE3("coderadar.embed_body.v1", text)}`. The default
@@ -738,7 +738,7 @@ coderadar export-annotations --out annotations.json
 # (Optionally copy .coderadar/store/coderadar.db plus -wal/-shm sidecars
 #  yourself before upgrading; the new runtime never opens them.)
 
-# 2. In v0.18, with an OKFgraph 0.20.0 owner serving the project DB:
+# 2. In v0.18, with an OKFgraph 0.21.5 owner serving the project DB:
 coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db
 ```
 

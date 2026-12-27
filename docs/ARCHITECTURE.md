@@ -1,6 +1,6 @@
 # CodeRadar Architecture
 
-> **Living document.** Baseline: v0.20.3, OKFgraph 0.20.0
+> **Living document.** Baseline: v0.20.4, OKFgraph 0.21.5
 > (`okf-ops/1`, schema v12), Rust workspace `core_indexer` + `coderadar`.
 > Update with feature commits the way `CHANGELOG.md` is updated — a section
 > that describes behavior the code no longer has is a bug. Historical
@@ -35,7 +35,7 @@ Six ideas explain the design:
    caches are discarded and rebuilt from source.
 6. **OKFgraph owns durable knowledge.** Annotations, comments, open items,
    edit-event provenance and optional code-entity vectors live in an OKFgraph
-   0.20.0 database (schema v12) owned by one `okf serve` process. CodeRadar
+   0.21.5 database (schema v12) owned by one `okf serve` process. CodeRadar
    talks HTTP (`okf-ops/1`) only; it never opens or links the OKFgraph store.
 
 ---
@@ -61,7 +61,7 @@ Six ideas explain the design:
                                 │
       ┌─────────────────────────┼──────────────────────────────┐
       ▼                         ▼                              ▼
-  Working tree + Git      .coderadar/cache/               OKFgraph 0.20.0
+  Working tree + Git      .coderadar/cache/               OKFgraph 0.21.5
   via gix                 graph.bin (disposable)          `okf serve` owner
   history/bytes           + vectors.bin (optional local)  HTTP okf-ops/1
 ```
@@ -384,7 +384,7 @@ All digests are lowercase hex in JSON/keys. The contract vectors are pinned in
 
 ## 6. Embeddings and vectors
 
-- **Runtime:** `embroider = "=0.17.1"` + `ort = "=2.0.0-rc.13"` (ONNX), no
+- **Runtime:** `embroider = "=0.17.2"` + `ort = "=2.0.0-rc.13"` (ONNX), no
   Python ML runtime. Model `google/embeddinggemma-2`, dimension `512`, CPU
   precision `int8`, CUDA `fp16` when explicitly configured; preprocessing
   version `2` (`pp2`). `precision = "auto"`/`fp32` mismatches are refused.
@@ -411,11 +411,11 @@ All digests are lowercase hex in JSON/keys. The contract vectors are pinned in
 ## 7. OKFgraph bridge
 
 `core_indexer/src/okf/` wraps the `okfgraph` client crate (version pinned to
-0.20.0, `default-features = false`, feature `client-blocking` only — no store,
+0.21.5, `default-features = false`, feature `client-blocking` only — no store,
 database or embed features). It discovers a running `okf serve` owner from
 `[okfgraph]` (`db_path`/`url`, optional `token_file`) and sends `okf-ops/1`
 HTTP operations. CodeRadar never opens `okfgraph.db` and never modifies
-OKFgraph sources. OKFgraph 0.20.0 uses schema v12; CodeRadar uses its
+OKFgraph sources. OKFgraph 0.21.5 uses schema v12; CodeRadar uses its
 annotation, provenance and code-entity vector tables/ops, not the agent-session
 tables.
 

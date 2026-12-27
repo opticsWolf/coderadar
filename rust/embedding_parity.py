@@ -168,7 +168,7 @@ def record(out: Path) -> int:
                 "# Deterministic embedding contract for rust/golden/embedding_parity.json.",
                 "# Verify with: python rust/embedding_parity.py --check",
                 f"model={MODEL}",
-                "model_source=embroider 0.17.1 / ort 2.0.0-rc.13 (Gemma-2 text tower)",
+                "model_source=embroider 0.17.2 / ort 2.0.0-rc.13 (Gemma-2 text tower)",
                 f"dimension={DIMENSION}",
                 f"precision={PRECISION}",
                 f"device={DEVICE} (CUDA fp16 when explicitly configured)",

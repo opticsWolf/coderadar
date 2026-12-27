@@ -4,6 +4,27 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## 0.20.4 (2026-12-27) — OKFgraph 0.21.5 and embroider 0.17.2
+
+Dependency update (PR #9), no code changes. No JSON schema changes
+(`schema_version` remains `1`).
+
+- **OKFgraph 0.21.5 and embroider 0.17.2.** `core_indexer` now pins
+  `okfgraph = "=0.21.5"` (was `=0.20.0`) and `embroider = "=0.17.2"` (was
+  `=0.17.1`). OKFgraph 0.20.0 pinned `embroider =0.17.1` exactly, blocking
+  workspaces that need embroider 0.17.2 / OKFgraph 0.21.5 (including
+  `weave-plugins`). CodeRadar still uses OKFgraph with `client-blocking` only,
+  so it links no graph database or ONNX Runtime from OKFgraph.
+- **ONNX Runtime check.** `embroider 0.17.2` validates that ONNX Runtime is
+  present and at least 1.27 before loading for `embed` builds, returning an
+  error instead of a possible panic. Models, dimensions and vector spaces are
+  unchanged. `Cargo.lock` moves only `okfgraph`, `embroider` and `mordant`
+  (0.12.0 → 0.13.0).
+- **Docs and verification.** README, architecture, quick reference, install
+  and library docs record the new pins; `cargo fmt`, clippy, workspace tests,
+  pure-gix tests, Python suite, CLI parity, MCP conformance, import surface
+  and cutover verification pass.
+
 ## 0.20.3 (2026-12-25) — Bounded and cancellable GitHub filing
 
 Fixes #7. No JSON schema changes (`schema_version` remains `1`).

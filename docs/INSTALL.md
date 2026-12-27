@@ -14,7 +14,7 @@ differential harnesses and legacy tests; it is not part of a wheel.
 
 ```bash
 cargo install --path rust/coderadar          # debug-free release build
-coderadar --version                          # coderadar 0.20.3 (spec v3.6)
+coderadar --version                          # coderadar 0.20.4 (spec v3.6)
 cd /path/to/project
 coderadar init
 coderadar status --format json
@@ -43,7 +43,7 @@ Tagged releases attach standalone binaries (`coderadar-linux-x86_64`,
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-coderadar --version        # coderadar 0.20.3 (spec v3.6)
+coderadar --version        # coderadar 0.20.4 (spec v3.6)
 ```
 
 macOS artifacts are **experimental** and binary-only: the same crate's PyO3
@@ -61,7 +61,7 @@ supported macOS delivery.
 
 Notes:
 
-- **Embeddings use `embroider 0.17.1` + `ort 2.0.0-rc.13`.** CodeRadar
+- **Embeddings use `embroider 0.17.2` + `ort 2.0.0-rc.13`.** CodeRadar
   links the client-only OKFgraph crate and the local ONNX embedding stack.
   History is read through `gix` and the live graph cache uses `postcard`.
   The optional `--features core_indexer/dynamic-ort` build loads an external
@@ -102,7 +102,7 @@ field by field with `[embedding]` winning conflicts. `precision = "auto"` and
 ### Embedding contract check
 
 `rust/reference-env.txt` records the deterministic runtime contract
-(`embroider 0.17.1` / `ort 2.0.0-rc.13`, Gemma-2, `pp2`, BLAKE3 hashes).
+(`embroider 0.17.2` / `ort 2.0.0-rc.13`, Gemma-2, `pp2`, BLAKE3 hashes).
 Verification is explicit and dependency-free:
 
 ```bash
@@ -353,7 +353,7 @@ Environment knobs that matter during install:
 The bridge is **off by default** in the generated template; without
 `[okfgraph] enabled = true`, annotation/comment operations return an explicit
 `OKF_UNAVAILABLE` error naming the remedy. When enabled, CodeRadar talks to an
-OKFgraph 0.20.0 single-writer owner over `okf-ops/1` HTTP only (schema v12):
+OKFgraph 0.21.5 single-writer owner over `okf-ops/1` HTTP only (schema v12):
 it never opens
 or links `okfgraph.db`, and the dependency is built with
 `default-features = false, features = ["client-blocking"]` (no `store`,
@@ -423,7 +423,7 @@ coderadar export-annotations --out annotations.json
 cp .coderadar/store/coderadar.db coderadar.db.v0.16.backup
 ```
 
-Then, with OKFgraph 0.20.0 `okf serve` running for the project DB:
+Then, with OKFgraph 0.21.5 `okf serve` running for the project DB:
 
 ```bash
 coderadar migrate annotations --export annotations.json --okfgraph okfgraph.db
@@ -483,7 +483,7 @@ replace it, then verify the shell resolves the new command:
 ```bash
 uv tool uninstall coderadar-rs   # if the old PyPI CLI owned `coderadar`
 python rust/cutover.py --release --install-binary ~/.local/bin
-coderadar --version              # coderadar 0.20.3 (spec v3.6)
+coderadar --version              # coderadar 0.20.4 (spec v3.6)
 which coderadar                  # must be the new binary
 ```
 
