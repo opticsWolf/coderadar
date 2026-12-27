@@ -32,6 +32,7 @@ const MAX_OPEN_DOCUMENTS: usize = 64;
 struct OpenDocument {
     language_id: String,
     version: i64,
+    content_hash: String,
     last_used: u64,
 }
 
@@ -224,13 +225,22 @@ impl ManagedServer {
 
     /// Keep one document synchronized with full-text `didChange` updates.
     ///
-    /// Versions are monotonic per URI; the open-document map is an LRU capped
-    /// at `max_open_documents`, and eviction sends `textDocument/didClose`.
+    /// Versions are monotonic per URI; an unchanged document is not resent so
+    /// repeated lookups do not force the server to reparse it. The
+    /// open-document map is an LRU capped at `max_open_documents`, and eviction
+    /// sends `textDocument/didClose`.
     fn sync_document(&mut self, uri: &str, language_id: &str, text: &str) -> Result<(), String> {
         self.next_document_tick = self.next_document_tick.wrapping_add(1);
         let tick = self.next_document_tick;
+        let hash = content_hash(text);
         if let Some(document) = self.documents.get(uri) {
             if document.language_id == language_id {
+                if document.content_hash == hash {
+                    if let Some(document) = self.documents.get_mut(uri) {
+                        document.last_used = tick;
+                    }
+                    return Ok(());
+                }
                 let version = document.version + 1;
                 let last_version = document.version;
                 self.notify(
@@ -245,6 +255,7 @@ impl ManagedServer {
                     .get_mut(uri)
                     .expect("document remained open during didChange");
                 document.version = last_version + 1;
+                document.content_hash = hash;
                 document.last_used = tick;
                 return Ok(());
             }
@@ -288,6 +299,7 @@ impl ManagedServer {
             OpenDocument {
                 language_id: language_id.to_string(),
                 version: 1,
+                content_hash: hash,
                 last_used: tick,
             },
         );
@@ -3370,7 +3382,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_hit_skips_request_and_ttl_zero_rechecks_with_did_change() {
+    fn cache_hit_skips_request_and_ttl_zero_rechecks_without_redundant_did_change() {
         let fixture = FakeFixture::new("location");
         let pools = Pools::default();
         let cfg_hit = fixture.config(300, 60, 2000);
@@ -3424,12 +3436,54 @@ mod tests {
         let entries = wait_for_log(&fixture.log, "second definition", |entries| {
             methods(entries, "textDocument/definition").len() == 2
         });
+        assert!(
+            methods(&entries, "textDocument/didChange").is_empty(),
+            "an unchanged document must not be resent"
+        );
+    }
+
+    #[test]
+    fn changed_document_text_sends_did_change_with_new_version_and_content() {
+        let fixture = FakeFixture::new("location");
+        let pools = Pools::default();
+        let cfg = fixture.config(0, 60, 2000);
+        pools
+            .definition(
+                &cfg,
+                "python",
+                &fixture.workspace,
+                Path::new("main.py"),
+                0,
+                0,
+            )
+            .expect("first definition");
+        wait_for_log(&fixture.log, "first definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 1
+        });
+        std::fs::write(
+            fixture.workspace.join("main.py"),
+            "changed = 1\nprint(changed)\n",
+        )
+        .expect("change fixture");
+        pools
+            .definition(
+                &cfg,
+                "python",
+                &fixture.workspace,
+                Path::new("main.py"),
+                0,
+                0,
+            )
+            .expect("changed definition");
+        let entries = wait_for_log(&fixture.log, "changed definition", |entries| {
+            methods(entries, "textDocument/definition").len() == 2
+        });
         let did_change = methods(&entries, "textDocument/didChange");
         assert_eq!(did_change.len(), 1);
         assert_eq!(did_change[0]["params"]["textDocument"]["version"], 2);
         assert_eq!(
             did_change[0]["params"]["contentChanges"],
-            json!([{"text": "# café 🚀\nprint('hi')\n"}])
+            json!([{"text": "changed = 1\nprint(changed)\n"}])
         );
     }
 
@@ -3640,6 +3694,11 @@ mod tests {
         let pools = Pools::default();
         let cfg = fixture.config(0, 60, 2000);
         for line in 0..3 {
+            std::fs::write(
+                fixture.workspace.join("main.py"),
+                format!("print({line})\n"),
+            )
+            .expect("change main fixture");
             pools
                 .definition(
                     &cfg,

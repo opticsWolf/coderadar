@@ -4,6 +4,14 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## Unreleased
+
+- **LSP sync skips unchanged documents.** Repeated `lsp_definition` lookups
+  on the same file no longer send a redundant `textDocument/didChange`, so
+  servers such as clangd are not forced to reparse while their background
+  index is building. This stabilizes the Windows live LSP header-to-definition
+  check. No schema changes.
+
 ## 0.20.4 (2026-12-27) — OKFgraph 0.21.5 and embroider 0.17.2
 
 Dependency update (PR #9), no code changes. No JSON schema changes
