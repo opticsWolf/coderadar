@@ -1,6 +1,6 @@
 # CodeRadar Architecture
 
-> **Living document.** Baseline: v0.20.4, OKFgraph 0.21.5
+> **Living document.** Baseline: v0.20.5, OKFgraph 0.21.5
 > (`okf-ops/1`, schema v12), Rust workspace `core_indexer` + `coderadar`.
 > Update with feature commits the way `CHANGELOG.md` is updated — a section
 > that describes behavior the code no longer has is a bug. Historical
@@ -624,7 +624,9 @@ init` writes a disabled template. `reindex` reports keys it could not use.
   `[excludes]`, `[mutation]`, `[watch]`, `[query]`, `[retention]` — retained
   configuration sections as described in `docs/INSTALL.md`. `[resolution.lsp]`
   is read by the optional LSP override pass and its status/doctor/definition
-  helpers; its declarative `plugins` table (plus `lsp.d/*.toml` sidecars) feeds
+  helpers; an open document is only resent with `textDocument/didChange` when
+  its text changed, so repeated lookups do not force reparses; its declarative
+  `plugins` table (plus `lsp.d/*.toml` sidecars) feeds
   one registry shared with built-in server specs, including OS-keyed
   `install_hint`, per-plugin `timeout_ms` and workspace-root/cache command
   placeholders. `retention` archive actions

@@ -4,13 +4,20 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
-## Unreleased
+## 0.20.5 (2026-12-27) — LSP document sync skips unchanged text
+
+No JSON schema changes (`schema_version` remains `1`).
 
 - **LSP sync skips unchanged documents.** Repeated `lsp_definition` lookups
   on the same file no longer send a redundant `textDocument/didChange`, so
   servers such as clangd are not forced to reparse while their background
-  index is building. This stabilizes the Windows live LSP header-to-definition
-  check. No schema changes.
+  index is building. A `didChange` is still sent, with a monotonic version and
+  the new full text, whenever the file content actually changes. This
+  stabilizes Windows live LSP header-to-definition resolution.
+- **Docs and verification.** README, architecture, quick reference, install
+  and library docs describe the sync behavior. `cargo fmt`, clippy, workspace
+  tests, pure-gix tests, live LSP fixtures on Windows and Linux, and CI on
+  `main` pass.
 
 ## 0.20.4 (2026-12-27) — OKFgraph 0.21.5 and embroider 0.17.2
 

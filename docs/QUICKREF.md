@@ -1,6 +1,6 @@
 # CodeRadar Quick Reference
 
-> v0.20.4 · Full design: `ARCHITECTURE.md` · Agent skills:
+> v0.20.5 · Full design: `ARCHITECTURE.md` · Agent skills:
 > `coderadar/skills/coderadar-{mcp,cli}/SKILL.md` (bundled; install with
 > `coderadar skills install`) · Query language:
 > `coderadar docs query-language` (generated — read it, don't guess fields).
@@ -206,7 +206,9 @@ CMake/Meson hint. `coderadar lsp doctor` also probes versions. `lsp definition`
 and `lsp override` accept config keys, aliases (`py`, `rs`, `ts`, `tsx`, `js`,
 `jsx`, `c++`, `cxx`) or infer the language from the file extension when the
 language is blank; override rows use the row's `file` extension when
-`language` is omitted. Built-in server defaults cover Python, TypeScript/JS,
+`language` is omitted. An open document is only sent a
+`textDocument/didChange` when its text actually changes, so repeated lookups
+do not force the server to reparse while it indexes. Built-in server defaults cover Python, TypeScript/JS,
 Rust, Go, C and C++; see `INSTALL.md` for prerequisites and verified versions.
 Extra languages are declarative TOML plugins under
 `[resolution.lsp.plugins.<id>]` or `lsp.d/<id>.toml` (command, extensions,
@@ -291,7 +293,7 @@ could not use — a silent setting is a bug, report it.
 ## Version notes
 
 +0.0.1 per feature (`pyproject` + workspace `Cargo.toml`, one bump commit).
-Specs, tests, dep patches: no bump. Current: **0.20.4**. OKFgraph bridge target:
+Specs, tests, dep patches: no bump. Current: **0.20.5**. OKFgraph bridge target:
 **0.21.5** (schema v12). Embedding runtime: `embroider 0.17.2` +
 `ort 2.0.0-rc.13`. Git backend: `gix`. Cache codec: `postcard` + BLAKE3
 fingerprint. `../CHANGELOG.md` is the per-version record.
@@ -306,6 +308,12 @@ revert, linear rebase, reset-soft/hard, clean, stash lifecycle; 85 MCP tools =
 deterministic `schema_version = 1` JSON and Markdown; see `docs/CI.md` for the
 GitHub Actions gate + sticky brief recipe. `pr create` and `issue create`
 file them on GitHub through `gh`, once `[github] allow_create` is on.
+
+0.20.5 skips redundant `textDocument/didChange` messages for unchanged
+documents in the LSP client (including `lsp definition` and override lookups).
+Repeated lookups no longer force servers such as clangd to reparse while
+their background index is building, stabilizing Windows header-to-definition
+resolution. No schema changes.
 
 0.20.4 moves to OKFgraph 0.21.5 and embroider 0.17.2 (dependency update,
 no code changes): OKFgraph 0.20.0 pinned embroider 0.17.1 exactly, blocking

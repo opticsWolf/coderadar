@@ -2,7 +2,7 @@
 imported the original module."""
 
 #: Product version, matching the binary's `--version`.
-__version__ = "0.20.4"
+__version__ = "0.20.5"
 
 from . import _native
 

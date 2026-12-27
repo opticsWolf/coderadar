@@ -1,4 +1,4 @@
-# CodeRadar v0.20.4
+# CodeRadar v0.20.5
 
 [![CI](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/coderadar/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/coderadar-rs?label=pypi)](https://pypi.org/project/coderadar-rs/)
@@ -37,7 +37,7 @@ that foundation with capabilities CodeGraph doesn't have:
 answers that **and** "what was it last week?" **and** "what would it look like
 if I changed X?" **and** "apply that change safely."
 
-## Library use (0.20.4)
+## Library use (0.20.5)
 
 `coderadar` can be linked as a plain Rust library without Python or ONNX
 Runtime: `Project::open(root, ProjectConfig::default())` returns a
@@ -865,7 +865,10 @@ min_confidence = 0.3
 `[resolution.signature]` and `[query]` are accepted and stored but not yet read
 on any live path. `[resolution.lsp]` configures the optional LSP override pass
 and its helpers; it is deliberately absent from the starter file. Built-in
-server defaults cover Python, TypeScript/JS, Rust, Go, C and C++.
+server defaults cover Python, TypeScript/JS, Rust, Go, C and C++. Repeated
+definition lookups reuse the open document and only send
+`textDocument/didChange` when the file text actually changed, so servers such
+as clangd are not forced to reparse while their background index is building.
 
 ## License
 
