@@ -1093,12 +1093,13 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "embroider"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18acd9b6291d10380f04c92ffc2be252989cdc7e83f1227149249b394c1e8e8f"
+checksum = "f5b08a7abe0b64514e1f3977a1d6ada4682877b273c2792e267213001b205d43"
 dependencies = [
  "anyhow",
  "hf-hub",
+ "libloading 0.9.0",
  "ndarray",
  "ort",
  "serde",
@@ -3345,9 +3346,9 @@ dependencies = [
 
 [[package]]
 name = "mordant"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c32f10d0f7fefbbc27db0d54441eb7937aad599e6a9de860b0344707485e65"
+checksum = "f1548404d2dd469fad0c1f54c85b8afb08f73a8899aac8bfb6ed853063a60e28"
 dependencies = [
  "bitflags 2.13.1",
  "emojis",
@@ -3586,9 +3587,9 @@ dependencies = [
 
 [[package]]
 name = "okfgraph"
-version = "0.20.0"
+version = "0.21.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59e1403b5bd12465b84c54c6eb8518024b996d098496f4a30755570cc043f5cc"
+checksum = "479de25ac6d417e38f1d9e1da9cb680780da7bdd0894b706de587d7426b6e0d2"
 dependencies = [
  "base64 0.22.1",
  "blake3",

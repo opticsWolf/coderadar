@@ -42,9 +42,9 @@ serde_json = "1.0"
 toml = "0.8"
 
 regex = "1"
-# ONNX embeddings (Gemma-2 text tower) via embroider 0.17.1. Its exact
+# ONNX embeddings (Gemma-2 text tower) via embroider 0.17.2. Its exact
 # `ort = =2.0.0-rc.13` pin is aligned below; no PyTorch/fastembed stack.
-embroider = { version = "=0.17.1", default-features = false, features = ["runtime"], optional = true }
+embroider = { version = "=0.17.2", default-features = false, features = ["runtime"], optional = true }
 # Unit E1: opt-in dynamic loading of an external ONNX Runtime build (the
 # release path that has to match the Python wheel's runtime exactly).
 ort = { version = "=2.0.0-rc.13", default-features = false, optional = true }
@@ -57,7 +57,7 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v7"] }
 # OKFgraph client only: client-blocking never enables store/lbug/embed, so
 # CodeRadar links no graph database or ONNX runtime from OKFgraph.
-okfgraph = { version = "=0.20.0", default-features = false, features = ["client-blocking"] }
+okfgraph = { version = "=0.21.5", default-features = false, features = ["client-blocking"] }
 # HTTP embedding lane (OpenAI-compatible /v1/embeddings): always
 # available so a process can embed without the `embed` feature/ORT.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
