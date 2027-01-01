@@ -95,7 +95,8 @@ Git reads and writes are also typed `Project` methods (all 100% pure `gix`):
   `git_tags`/`git_tag_create`/`git_tag_delete`,
   `git_marks`/`git_mark_create`/`git_mark_resolve`/`git_mark_delete`,
   `git_checkpoints`/`git_checkpoint_create`/`git_checkpoint_delete`/`git_checkpoint_prune`/`git_checkpoint_restore`,
-  `git_commit`, `git_switch` (strict by default, optional `keep_dirty`),
+  `git_commit`, `git_switch` (strict by default, optional `keep_dirty`,
+  `create` and `start_point`),
   `git_merge`, `git_reset_soft`, `git_reset_hard`, `git_clean`,
   `git_cherry_pick`, `git_revert`, `git_rebase` (with optional `flatten`),
   `git_stashes`/`git_stash_push`/`git_stash_apply`/`git_stash_pop`/`git_stash_drop`.
@@ -104,11 +105,19 @@ Writes honor `[git].allow_write` (default `false`) from the `.coderadar.toml` or
 `config_file` this handle was opened with. Every write parameter
 struct has `dry_run: bool`; plans work while writes are disabled, and refusals
 start with `GitWriteDisabled:`, `DirtyWorktree:`, `MergeConflict:`,
-`ProtectedRef:` or `InvalidRequest:`. Moving `HEAD` records a
-`refs/coderadar/backup/<millis>` safety ref; checkpoints are shadow commits under
+`MergeInProgress:`, `RebaseInProgress:`, `CherryPickInProgress:`,
+`RevertInProgress:`, `ProtectedRef:` or `InvalidRequest:`. `git_switch` moves
+`HEAD` only for equal trees (leaving files, timestamps and the index file
+alone), otherwise touches only paths that differ and their index entries,
+preserves staged changes elsewhere with `keep_dirty`, and writes no backup ref.
+Other HEAD-moving writes record a `refs/coderadar/backup/<millis>` safety ref
+and keep the newest 50. Checkpoints are shadow commits under
 `refs/coderadar/checkpoints/<id>` and marks are refs under
 `refs/coderadar/marks/<name>`, so neither is visible to ordinary `git branch`
-or `git tag`. `git_checkpoint_restore` auto-creates a recovery checkpoint,
+or `git tag`. Branch names starting with `-` are refused, a branch checked out
+in another worktree is refused with `ProtectedRef:` naming that worktree's
+folder, and unfinished merge/rebase/cherry-pick/revert states are refused by
+writes that would disturb them. `git_checkpoint_restore` auto-creates a recovery checkpoint,
 restores worktree and index without moving `HEAD`, and returns that recovery
 ref. `git_reset_hard` also creates a mandatory pre-reset checkpoint including
 tracked ignored files. Stashes live under `refs/coderadar/stashes/<id>` with

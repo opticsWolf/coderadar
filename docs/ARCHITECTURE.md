@@ -257,12 +257,14 @@ Writes and safety:
 - **Opt-in gate.** `[git].allow_write` defaults to `false`. Every write accepts
   `dry_run`; dry-run plans work while writes are disabled, while real writes
   return `GitWriteDisabled:`. Structured refusals are `GitWriteDisabled:`,
-  `DirtyWorktree:`, `MergeConflict:`, `ProtectedRef:`, `InvalidRequest:`;
-  `_core` maps the structured prefixes to `ValueError` and other failures to
-  `RuntimeError`.
+  `DirtyWorktree:`, `MergeConflict:`, `MergeInProgress:`, `RebaseInProgress:`,
+  `CherryPickInProgress:`, `RevertInProgress:`, `ProtectedRef:`,
+  `InvalidRequest:`; `_core` maps the structured prefixes to `ValueError` and
+  other failures to `RuntimeError`.
 - **Refs and objects (zero worktree risk):** `gix::init` repo bootstrap;
-  branch CRUD on `refs/heads/*` (checked-out branch and unmerged branches are
-  protected unless forced); tag CRUD on `refs/tags/*` (lightweight or
+  branch CRUD on `refs/heads/*` (checked-out branch, branches checked out in
+  another worktree and unmerged branches are protected unless forced; branch
+  names starting with `-` are refused); tag CRUD on `refs/tags/*` (lightweight or
   annotated); marks under `refs/coderadar/marks/<name>` with optional message
   metadata in `.coderadar/git_marks.json`; shadow checkpoints under
   `refs/coderadar/checkpoints/<id>` (default `cp-<millis>`) that snapshot the
@@ -273,21 +275,30 @@ Writes and safety:
 - **Guarded mutations:** `commit` builds a tree from explicit paths or the
   current index and advances HEAD; `switch` is strict on dirty worktrees by
   default and `keep_dirty` preserves non-overlapping edits plus index state
-  (refusing overlaps); `merge` handles up-to-date, fast-forward and clean
-  in-memory three-way merges; `reset --soft` moves HEAD only; `reset --hard`
-  writes a mandatory pre-reset recovery checkpoint first, then updates
-  worktree, index and HEAD; `clean` previews by default, deletes only with
-  `force=true`, supports `include_ignored`, and refuses nested repositories;
-  `cherry-pick`, `revert` and linear first-parent `rebase` (merge commits
-  refused unless `flatten=true`) preflight in an in-memory object overlay and
-  abort conflicts with `MergeConflict:` (rebase names the offending commit OID
-  and paths) before writing objects, index, worktree or HEAD.
-  `checkpoint restore` auto-creates a pre-restore recovery checkpoint, restores
-  worktree and index to the checkpoint tree, leaves HEAD untouched, and returns
-  the recovery checkpoint ref. Before any operation that moves HEAD, a safety
-  ref `refs/coderadar/backup/<millis>` records the previous commit. Pure-`gix`
-  commits do not run `.git/hooks/*` or GPG/SSH signing and report
-  `hooks_run: false`, `signed: false` in their result rows.
+  (refusing overlaps, including untracked files in the way). A switch between
+  equal trees only moves `HEAD` (the index file and file timestamps stay
+  untouched); between different trees it removes, adds or overwrites only the
+  paths that differ and updates only their index entries, preserving staged
+  changes elsewhere. `create` with an optional `start_point` creates and
+  switches in one step, with every refusal checked before the first write.
+  Writes are refused while a merge, rebase, cherry-pick or revert is unfinished.
+  `merge` handles up-to-date, fast-forward and clean in-memory three-way
+  merges; `reset --soft` moves HEAD only; `reset --hard` writes a mandatory
+  pre-reset recovery checkpoint first, then updates worktree, index and HEAD;
+  `clean` previews by default, deletes only with `force=true`, supports
+  `include_ignored`, and refuses nested repositories; `cherry-pick`, `revert`
+  and linear first-parent `rebase` (merge commits refused unless `flatten=true`)
+  preflight in an in-memory object overlay and abort conflicts with
+  `MergeConflict:` (rebase names the offending commit OID and paths) before
+  writing objects, index, worktree or HEAD. `checkpoint restore` auto-creates a
+  pre-restore recovery checkpoint, restores worktree and index to the checkpoint
+  tree, leaves HEAD untouched, and returns the recovery checkpoint ref. Before
+  any write that moves HEAD other than a switch, a safety ref
+  `refs/coderadar/backup/<millis>` records the previous commit; the newest 50
+  backup refs are kept and older ones pruned (clean-up failure never fails the
+  write). Switches write no backup ref. Pure-`gix` commits do not run
+  `.git/hooks/*` or GPG/SSH signing and report `hooks_run: false`,
+  `signed: false` in their result rows.
 - **Stashes:** `stash push/list/apply/pop/drop` store commits under
   `refs/coderadar/stashes/<id>` with metadata in
   `.coderadar/git_stashes.json`. Push snapshots the dirty workspace and returns
@@ -531,9 +542,10 @@ never returns present-tense data for a failed historical lookup.
 | `GitHubUnavailable` / `GitHubError` | `gh` is missing or could not start / `gh` refused the request (its message follows) |
 | `GitHubTimeout` / `Cancelled` | `gh` was stopped at `[github].timeout_secs` / by the caller, before anything was posted |
 | `FilingUnconfirmed` | `gh` was stopped while it created the issue or pull request: GitHub may have it, so check before trying again |
-| `DirtyWorktree` | clean-worktree operation (`switch`/`merge`/history/stash apply) saw modified/untracked files |
+| `DirtyWorktree` | clean-worktree operation (`switch`/`merge`/history/stash apply) saw modified/untracked files, or `switch` with `keep_dirty` saw a changed path with local changes |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths (rebase names the offending commit); ODB/index/worktree/HEAD untouched |
-| `ProtectedRef` | refusing to delete the checked-out/unmerged branch, overwrite an existing tag/mark/checkpoint, or clean nested repositories/metadata |
+| `MergeInProgress` / `RebaseInProgress` / `CherryPickInProgress` / `RevertInProgress` | write refused because that operation is unfinished in this worktree (also detected in a linked worktree) |
+| `ProtectedRef` | refusing to delete the checked-out/unmerged branch, switch to or rename a branch checked out in another worktree, overwrite an existing tag/mark/checkpoint, or clean nested repositories/metadata (a branch name starting with `-` is refused as `InvalidRequest`) |
 | `OpError` subclasses | mutation and surface-specific refusals (stale, policy, missing extension/embedding) |
 
 ---

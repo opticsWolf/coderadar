@@ -61,7 +61,7 @@ service-facing probe/quiesce/close seam.
 | Tag CRUD | `coderadar git tag list/create/delete` | `coderadar_git_tags`, `…_tag_create`, `…_tag_delete` | `ops.tag_list/create/delete` |
 | Git-native marks | `coderadar git mark list/create/resolve/delete` | `coderadar_git_marks`, `…_mark_create/resolve/delete` | `ops.mark_list/create/resolve/delete` |
 | Shadow checkpoints | `coderadar git checkpoint create/list/delete/prune/restore` | `coderadar_git_checkpoints`, `…_checkpoint_create/delete/prune/restore` | `ops.checkpoint_create/list/delete/prune/restore` |
-| Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B [--keep-dirty]`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
+| Init / commit / switch / merge / reset --soft | `coderadar git init`, `commit MSG [--path P]`, `switch B [--create] [--start-point R] [--keep-dirty]`, `merge T`, `reset-soft T` | `coderadar_git_init/commit/switch/merge/reset_soft` | `ops.git_init/commit/switch/merge/reset_soft` |
 | Semantic PR brief | `coderadar pr brief [--base R] [--head R \| --worktree] [--format md\|json]` | `coderadar_pr_brief` | `ops.pr_brief(repo, "…")` / `g.pr_brief(...)` |
 | Pre-PR policy gate | `coderadar pr check [--base R] [--strict] [--format text\|json]` | `coderadar_pr_check` | `ops.pr_check(repo, "…")` / `g.pr_check(...)` |
 | Issue draft | `coderadar issue draft [--symbol ID] [--at FILE:LINE] [--path F] [--trace T\|FILE\|-] [--compact]` | `coderadar_issue_draft` | `ops.issue_draft(repo, ...)` / `g.issue_draft(...)` |
@@ -104,7 +104,9 @@ opting in with `[git] allow_write = true` in `.coderadar.toml` (default
 `false`); every write command accepts `--dry-run` (and Rust/Python/MCP
 `dry_run=true`) and works as a plan while writes are disabled. Real writes
 refuse with structured prefixes: `GitWriteDisabled:`, `DirtyWorktree:`,
-`MergeConflict:`, `ProtectedRef:`, `InvalidRequest:`.
+`MergeConflict:`, `MergeInProgress:`, `RebaseInProgress:`,
+`CherryPickInProgress:`, `RevertInProgress:`, `ProtectedRef:`,
+`InvalidRequest:`.
 
 ```bash
 coderadar git status --format json          # branch/OID, dirty, marks/checkpoints, gate
@@ -114,7 +116,8 @@ coderadar git mark create baseline --message "pre-refactor"
 coderadar git checkpoint create --id before-refactor
 coderadar git checkpoint restore before-refactor  # auto-checkpoints first
 coderadar git commit "add module" --path src/module.py
-coderadar git switch feature                # clean by default; --keep-dirty preserves non-overlapping edits
+coderadar git switch feature                # clean by default; touches only differing paths (same tree moves HEAD only)
+coderadar git switch feature --create --start-point main  # create and switch in one step; no backup ref for a switch
 coderadar git merge feature                 # FF or clean 3-way; conflicts abort untouched
 coderadar git cherry-pick REV               # conflicts abort untouched
 coderadar git revert REV
@@ -285,9 +288,10 @@ could not use — a silent setting is a bug, report it.
 | `GitHubTimeout` | `gh` took longer than `[github] timeout_secs`; nothing was posted → check the connection, or raise the limit |
 | `FilingUnconfirmed` | `gh` was stopped while creating the issue or PR → look on GitHub before trying again |
 | `BranchNotPushed` | `pr create` never pushes → `git push -u origin BRANCH` first |
-| `DirtyWorktree` | `git switch` / history / stash operations refused because tracked or untracked changes exist |
+| `DirtyWorktree` | `git switch` / history / stash operations refused because tracked or untracked changes exist (or a `keep_dirty` switch has local changes or an untracked file in a changed path) |
 | `MergeConflict` | merge/cherry-pick/revert/rebase/stash apply aborted with conflicting paths; ODB/index/worktree/HEAD untouched |
-| `ProtectedRef` | refusing to delete checked-out/unmerged branch, overwrite existing tag/mark/checkpoint, or clean nested repositories/metadata |
+| `MergeInProgress` / `RebaseInProgress` / `CherryPickInProgress` / `RevertInProgress` | write refused because that operation is unfinished in this worktree (also detected in a linked worktree) |
+| `ProtectedRef` | refusing to delete checked-out/unmerged branch, switch to or rename a branch checked out in another worktree (message names its folder), overwrite existing tag/mark/checkpoint, or clean nested repositories/metadata |
 | AttributeError / unknown command for old names | removed in 0.13 (CLI aliases) or 0.17 (store-era operations) — use `reindex`, `update-file`, `status`, `as-of`, `history` |
 
 ## Version notes

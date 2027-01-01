@@ -233,14 +233,16 @@ allow_write = false   # safe default; set true to allow real writes
 
 Dry-run plans still work while writes are disabled. Real writes return
 structured refusals: `GitWriteDisabled:`, `DirtyWorktree:`, `MergeConflict:`,
-`ProtectedRef:`, `InvalidRequest:`. CLI: `coderadar git … --format json`;
-MCP: `coderadar_git_*`; Python: `ops.*` / `CodeGraph.*`; Rust:
-`Project::git_*`. Supported operations:
+`MergeInProgress:`, `RebaseInProgress:`, `CherryPickInProgress:`,
+`RevertInProgress:`, `ProtectedRef:`, `InvalidRequest:`. CLI:
+`coderadar git … --format json`; MCP: `coderadar_git_*`; Python: `ops.*` /
+`CodeGraph.*`; Rust: `Project::git_*`. Supported operations:
 
 - `init` — `gix::init` repo bootstrap (optional initial branch).
 - Branches `refs/heads/*`: create, rename, delete (`create/rename/delete`
-  subcommands); deleting the checked-out or an unmerged branch is protected
-  unless `force=true`.
+  subcommands); names starting with `-` are refused; deleting the checked-out
+  or an unmerged branch is protected unless `force=true`, and a branch checked
+  out in another worktree is protected with `ProtectedRef:` naming its folder.
 - Tags `refs/tags/*`: list, create (lightweight or annotated), delete.
 - Git-native marks: list/create/resolve/delete under
   `refs/coderadar/marks/<name>`, with optional message metadata in
@@ -259,17 +261,24 @@ MCP: `coderadar_git_*`; Python: `ops.*` / `CodeGraph.*`; Rust:
 - Guarded local mutations: `commit` (from explicit `--path` list or current
   index), `switch` (strict on dirty worktrees by default; opt-in `keep_dirty` /
   `--keep-dirty` preserves non-overlapping dirty edits and index state and
-  refuses overlaps), `merge` (fast-forward or clean three-way), `reset-soft`
-  (moves `HEAD` only), `reset-hard` (creates a mandatory pre-reset recovery
-  checkpoint including tracked ignored files, then resets worktree, index and
-  `HEAD`), `clean` (dry-run preview by default; deletion requires `force=true`;
-  `include_ignored` opts into ignored untracked files; refuses nested
-  repositories), `cherry-pick`, `revert`, and linear first-parent `rebase`
-  (refuses merge commits unless `flatten=true`). Conflict-capable operations
-  preflight in an in-memory object overlay and abort with `MergeConflict:`
-  (rebase also names the offending commit OID and paths) without writing
-  objects, index, worktree or `HEAD`. Cherry-pick preserves the source message
-  and author; revert writes `Revert "<subject>"` with
+  refuses overlaps or untracked files in the way; a same-tree switch only moves
+  `HEAD` and leaves files, timestamps and the index file untouched, while a
+  different-tree switch touches only paths that differ and their index entries;
+  `create` with an optional `start_point` creates and switches in one step, and
+  dry runs write nothing), `merge` (fast-forward or clean three-way),
+  `reset-soft` (moves `HEAD` only), `reset-hard` (creates a mandatory pre-reset
+  recovery checkpoint including tracked ignored files, then resets worktree,
+  index and `HEAD`), `clean` (dry-run preview by default; deletion requires
+  `force=true`; `include_ignored` opts into ignored untracked files; refuses
+  nested repositories), `cherry-pick`, `revert`, and linear first-parent
+  `rebase` (refuses merge commits unless `flatten=true`). Conflict-capable
+  operations preflight in an in-memory object overlay and abort with
+  `MergeConflict:` (rebase also names the offending commit OID and paths)
+  without writing objects, index, worktree or `HEAD`. Writes that would disturb
+  an unfinished merge, rebase, cherry-pick or revert are refused with
+  `MergeInProgress:`, `RebaseInProgress:`, `CherryPickInProgress:` or
+  `RevertInProgress:`, including in a linked worktree. Cherry-pick preserves
+  the source message and author; revert writes `Revert "<subject>"` with
   `This reverts commit <oid>.`
 - Stashes: `stash push/list/apply/pop/drop` under
   `refs/coderadar/stashes/<id>` with metadata in
@@ -277,9 +286,11 @@ MCP: `coderadar_git_*`; Python: `ops.*` / `CodeGraph.*`; Rust:
   stash and returns captured files to `HEAD`; apply/pop require a clean
   worktree, preflight conflicts in memory (leaving the stash intact on
   refusal), and pop drops the stash only after the worktree update succeeds.
-- Before moving `HEAD`, a safety ref `refs/coderadar/backup/<millis>` records
-  the previous commit. Pure-`gix` commits do **not** run `.git/hooks/*` or
-  GPG/SSH signing; write results report `hooks_run: false` and
+- Before moving `HEAD` for writes other than `switch`, a safety ref
+  `refs/coderadar/backup/<millis>` records the previous commit; the newest 50
+  backup refs are kept and older ones removed (a failed clean-up never fails
+  the write). A switch writes no backup ref. Pure-`gix` commits do **not** run
+  `.git/hooks/*` or GPG/SSH signing; write results report `hooks_run: false` and
   `signed: false`.
 
 The `refs/coderadar/*` namespace holds standard Git objects/refs, so

@@ -1,7 +1,7 @@
 # Plan — Git writes that behave like Git
 
-Status: proposed, 2027-01-01. Base: v0.20.5 (`0399ecf`). Nothing here is
-implemented yet.
+Status: Phase 1 implemented (unreleased), 2027-01-01. Base: v0.20.5
+(`0399ecf`). Phases 2 to 5 are not implemented yet.
 
 ## 1. Why
 
@@ -56,7 +56,7 @@ Found by reading the code. Items marked **seen** were also seen in a test.
 
 Each phase can be released on its own.
 
-### Phase 1 — Switch touches only what differs (S1 to S6)
+### Phase 1 — Switch touches only what differs (S1 to S6) — done (unreleased)
 
 - Same tree: move HEAD and nothing else. Leave the index file alone.
 - Different trees: remove, add and overwrite only the paths in

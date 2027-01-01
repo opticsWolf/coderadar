@@ -4,6 +4,40 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
+## Unreleased — Git switch touches only what differs
+
+No `schema_version` change; the MCP `coderadar_git_switch` tool schema gained
+optional `create` and `start_point`.
+
+- **Switch only touches differing paths (S1).** Switching to a branch with the
+  same tree moves `HEAD` only, leaving file timestamps and the index file
+  unchanged. Between different trees, only added, changed and deleted paths
+  are written and only their index entries are updated; unchanged files keep
+  their timestamps and staged changes on other paths stay staged.
+- **Safer branch names and worktrees (S2, S4).** Branch names starting with
+  `-` are refused with `InvalidRequest:`. Switching to, deleting or renaming a
+  branch checked out in another worktree is refused with `ProtectedRef:`
+  naming that worktree's folder (including a registered worktree whose folder
+  is missing).
+- **Unfinished operations refuse writes (S3).** Merge, rebase, cherry-pick
+  and revert states now fail with `MergeInProgress:`, `RebaseInProgress:`,
+  `CherryPickInProgress:` and `RevertInProgress:`. Switch, commit, merge,
+  cherry-pick, revert, rebase, reset, stash push/apply, checkpoint restore and
+  branch rename use the same check, and it sees the state of a linked
+  worktree.
+- **Create and switch in one step (S5).** `switch` / `git_switch` /
+  `_native.switch` accept `create` and `start_point`; all checks run before
+  the first write, so a refusal leaves no branch behind.
+- **Bounded backups, none for switch (S6).** Switches write no
+  `refs/coderadar/backup/*` ref. Other HEAD-moving writes keep only the newest
+  50 backup refs and ignore clean-up failures.
+- **Docs and tests.** README, architecture, quick reference, library docs and
+  the phase plan describe the behavior. 12 new Git write tests (one Unix-only)
+  cover unchanged timestamps, staged files, file/folder changes, executable
+  bits and symlinks, dirty overlaps, unfinished operations in main and linked
+  worktrees, protected worktree branches, dash names, create/start-point, dry
+  runs and backup pruning.
+
 ## 0.20.5 (2026-12-27) — LSP document sync skips unchanged text
 
 No JSON schema changes (`schema_version` remains `1`).
