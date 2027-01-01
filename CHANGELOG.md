@@ -4,7 +4,7 @@ Patch releases accumulate toward the next minor (+0.0.1 per implemented feature,
 bump commit named in the feature's DR row). The v0.12 plan history lives
 in `docs/` (v1 frozen, consolidated trio authoritative).
 
-## Unreleased — Git switch touches only what differs
+## 0.20.6 (2027-01-01) — Git switch touches only what differs
 
 No `schema_version` change; the MCP `coderadar_git_switch` tool schema gained
 optional `create` and `start_point`.
