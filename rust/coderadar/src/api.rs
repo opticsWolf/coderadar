@@ -1148,7 +1148,14 @@ impl Project {
 
     pub fn git_switch(&self, params: GitSwitchParams) -> Result<Row, String> {
         self.with_git(|root| {
-            core_indexer::api::git_switch(root, &params.branch, params.keep_dirty, params.dry_run)
+            core_indexer::api::git_switch(
+                root,
+                &params.branch,
+                params.keep_dirty,
+                params.create,
+                params.start_point.as_deref(),
+                params.dry_run,
+            )
         })
         .map(Row)
     }
@@ -2126,6 +2133,8 @@ pub struct GitCommitParams {
 pub struct GitSwitchParams {
     pub branch: String,
     pub keep_dirty: bool,
+    pub create: bool,
+    pub start_point: Option<String>,
     pub dry_run: bool,
 }
 

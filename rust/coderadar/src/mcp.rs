@@ -1252,6 +1252,8 @@ fn call_extra_tool(name: &str, raw: &Value, a: &Args<'_>) -> Result<Value, Strin
             .git_switch(crate::api::GitSwitchParams {
                 branch: a.str("branch"),
                 keep_dirty: a.bool("keep_dirty"),
+                create: a.bool("create"),
+                start_point: a.opt_str("start_point"),
                 dry_run: a.bool("dry_run"),
             })
             .map(Value::from),

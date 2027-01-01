@@ -1735,14 +1735,20 @@ def git_commit(message: str, repo: str, paths: tuple, dry_run: bool, fmt: str):
 @click.option("--repo", default=".", help="Repository root")
 @click.option("--keep-dirty", is_flag=True,
               help="Preserve non-overlapping dirty edits across the switch")
+@click.option("--create", is_flag=True,
+              help="Create the branch and switch to it in one step")
+@click.option("--start-point", default=None,
+              help="Commit or ref to start a new branch from")
 @click.option("--dry-run", is_flag=True, help="Plan only; write nothing")
 @_format_option
-def git_switch(branch: str, repo: str, keep_dirty: bool, dry_run: bool, fmt: str):
-    """Switch to a local branch on a clean worktree."""
+def git_switch(branch: str, repo: str, keep_dirty: bool, create: bool,
+               start_point: str | None, dry_run: bool, fmt: str):
+    """Switch to a local branch, or create it with --create."""
     _git_activate(repo)
     from . import ops
     _git_call(
-        lambda: ops.switch(branch, repo, dry_run, keep_dirty),
+        lambda: ops.switch(branch, repo, dry_run, keep_dirty, create,
+                           start_point),
         fmt, _git_write_text,
     )
 

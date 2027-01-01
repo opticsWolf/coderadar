@@ -1059,10 +1059,12 @@ class CodeGraph:
         return ops.commit(message, repo or self._root or ".", paths, dry_run)
 
     def switch(self, branch: str, repo: str | None = None,
-               dry_run: bool = False, keep_dirty: bool = False) -> dict[str, Any]:
+               dry_run: bool = False, keep_dirty: bool = False,
+               create: bool = False,
+               start_point: str | None = None) -> dict[str, Any]:
         from . import ops
         return ops.switch(branch, repo or self._root or ".", dry_run,
-                          keep_dirty)
+                          keep_dirty, create, start_point)
 
     def merge(self, target: str, repo: str | None = None,
               message: str | None = None,

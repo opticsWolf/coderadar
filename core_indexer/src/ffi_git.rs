@@ -11,6 +11,10 @@ fn error(message: String) -> PyErr {
         || message.starts_with("GitWriteDisabled:")
         || message.starts_with("DirtyWorktree:")
         || message.starts_with("MergeConflict:")
+        || message.starts_with("MergeInProgress:")
+        || message.starts_with("RebaseInProgress:")
+        || message.starts_with("CherryPickInProgress:")
+        || message.starts_with("RevertInProgress:")
         || message.starts_with("ProtectedRef:");
     if user_error {
         PyValueError::new_err(message)
@@ -288,18 +292,21 @@ pub fn git_commit(
 }
 
 #[pyfunction]
-#[pyo3(signature = (repo, branch, keep_dirty=false, dry_run=false))]
-/// Switch to a local branch, optionally preserving non-overlapping dirty edits.
+#[pyo3(signature = (repo, branch, keep_dirty=false, dry_run=false, create=false, start_point=None))]
+/// Switch to a local branch, optionally preserving non-overlapping dirty edits
+/// or creating the branch from a start point in one step.
 pub fn git_switch(
     py: Python<'_>,
     repo: &str,
     branch: &str,
     keep_dirty: bool,
     dry_run: bool,
+    create: bool,
+    start_point: Option<&str>,
 ) -> PyResult<PyObject> {
     to_py(
         py,
-        crate::api::git_switch(repo, branch, keep_dirty, dry_run),
+        crate::api::git_switch(repo, branch, keep_dirty, create, start_point, dry_run),
     )
 }
 

@@ -223,6 +223,7 @@ fn typed_project_exposes_git_reads_and_gated_writes() {
             branch: "feature".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch feature");
     assert_eq!(switched["switched"], true);
@@ -233,6 +234,7 @@ fn typed_project_exposes_git_reads_and_gated_writes() {
             branch: "main".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch main");
     assert!(root.join("b.py").exists());
@@ -344,6 +346,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "source".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch source");
     std::fs::write(root.join("pick.py"), "p = 1\n").expect("pick.py");
@@ -362,6 +365,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "main".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch main");
     let picked = project
@@ -395,6 +399,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "topic".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch topic");
     std::fs::write(root.join("t.py"), "t = 1\n").expect("t.py");
@@ -418,6 +423,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "main".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch main");
     std::fs::write(root.join("m.py"), "m = 1\n").expect("m.py");
@@ -433,6 +439,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "topic".to_string(),
             keep_dirty: false,
             dry_run: false,
+            ..Default::default()
         })
         .expect("switch topic");
     let rebased = project
@@ -454,6 +461,7 @@ fn typed_project_exposes_phase5_history_recovery_and_stash_operations() {
             branch: "main".to_string(),
             keep_dirty: true,
             dry_run: false,
+            ..Default::default()
         })
         .expect("keep-dirty switch");
     assert_eq!(kept["keep_dirty"], true);

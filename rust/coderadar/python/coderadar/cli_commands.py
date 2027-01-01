@@ -861,11 +861,13 @@ def git_commit(ctx, message: str, repo: str, paths: tuple, dry_run: bool, fmt: s
 @click.argument('branch')
 @click.option('--repo', default='.', help='Repository root')
 @click.option('--keep-dirty', is_flag=True, help='Preserve non-overlapping dirty edits across the switch')
+@click.option('--create', is_flag=True, help='Create the branch and switch to it in one step')
+@click.option('--start-point', default=None, help='Commit or ref to start a new branch from')
 @click.option('--dry-run', is_flag=True, help='Plan only; write nothing')
 @_format_option
 @click.pass_context
-def git_switch(ctx, branch: str, repo: str, keep_dirty: bool, dry_run: bool, fmt: str):
-    """Switch to a local branch on a clean worktree."""
+def git_switch(ctx, branch: str, repo: str, keep_dirty: bool, create: bool, start_point: str | None, dry_run: bool, fmt: str):
+    """Switch to a local branch, or create it with --create."""
     return _run(ctx, locals())
 
 

@@ -25,13 +25,19 @@ pub const BACKUP_PREFIX: &str = "refs/coderadar/backup/";
 
 /// Structured write refusal / failure. `Display` always starts with the
 /// documented error code (`GitWriteDisabled:`, `DirtyWorktree:`,
-/// `MergeConflict:`, `ProtectedRef:`, `InvalidRequest:` or `EngineError:`).
+/// `MergeConflict:`, `ProtectedRef:`, `InvalidRequest:`, `MergeInProgress:`,
+/// `RebaseInProgress:`, `CherryPickInProgress:`, `RevertInProgress:` or
+/// `EngineError:`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitWriteError {
     Disabled(String),
     DirtyWorktree(Vec<String>),
     MergeConflict(Vec<String>),
     RebaseConflict { commit: String, paths: Vec<String> },
+    MergeInProgress(String),
+    RebaseInProgress(String),
+    CherryPickInProgress(String),
+    RevertInProgress(String),
     ProtectedRef(String),
     Invalid(String),
     Git(String),
@@ -59,6 +65,12 @@ impl std::fmt::Display for GitWriteError {
                 "MergeConflict: rebase aborted at commit {commit} with unresolved conflicts: {}",
                 paths.join(", ")
             ),
+            GitWriteError::MergeInProgress(message) => write!(f, "MergeInProgress: {message}"),
+            GitWriteError::RebaseInProgress(message) => write!(f, "RebaseInProgress: {message}"),
+            GitWriteError::CherryPickInProgress(message) => {
+                write!(f, "CherryPickInProgress: {message}")
+            }
+            GitWriteError::RevertInProgress(message) => write!(f, "RevertInProgress: {message}"),
             GitWriteError::ProtectedRef(message) => write!(f, "ProtectedRef: {message}"),
             GitWriteError::Invalid(message) => write!(f, "InvalidRequest: {message}"),
             GitWriteError::Git(message) => write!(f, "EngineError: {message}"),
@@ -98,6 +110,11 @@ fn full_name(raw: impl Into<String>) -> Result<FullName, GitWriteError> {
 }
 
 fn branch_full(name: &str) -> Result<FullName, GitWriteError> {
+    if name.starts_with('-') {
+        return Err(GitWriteError::Invalid(format!(
+            "branch name {name:?} must not start with '-'"
+        )));
+    }
     let raw = format!("refs/heads/{name}");
     let validated = gix::validate::reference::branch_name(BStr::new(&raw)).map_err(|error| {
         GitWriteError::Invalid(format!("invalid branch name {name:?}: {error}"))
@@ -268,6 +285,125 @@ fn ensure_clean(repo_path: &str) -> Result<(), GitWriteError> {
     }
 }
 
+/// Refuse a write while a merge, rebase, cherry-pick or revert is unfinished.
+///
+/// Git keeps these state files in the private Git directory of the worktree
+/// they belong to, so `gix::Repository::state()` also works in a linked worktree.
+fn ensure_no_operation_in_progress(
+    repo: &gix::Repository,
+    operation: &str,
+) -> Result<(), GitWriteError> {
+    use gix::state::InProgress;
+    let Some(state) = repo.state() else {
+        return Ok(());
+    };
+    let refuse = |what: &str| {
+        format!("cannot {operation} while a {what} is in progress; finish or abort it first")
+    };
+    match state {
+        InProgress::Merge => Err(GitWriteError::MergeInProgress(refuse("merge"))),
+        InProgress::Rebase
+        | InProgress::RebaseInteractive
+        | InProgress::ApplyMailbox
+        | InProgress::ApplyMailboxRebase => Err(GitWriteError::RebaseInProgress(refuse("rebase"))),
+        InProgress::CherryPick | InProgress::CherryPickSequence => {
+            Err(GitWriteError::CherryPickInProgress(refuse("cherry-pick")))
+        }
+        InProgress::Revert | InProgress::RevertSequence => {
+            Err(GitWriteError::RevertInProgress(refuse("revert")))
+        }
+        InProgress::Bisect => Ok(()),
+    }
+}
+
+fn normalized_fs_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Rebuild a path with the platform's own separator style for messages.
+fn native_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// The branch named by the symbolic `HEAD` file of a Git directory, if any.
+fn symbolic_head_from_git_dir(git_dir: &Path) -> Option<FullName> {
+    let text = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = text.trim();
+    let target = line.strip_prefix("ref:")?.trim();
+    FullName::try_from(target.to_string()).ok()
+}
+
+/// The worktree directory where `full` is checked out somewhere other than
+/// the current worktree, including a registered worktree whose folder is gone.
+fn checked_out_in_other_worktree(
+    repo: &gix::Repository,
+    full: &FullName,
+    current_workdir: &Path,
+) -> Result<Option<PathBuf>, GitWriteError> {
+    let current_git_dir = normalized_fs_path(repo.git_dir());
+    let current_dir = normalized_fs_path(current_workdir);
+    let main = repo
+        .main_repo()
+        .map_err(|error| git_err("cannot open main worktree", error))?;
+    let main_git_dir = normalized_fs_path(main.git_dir());
+    if main_git_dir != current_git_dir {
+        if let Some(workdir) = main.workdir() {
+            if normalized_fs_path(workdir) != current_dir
+                && symbolic_head_from_git_dir(&main_git_dir)
+                    .is_some_and(|head| head.as_bstr() == full.as_bstr())
+            {
+                return Ok(Some(native_path(workdir)));
+            }
+        }
+    }
+    let proxies = repo
+        .worktrees()
+        .map_err(|error| git_err("cannot list linked worktrees", error))?;
+    for proxy in proxies {
+        let git_dir = normalized_fs_path(proxy.git_dir());
+        if git_dir == current_git_dir {
+            continue;
+        }
+        let Some(head) = symbolic_head_from_git_dir(&git_dir) else {
+            continue;
+        };
+        if head.as_bstr() != full.as_bstr() {
+            continue;
+        }
+        if let Ok(workdir) = proxy.base() {
+            if normalized_fs_path(&workdir) != current_dir {
+                return Ok(Some(native_path(&workdir)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_branch_not_checked_out_elsewhere(
+    repo: &gix::Repository,
+    full: &FullName,
+    branch: &str,
+    current_workdir: &Path,
+    action: &str,
+) -> Result<(), GitWriteError> {
+    if let Some(workdir) = checked_out_in_other_worktree(repo, full, current_workdir)? {
+        return Err(GitWriteError::ProtectedRef(format!(
+            "refusing to {action} branch {branch:?}: it is checked out in another worktree at {}",
+            workdir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn backup_ref_name(repo: &gix::Repository) -> Result<String, GitWriteError> {
     let base = format!("{BACKUP_PREFIX}{}", now_millis());
     let mut candidate = base.clone();
@@ -277,6 +413,70 @@ fn backup_ref_name(repo: &gix::Repository) -> Result<String, GitWriteError> {
         candidate = format!("{base}-{suffix}");
     }
     Ok(candidate)
+}
+
+const BACKUP_KEEP: usize = 50;
+
+/// Sort order of backup ref names: `<millis>` then optional `-<suffix>`.
+fn backup_order(name: &str) -> (i128, u64) {
+    let short = name.strip_prefix(BACKUP_PREFIX).unwrap_or(name);
+    match short.split_once('-') {
+        Some((base, suffix)) => (base.parse().unwrap_or(0), suffix.parse().unwrap_or(0)),
+        None => (short.parse().unwrap_or(0), 0),
+    }
+}
+
+/// Keep the newest `keep` backup refs and delete older ones. Callers treat a
+/// failure as best-effort: cleaning old refs must never fail the operation.
+fn prune_backup_refs(
+    repo: &gix::Repository,
+    keep: usize,
+    extra: Option<&str>,
+) -> Result<(), GitWriteError> {
+    let platform = repo
+        .references()
+        .map_err(|error| git_err("cannot list references", error))?;
+    let mut refs: Vec<(String, gix::ObjectId)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for reference in platform
+        .all()
+        .map_err(|error| git_err("cannot iterate references", error))?
+    {
+        let reference = reference.map_err(|error| git_err("backup reference", error))?;
+        let full = reference.name().to_string();
+        if !full.starts_with(BACKUP_PREFIX) {
+            continue;
+        }
+        let target = match reference.target() {
+            gix::refs::TargetRef::Object(id) => id.to_owned(),
+            gix::refs::TargetRef::Symbolic(_) => continue,
+        };
+        seen.insert(full.clone());
+        refs.push((full, target));
+    }
+    if let Some(extra) = extra {
+        if !seen.contains(extra) {
+            if let Ok(mut reference) = repo.find_reference(extra) {
+                if let Ok(id) = reference.peel_to_id() {
+                    refs.push((extra.to_string(), id.detach()));
+                }
+            }
+        }
+    }
+    if refs.len() <= keep {
+        return Ok(());
+    }
+    refs.sort_by_key(|a| backup_order(&a.0));
+    let remove_count = refs.len() - keep;
+    let mut edits = Vec::with_capacity(remove_count);
+    for (name, target) in refs.into_iter().take(remove_count) {
+        edits.push(RefEdit::delete(
+            full_name(name)?,
+            PreviousValue::MustExistAndMatch(Target::Object(target)),
+        ));
+    }
+    apply_ref_edits(repo, edits)?;
+    Ok(())
 }
 
 fn create_backup_ref(
@@ -295,6 +495,9 @@ fn create_backup_ref(
         format!("coderadar: backup before moving HEAD from {old}"),
     );
     apply_ref_edits(repo, vec![edit])?;
+    // Old backup refs are a retention detail; a failed clean-up never fails
+    // the write that just made its own backup.
+    let _ = prune_backup_refs(repo, BACKUP_KEEP, Some(&name));
     Ok(Some(name))
 }
 
@@ -426,6 +629,7 @@ pub fn rename_branch(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "rename a branch")?;
     let old_full = branch_full(old_name)?;
     let new_full = branch_full(new_name)?;
     let target = resolve_commit_id(&repo, old_full.as_bstr().to_string().as_str())?;
@@ -435,12 +639,17 @@ pub fn rename_branch(
         )));
     }
     let new_exists = repo.find_reference(new_full.as_bstr()).is_ok();
+    let checked_out = is_checked_out_branch(&repo, &old_full);
+    let workdir = repo
+        .workdir()
+        .unwrap_or_else(|| repo.git_dir())
+        .to_path_buf();
+    ensure_branch_not_checked_out_elsewhere(&repo, &old_full, old_name, &workdir, "rename")?;
     if new_exists && !force {
         return Err(GitWriteError::Invalid(format!(
             "branch {new_name:?} already exists"
         )));
     }
-    let checked_out = is_checked_out_branch(&repo, &old_full);
     if dry_run {
         return Ok(json!({
             "action": "branch-rename",
@@ -505,6 +714,11 @@ pub fn delete_branch(
             "refusing to delete checked-out branch {name:?}"
         )));
     }
+    let workdir = repo
+        .workdir()
+        .unwrap_or_else(|| repo.git_dir())
+        .to_path_buf();
+    ensure_branch_not_checked_out_elsewhere(&repo, &full, name, &workdir, "delete")?;
     let tip = match repo.find_reference(full.as_bstr()) {
         Ok(mut reference) => reference
             .peel_to_id()
@@ -1572,6 +1786,7 @@ pub fn restore_checkpoint(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "restore a checkpoint")?;
     let full = shadow_full(CHECKPOINTS_PREFIX, id)?;
     let mut reference = repo
         .find_reference(full.as_bstr())
@@ -1847,6 +2062,7 @@ pub fn commit(
         ));
     }
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "commit")?;
     if !dry_run {
         gate(allow_write, "commit")?;
     }
@@ -1950,10 +2166,16 @@ pub fn commit(
 
 // ── Clean checkout helpers ──────────────────────────────────────────────
 
+#[derive(Clone, PartialEq, Eq)]
+struct TreeFile {
+    id: gix::ObjectId,
+    kind: gix::objs::tree::EntryKind,
+}
+
 fn tree_paths(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
-) -> Result<BTreeMap<String, gix::ObjectId>, GitWriteError> {
+) -> Result<BTreeMap<String, TreeFile>, GitWriteError> {
     let mut out = BTreeMap::new();
     if tree_id == repo.empty_tree().id().detach() {
         return Ok(out);
@@ -1968,7 +2190,7 @@ fn tree_paths(
 fn collect_tree_files(
     tree: &gix::Tree<'_>,
     prefix: &str,
-    out: &mut BTreeMap<String, gix::ObjectId>,
+    out: &mut BTreeMap<String, TreeFile>,
 ) -> Result<(), GitWriteError> {
     for entry in tree.iter() {
         let entry = entry.map_err(|error| git_err("tree entry", error))?;
@@ -1978,7 +2200,8 @@ fn collect_tree_files(
         } else {
             format!("{prefix}/{name}")
         };
-        match entry.mode().kind() {
+        let kind = entry.mode().kind();
+        match kind {
             gix::objs::tree::EntryKind::Tree => {
                 let object = entry
                     .id()
@@ -1989,11 +2212,14 @@ fn collect_tree_files(
                     .map_err(|error| git_err("tree decode", error))?;
                 collect_tree_files(&subtree, &path, out)?;
             }
-            gix::objs::tree::EntryKind::Commit => {
-                out.insert(path, entry.object_id());
-            }
             _ => {
-                out.insert(path, entry.object_id());
+                out.insert(
+                    path,
+                    TreeFile {
+                        id: entry.object_id(),
+                        kind,
+                    },
+                );
             }
         }
     }
@@ -2121,8 +2347,8 @@ fn changed_tree_paths(
     };
     let new_files = tree_paths(repo, new_tree)?;
     let mut changed = BTreeSet::new();
-    for (path, id) in &old_files {
-        if new_files.get(path) != Some(id) {
+    for (path, old) in &old_files {
+        if new_files.get(path) != Some(old) {
             changed.insert(path.clone());
         }
     }
@@ -2145,134 +2371,158 @@ fn paths_overlap(left: &str, right: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-#[derive(Clone)]
-enum SavedWorktree {
-    Missing,
-    File(Vec<u8>),
-    Symlink(PathBuf),
-}
-
-struct SavedDirtyState {
-    worktree: BTreeMap<String, SavedWorktree>,
-    index_entries: BTreeMap<String, Vec<gix::index::Entry>>,
-}
-
-fn capture_dirty_state(
-    repo: &gix::Repository,
-    root: &Path,
-    dirty_paths: &[String],
-) -> Result<SavedDirtyState, GitWriteError> {
-    let index = repo.open_index().ok();
-    let mut worktree = BTreeMap::new();
-    let mut index_entries = BTreeMap::new();
-    for rel in dirty_paths {
-        let path = root.join(rel);
-        let saved = match std::fs::symlink_metadata(&path) {
-            Err(_) => SavedWorktree::Missing,
-            Ok(meta) if meta.file_type().is_symlink() => SavedWorktree::Symlink(
-                std::fs::read_link(&path)
-                    .map_err(|error| GitWriteError::Git(format!("read link {rel}: {error}")))?,
-            ),
-            Ok(meta) if meta.is_file() => SavedWorktree::File(
-                std::fs::read(&path)
-                    .map_err(|error| GitWriteError::Git(format!("read {rel}: {error}")))?,
-            ),
-            Ok(_) => continue,
-        };
-        worktree.insert(rel.clone(), saved);
-        if let Some(index) = &index {
-            let entries: Vec<gix::index::Entry> = index
-                .entries()
-                .iter()
-                .filter(|entry| entry.path(index) == BStr::new(rel))
-                .cloned()
-                .collect();
-            index_entries.insert(rel.clone(), entries);
+fn remove_worktree_entry(path: &Path) -> Result<(), GitWriteError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(GitWriteError::Git(format!(
+                "cannot inspect {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        std::fs::remove_dir(path).map_err(|error| {
+            GitWriteError::Git(format!("cannot remove {}: {error}", path.display()))
+        })
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if metadata.file_type().is_symlink() => {
+                // A directory symlink needs remove_dir on Windows.
+                std::fs::remove_dir(path).map_err(|_| {
+                    GitWriteError::Git(format!("cannot remove {}: {error}", path.display()))
+                })
+            }
+            Err(error) => Err(GitWriteError::Git(format!(
+                "cannot remove {}: {error}",
+                path.display()
+            ))),
         }
     }
-    Ok(SavedDirtyState {
-        worktree,
-        index_entries,
+}
+
+struct ChangedCheckout {
+    write_paths: BTreeSet<String>,
+    checkout_index: Option<gix::index::File>,
+}
+
+/// Remove changed paths that left the tree and check out changed paths that
+/// were added or modified, leaving every other worktree file untouched.
+fn apply_changed_worktree(
+    repo: &gix::Repository,
+    root: &Path,
+    changed: &BTreeSet<String>,
+    new_tree: gix::ObjectId,
+) -> Result<ChangedCheckout, GitWriteError> {
+    let new_files = tree_paths(repo, new_tree)?;
+    for path in changed {
+        if !new_files.contains_key(path) {
+            let target = root.join(path);
+            remove_worktree_entry(&target)?;
+            remove_empty_parents(&target, root);
+        }
+    }
+    let write_paths: BTreeSet<String> = changed
+        .iter()
+        .filter(|path| new_files.contains_key(path.as_str()))
+        .cloned()
+        .collect();
+    if write_paths.is_empty() {
+        return Ok(ChangedCheckout {
+            write_paths,
+            checkout_index: None,
+        });
+    }
+    let mut checkout_index = repo
+        .index_from_tree(&new_tree)
+        .map_err(|error| git_err("index from tree", error))?;
+    checkout_index.remove_entries(|_, path, entry| {
+        let rel = path.to_string();
+        if write_paths.contains(rel.as_str()) {
+            return false;
+        }
+        // Keep .gitattributes entries so attribute lookup sees the target
+        // tree, but mark unchanged ones so checkout does not rewrite them.
+        if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
+            entry.flags |= gix::index::entry::Flags::SKIP_WORKTREE;
+            return false;
+        }
+        true
+    });
+    checkout_index.remove_tree();
+    let mut options = repo
+        .checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
+        .map_err(|error| git_err("checkout options", error))?;
+    options.overwrite_existing = true;
+    options.keep_going = false;
+    let objects = repo
+        .objects
+        .clone()
+        .into_arc()
+        .map_err(|error| git_err("odb handle", error))?;
+    let progress = gix::progress::Discard;
+    let interrupt = AtomicBool::new(false);
+    let outcome = gix::worktree::state::checkout(
+        &mut checkout_index,
+        root,
+        objects,
+        &progress,
+        &progress,
+        &interrupt,
+        options,
+    )
+    .map_err(|error| git_err("checkout failed", error))?;
+    if !outcome.collisions.is_empty() {
+        let paths: Vec<String> = outcome
+            .collisions
+            .iter()
+            .map(|collision| collision.path.to_string())
+            .collect();
+        return Err(GitWriteError::Git(format!(
+            "checkout collided with existing files: {}",
+            paths.join(", ")
+        )));
+    }
+    if let Some(record) = outcome.errors.first() {
+        return Err(GitWriteError::Git(format!(
+            "checkout failed at {}: {}",
+            record.path, record.error
+        )));
+    }
+    Ok(ChangedCheckout {
+        write_paths,
+        checkout_index: Some(checkout_index),
     })
 }
 
-fn remove_path_for_restore(path: &Path) -> Result<(), GitWriteError> {
-    match std::fs::symlink_metadata(path) {
-        Err(_) => Ok(()),
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)
-            .map_err(|error| GitWriteError::Git(format!("remove {}: {error}", path.display()))),
-        Ok(_) => std::fs::remove_file(path)
-            .map_err(|error| GitWriteError::Git(format!("remove {}: {error}", path.display()))),
-    }
-}
-
-fn restore_saved_worktree(
-    root: &Path,
-    worktree: &BTreeMap<String, SavedWorktree>,
-) -> Result<(), GitWriteError> {
-    for (rel, saved) in worktree {
-        let path = root.join(rel);
-        match saved {
-            SavedWorktree::Missing => remove_path_for_restore(&path)?,
-            SavedWorktree::File(bytes) => {
-                remove_path_for_restore(&path)?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        GitWriteError::Git(format!("create {}: {error}", parent.display()))
-                    })?;
-                }
-                std::fs::write(&path, bytes)
-                    .map_err(|error| GitWriteError::Git(format!("write {rel}: {error}")))?;
-            }
-            SavedWorktree::Symlink(target) => {
-                remove_path_for_restore(&path)?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        GitWriteError::Git(format!("create {}: {error}", parent.display()))
-                    })?;
-                }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &path)
-                    .map_err(|error| GitWriteError::Git(format!("link {rel}: {error}")))?;
-                #[cfg(windows)]
-                {
-                    let result = if target.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &path)
-                    } else {
-                        std::os::windows::fs::symlink_file(target, &path)
-                    };
-                    result.map_err(|error| GitWriteError::Git(format!("link {rel}: {error}")))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn restore_saved_index(
+/// Update only the index entries for changed paths, preserving all other
+/// entries (including staged changes in unrelated files).
+fn update_index_for_changed_paths(
     repo: &gix::Repository,
-    state: &SavedDirtyState,
+    changed: &BTreeSet<String>,
+    checkout: &ChangedCheckout,
 ) -> Result<(), GitWriteError> {
-    if state.index_entries.is_empty() {
-        return Ok(());
-    }
     let mut index = repo
         .open_index()
         .map_err(|error| git_err("cannot read index", error))?;
-    let dirty: BTreeSet<&str> = state.index_entries.keys().map(String::as_str).collect();
     index.remove_entries(|_, path, _| {
-        let rel = path.to_string().replace('\\', "/");
-        dirty.contains(rel.as_str())
+        let rel = path.to_string();
+        changed.contains(rel.as_str())
     });
-    for (rel, entries) in &state.index_entries {
-        for entry in entries {
-            index.dangerously_push_entry(
-                entry.stat,
-                entry.id,
-                entry.flags,
-                entry.mode,
-                BStr::new(rel),
-            );
+    if let Some(checkout_index) = &checkout.checkout_index {
+        for entry in checkout_index.entries() {
+            let rel = entry.path(checkout_index).to_string();
+            if checkout.write_paths.contains(rel.as_str()) {
+                index.dangerously_push_entry(
+                    entry.stat,
+                    entry.id,
+                    entry.flags & !gix::index::entry::Flags::SKIP_WORKTREE,
+                    entry.mode,
+                    BStr::new(&rel),
+                );
+            }
         }
     }
     index.sort_entries();
@@ -2290,42 +2540,56 @@ pub fn switch_branch(
     repo_path: &str,
     branch: &str,
     keep_dirty: bool,
+    create: bool,
+    start_point: Option<&str>,
     dry_run: bool,
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "switch branches")?;
     let root = repo
         .workdir()
         .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
         .to_path_buf();
     let full = branch_full(branch)?;
-    let mut reference = repo
-        .find_reference(full.as_bstr())
-        .map_err(|_| GitWriteError::Invalid(format!("local branch {branch:?} does not exist")))?;
-    let target_commit = reference
-        .peel_to_id()
-        .map_err(|error| git_err("cannot resolve branch", error))?
-        .detach();
+    if !create && start_point.is_some() {
+        return Err(GitWriteError::Invalid(
+            "start_point is only supported with create=true".into(),
+        ));
+    }
     let old_head = head_commit_id(&repo);
     let old_ref = current_head_ref(&repo);
+    let target_commit = if create {
+        if repo.find_reference(full.as_bstr()).is_ok() {
+            return Err(GitWriteError::Invalid(format!(
+                "branch {branch:?} already exists"
+            )));
+        }
+        match start_point {
+            Some(rev) => resolve_commit_id(&repo, rev)?,
+            None => old_head.ok_or_else(|| {
+                GitWriteError::Invalid(
+                    "HEAD is unborn; pass a start point to create a branch".into(),
+                )
+            })?,
+        }
+    } else {
+        let mut reference = repo.find_reference(full.as_bstr()).map_err(|_| {
+            GitWriteError::Invalid(format!("local branch {branch:?} does not exist"))
+        })?;
+        reference
+            .peel_to_id()
+            .map_err(|error| git_err("cannot resolve branch", error))?
+            .detach()
+    };
+    ensure_branch_not_checked_out_elsewhere(&repo, &full, branch, &root, "switch to")?;
     let old_tree = match old_head {
-        Some(head) => Some(
-            repo.find_commit(head)
-                .map_err(|error| git_err("head commit", error))?
-                .tree_id()
-                .map_err(|error| git_err("head tree", error))?
-                .detach(),
-        ),
+        Some(head) => Some(commit_tree_id(&repo, head)?),
         None => None,
     };
-    let new_tree = repo
-        .find_commit(target_commit)
-        .map_err(|error| git_err("target commit", error))?
-        .tree_id()
-        .map_err(|error| git_err("target tree", error))?
-        .detach();
-    let dirty = git::dirty_paths(repo_path)?;
+    let new_tree = commit_tree_id(&repo, target_commit)?;
     let changed = changed_tree_paths(&repo, old_tree, new_tree)?;
+    let dirty = git::dirty_paths(repo_path)?;
     let overlapping: Vec<String> = dirty
         .iter()
         .filter(|path| changed.iter().any(|other| paths_overlap(path, other)))
@@ -2367,7 +2631,7 @@ pub fn switch_branch(
         };
         return Err(GitWriteError::DirtyWorktree(refusal_paths));
     }
-    if old_ref.as_ref().is_some_and(|name| name == &full) {
+    if !create && old_ref.as_ref().is_some_and(|name| name == &full) {
         return Ok(json!({
             "action": "switch",
             "branch": branch,
@@ -2378,6 +2642,7 @@ pub fn switch_branch(
             "dry_run": dry_run,
         }));
     }
+    let changed_paths: Vec<String> = changed.iter().cloned().collect();
     if dry_run {
         return Ok(json!({
             "action": "switch",
@@ -2387,40 +2652,67 @@ pub fn switch_branch(
             "previous": old_head.map(|id| id.to_string()),
             "backup": Value::Null,
             "switched": true,
+            "created": create,
             "keep_dirty": keep_dirty,
             "preserved_paths": if keep_dirty { dirty } else { Vec::new() },
+            "changed_paths": changed_paths,
             "dry_run": true,
         }));
     }
     gate(allow_write, "switch")?;
-    let saved = if dirty.is_empty() {
-        None
-    } else {
-        Some(capture_dirty_state(&repo, &root, &dirty)?)
-    };
-    let backup = create_backup_ref(&repo, old_head)?;
-    materialize_tree(&repo, old_tree, new_tree)?;
-    if let Some(saved) = saved {
-        restore_saved_worktree(&root, &saved.worktree)?;
-        restore_saved_index(&repo, &saved)?;
+    if !changed.is_empty() {
+        let checkout = apply_changed_worktree(&repo, &root, &changed, new_tree).map_err(|error| {
+            GitWriteError::Git(format!(
+                "switch to {branch:?} failed while updating worktree files ({error}); HEAD was not moved and the index was not changed"
+            ))
+        })?;
+        if let Err(error) = update_index_for_changed_paths(&repo, &changed, &checkout) {
+            return Err(GitWriteError::Git(format!(
+                "switch to {branch:?} updated worktree files but failed to write the index ({error}); HEAD was not moved"
+            )));
+        }
     }
-    let edit = RefEdit::update(
+    let head_edit = RefEdit::update(
         full_name("HEAD")?,
         Target::Symbolic(full.clone()),
         PreviousValue::Any,
         format!("coderadar: switch to {branch}"),
     );
-    apply_ref_edits(&repo, vec![edit])?;
+    let edits = if create {
+        vec![
+            RefEdit::update(
+                full.clone(),
+                Target::Object(target_commit),
+                PreviousValue::MustNotExist,
+                format!("coderadar: create branch {branch}"),
+            ),
+            head_edit,
+        ]
+    } else {
+        vec![head_edit]
+    };
+    if let Err(error) = apply_ref_edits(&repo, edits) {
+        let files = if changed.is_empty() {
+            "no worktree files needed updating"
+        } else {
+            "worktree files and the index were updated"
+        };
+        return Err(GitWriteError::Git(format!(
+            "switch to {branch:?} failed to update branch and HEAD references ({error}); {files}; HEAD was not moved and no branch was created"
+        )));
+    }
     Ok(json!({
         "action": "switch",
         "branch": branch,
         "ref": full.to_string(),
         "commit": target_commit.to_string(),
         "previous": old_head.map(|id| id.to_string()),
-        "backup": backup,
+        "backup": Value::Null,
         "switched": true,
+        "created": create,
         "keep_dirty": keep_dirty,
         "preserved_paths": if keep_dirty { dirty } else { Vec::new() },
+        "changed_paths": changed_paths,
         "dry_run": false,
     }))
 }
@@ -2434,6 +2726,7 @@ pub fn reset_soft(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "reset --soft")?;
     let target_commit = resolve_commit_id(&repo, target)?;
     let old_head = head_commit_id(&repo);
     let head_ref = current_head_ref(&repo);
@@ -2510,6 +2803,7 @@ pub fn merge_branch(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "merge")?;
     ensure_clean(repo_path)?;
     let head_oid = head_commit_id(&repo)
         .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; nothing to merge into".into()))?;
@@ -2814,6 +3108,7 @@ fn run_pick(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, if revert { "revert" } else { "cherry-pick" })?;
     ensure_clean(repo_path)?;
     let head_oid = head_commit_id(&repo)
         .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; nothing to apply onto".into()))?;
@@ -2905,6 +3200,7 @@ pub fn rebase(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "rebase")?;
     ensure_clean(repo_path)?;
     let head_oid = head_commit_id(&repo)
         .ok_or_else(|| GitWriteError::Invalid("HEAD is unborn; nothing to rebase".into()))?;
@@ -3080,6 +3376,7 @@ pub fn reset_hard(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "reset --hard")?;
     let target_commit = resolve_commit_id(&repo, target)?;
     let old_head = head_commit_id(&repo);
     let old_tree = match old_head {
@@ -3341,6 +3638,7 @@ pub fn stash_push(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "stash changes")?;
     let root = repo
         .workdir()
         .ok_or_else(|| GitWriteError::Invalid("bare repositories have no worktree".into()))?
@@ -3481,6 +3779,7 @@ pub fn stash_apply(
     allow_write: bool,
 ) -> Result<Value, GitWriteError> {
     let repo = open(repo_path)?;
+    ensure_no_operation_in_progress(&repo, "apply a stash")?;
     ensure_clean(repo_path)?;
     let (stash_id, full, stash_oid) = resolve_stash(&repo, repo_path, id)?;
     let stash_commit = repo
@@ -3618,6 +3917,30 @@ mod tests {
 
     fn err_text(result: Result<Value, GitWriteError>) -> String {
         result.expect_err("expected a refusal").to_string()
+    }
+
+    fn set_mtime_seconds(path: &std::path::Path, seconds: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    fn mtime(path: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    fn index_bytes(dir: &std::path::Path) -> Vec<u8> {
+        std::fs::read(dir.join(".git").join("index")).unwrap()
+    }
+
+    fn backup_refs(dir: &std::path::Path) -> Vec<String> {
+        let text = ts::git(dir, &["for-each-ref", "--format=%(refname)", BACKUP_PREFIX]);
+        text.lines().map(str::to_string).collect()
+    }
+
+    fn absolute_git_dir(dir: &std::path::Path) -> PathBuf {
+        PathBuf::from(ts::git(dir, &["rev-parse", "--absolute-git-dir"]))
     }
 
     fn object_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -4011,13 +4334,15 @@ mod tests {
         let (base, main, feature) = ts::fork_repo(dir.path());
         let path = root(&dir);
         ts::write_files(dir.path(), &[("dirty.py", "d = 1\n")]);
-        let dirty = err_text(switch_branch(&path, "feature", false, false, true));
+        let dirty = err_text(switch_branch(
+            &path, "feature", false, false, None, false, true,
+        ));
         assert!(dirty.starts_with("DirtyWorktree:"), "{dirty}");
         assert!(dirty.contains("dirty.py"), "{dirty}");
         assert_eq!(ts::current_branch(dir.path()), "main");
         assert_eq!(ts::head_sha(dir.path()), main);
         std::fs::remove_file(dir.path().join("dirty.py")).unwrap();
-        let switched = switch_branch(&path, "feature", false, false, true).unwrap();
+        let switched = switch_branch(&path, "feature", false, false, None, false, true).unwrap();
         assert_eq!(switched["switched"], true);
         assert_eq!(ts::current_branch(dir.path()), "feature");
         assert_eq!(ts::head_sha(dir.path()), feature);
@@ -4030,7 +4355,7 @@ mod tests {
             "x = 1\n"
         );
         assert!(std::fs::read_to_string(dir.path().join("a.py")).unwrap() != "x = 2\n");
-        let switched_back = switch_branch(&path, "main", false, false, true).unwrap();
+        let switched_back = switch_branch(&path, "main", false, false, None, false, true).unwrap();
         assert_eq!(switched_back["previous"], feature);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
@@ -4534,7 +4859,7 @@ mod tests {
         let pushed = stash_push(&path, Some("dirty a"), false, true).unwrap();
         assert!(pushed["id"].as_str().is_some());
         let _ = main;
-        let switched = switch_branch(&path, "feature", false, false, true).unwrap();
+        let switched = switch_branch(&path, "feature", false, false, None, false, true).unwrap();
         assert_eq!(switched["switched"], true);
         let objects = object_files(dir.path());
         let index = std::fs::read(dir.path().join(".git").join("index")).unwrap();
@@ -4693,7 +5018,7 @@ mod tests {
         std::fs::write(dir.path().join(".gitignore"), &ignore_content).unwrap();
         ts::stage(dir.path(), &[".gitignore"]);
 
-        let preview = switch_branch(&path, "feature", false, true, true).unwrap();
+        let preview = switch_branch(&path, "feature", false, false, None, true, true).unwrap();
         assert_eq!(preview["dry_run"], true);
         assert_eq!(preview["blocked"], true);
         assert_eq!(preview["suggested_keep_dirty"], true);
@@ -4715,12 +5040,14 @@ mod tests {
         assert!(preview["overlapping_paths"].as_array().unwrap().is_empty());
         assert_eq!(ts::current_branch(dir.path()), "main");
 
-        let strict = err_text(switch_branch(&path, "feature", false, false, true));
+        let strict = err_text(switch_branch(
+            &path, "feature", false, false, None, false, true,
+        ));
         assert!(strict.starts_with("DirtyWorktree:"), "{strict}");
         assert!(strict.contains(".gitignore"), "{strict}");
         assert_eq!(ts::current_branch(dir.path()), "main");
 
-        let kept = switch_branch(&path, "feature", true, false, true).unwrap();
+        let kept = switch_branch(&path, "feature", true, false, None, false, true).unwrap();
         assert_eq!(kept["switched"], true);
         assert_eq!(kept["keep_dirty"], true);
         assert_eq!(ts::current_branch(dir.path()), "feature");
@@ -4748,7 +5075,15 @@ mod tests {
         let (_base, main, _feature) = ts::fork_repo(overlap_dir.path());
         let overlap_path = root(&overlap_dir);
         ts::write_files(overlap_dir.path(), &[("a.py", "dirty overlap\n")]);
-        let refusal = err_text(switch_branch(&overlap_path, "feature", true, false, true));
+        let refusal = err_text(switch_branch(
+            &overlap_path,
+            "feature",
+            true,
+            false,
+            None,
+            false,
+            true,
+        ));
         assert!(refusal.starts_with("DirtyWorktree:"), "{refusal}");
         assert!(refusal.contains("a.py"), "{refusal}");
         assert_eq!(ts::current_branch(overlap_dir.path()), "main");
@@ -4757,8 +5092,621 @@ mod tests {
             std::fs::read_to_string(overlap_dir.path().join("a.py")).unwrap(),
             "dirty overlap\n"
         );
-        let overlap_preview = switch_branch(&overlap_path, "feature", true, true, true).unwrap();
+        let overlap_preview =
+            switch_branch(&overlap_path, "feature", true, false, None, true, true).unwrap();
         assert_eq!(overlap_preview["overlap"], true);
         assert_eq!(overlap_preview["blocked"], true);
+    }
+
+    #[test]
+    fn switch_same_tree_moves_head_only_and_keeps_index_bytes_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::branch(dir.path(), "same", &base);
+        set_mtime_seconds(&dir.path().join("a.py"), 1_000_000_000);
+        let a_mtime = mtime(&dir.path().join("a.py"));
+        let index_before = index_bytes(dir.path());
+
+        let switched = switch_branch(&path, "same", false, false, None, false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        assert_eq!(switched["created"], false);
+        assert_eq!(ts::current_branch(dir.path()), "same");
+        assert_eq!(ts::head_sha(dir.path()), base);
+        assert_eq!(mtime(&dir.path().join("a.py")), a_mtime);
+        assert_eq!(index_bytes(dir.path()), index_before);
+        assert!(backup_refs(dir.path()).is_empty());
+
+        let created = switch_branch(&path, "created", false, true, None, false, true).unwrap();
+        assert_eq!(created["switched"], true);
+        assert_eq!(created["created"], true);
+        assert_eq!(ts::current_branch(dir.path()), "created");
+        assert_eq!(ts::head_sha(dir.path()), base);
+        assert_eq!(ts::rev_parse(dir.path(), "refs/heads/created"), base);
+        assert_eq!(mtime(&dir.path().join("a.py")), a_mtime);
+        assert_eq!(index_bytes(dir.path()), index_before);
+        assert!(backup_refs(dir.path()).is_empty());
+
+        // Staged changes stay staged when the tree does not change.
+        ts::write_files(dir.path(), &[("staged.py", "s = 1\n")]);
+        ts::stage(dir.path(), &["staged.py"]);
+        let staged_index = index_bytes(dir.path());
+        let moved = switch_branch(&path, "same", true, false, None, false, true).unwrap();
+        assert_eq!(moved["switched"], true);
+        assert_eq!(ts::current_branch(dir.path()), "same");
+        assert_eq!(index_bytes(dir.path()), staged_index);
+        assert_eq!(mtime(&dir.path().join("a.py")), a_mtime);
+        let staged = ts::git(dir.path(), &["diff", "--cached", "--name-only"]);
+        assert_eq!(staged, "staged.py");
+    }
+
+    #[test]
+    fn switch_different_tree_preserves_unchanged_mtime_and_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _main, feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        let stable = dir.path().join(".gitignore");
+        set_mtime_seconds(&stable, 1_000_000_000);
+        let stable_mtime = mtime(&stable);
+        ts::write_files(
+            dir.path(),
+            &[("staged.py", "s = 1\n"), ("notes.txt", "keep me\n")],
+        );
+        ts::stage(dir.path(), &["staged.py"]);
+        let staged_entry = ts::git(dir.path(), &["ls-files", "--stage", "staged.py"]);
+
+        let switched = switch_branch(&path, "feature", true, false, None, false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        assert_eq!(ts::current_branch(dir.path()), "feature");
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert_eq!(mtime(&stable), stable_mtime);
+        assert_eq!(
+            ts::git(dir.path(), &["ls-files", "--stage", "staged.py"]),
+            staged_entry
+        );
+        assert_eq!(
+            ts::git(dir.path(), &["diff", "--cached", "--name-only"]),
+            "staged.py"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("staged.py")).unwrap(),
+            "s = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.py")).unwrap(),
+            "f = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 1\n"
+        );
+        assert!(backup_refs(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn switch_handles_added_changed_deleted_and_file_folder_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::init(dir.path());
+        ts::write_files(
+            dir.path(),
+            &[
+                ("changed.txt", "one\n"),
+                ("deleted.txt", "gone\n"),
+                ("file_to_dir", "file\n"),
+                ("dir_to_file/inner.txt", "inner\n"),
+                ("nested/old/only.txt", "only\n"),
+                ("keep.txt", "keep\n"),
+            ],
+        );
+        ts::stage_all(dir.path());
+        let base = ts::commit_index(dir.path(), "refs/heads/main", "base", &[]);
+        ts::git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::remove_file(dir.path().join("deleted.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("file_to_dir")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("dir_to_file")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("nested")).unwrap();
+        ts::write_files(
+            dir.path(),
+            &[
+                ("changed.txt", "two\n"),
+                ("added.txt", "added\n"),
+                ("file_to_dir/child.txt", "child\n"),
+                ("dir_to_file", "now a file\n"),
+            ],
+        );
+        ts::stage_all(dir.path());
+        let feature = ts::commit_index(dir.path(), "HEAD", "feature", &[&base]);
+        ts::checkout(dir.path(), "main");
+        let path = root(&dir);
+
+        let switched = switch_branch(&path, "feature", false, false, None, false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("changed.txt")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("added.txt")).unwrap(),
+            "added\n"
+        );
+        assert!(!dir.path().join("deleted.txt").exists());
+        assert!(dir.path().join("file_to_dir").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("file_to_dir").join("child.txt")).unwrap(),
+            "child\n"
+        );
+        assert!(dir.path().join("dir_to_file").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dir_to_file")).unwrap(),
+            "now a file\n"
+        );
+        assert!(!dir.path().join("nested").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        let status = ts::git(dir.path(), &["status", "--porcelain"]);
+        assert!(status.is_empty(), "{status}");
+        assert!(backup_refs(dir.path()).is_empty());
+
+        switch_branch(&path, "main", false, false, None, false, true).unwrap();
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(ts::head_sha(dir.path()), base);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("changed.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("deleted.txt")).unwrap(),
+            "gone\n"
+        );
+        assert!(dir.path().join("file_to_dir").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("file_to_dir")).unwrap(),
+            "file\n"
+        );
+        assert!(dir.path().join("dir_to_file").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dir_to_file").join("inner.txt")).unwrap(),
+            "inner\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/old/only.txt")).unwrap(),
+            "only\n"
+        );
+        assert!(!dir.path().join("added.txt").exists());
+        let status = ts::git(dir.path(), &["status", "--porcelain"]);
+        assert!(status.is_empty(), "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switch_updates_executable_bit_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        ts::init(dir.path());
+        ts::write_files(
+            dir.path(),
+            &[("target.txt", "t\n"), ("script.sh", "#!/bin/sh\n")],
+        );
+        std::fs::set_permissions(
+            dir.path().join("script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.path().join("link")).unwrap();
+        ts::stage_all(dir.path());
+        let base = ts::commit_index(dir.path(), "refs/heads/main", "base", &[]);
+
+        ts::git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::set_permissions(
+            dir.path().join("script.sh"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("link"), "not a link\n").unwrap();
+        ts::stage_all(dir.path());
+        let feature = ts::commit_index(dir.path(), "HEAD", "feature", &[&base]);
+        ts::checkout(dir.path(), "main");
+        let path = root(&dir);
+
+        switch_branch(&path, "feature", false, false, None, false, true).unwrap();
+        assert_eq!(ts::head_sha(dir.path()), feature);
+        let mode = std::fs::metadata(dir.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0);
+        assert!(dir.path().join("link").is_file());
+        assert!(!dir
+            .path()
+            .join("link")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("link")).unwrap(),
+            "not a link\n"
+        );
+        let status = ts::git(dir.path(), &["status", "--porcelain"]);
+        assert!(status.is_empty(), "{status}");
+
+        switch_branch(&path, "main", false, false, None, false, true).unwrap();
+        let mode = std::fs::metadata(dir.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0);
+        assert!(dir
+            .path()
+            .join("link")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_link(dir.path().join("link")).unwrap(),
+            PathBuf::from("target.txt")
+        );
+        let status = ts::git(dir.path(), &["status", "--porcelain"]);
+        assert!(status.is_empty(), "{status}");
+    }
+
+    #[test]
+    fn switch_keep_dirty_refuses_local_changes_in_the_way_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, main, _feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(dir.path(), &[("a.py", "local\n")]);
+        let index_before = index_bytes(dir.path());
+
+        let refusal = err_text(switch_branch(
+            &path, "feature", true, false, None, false, true,
+        ));
+        assert!(refusal.starts_with("DirtyWorktree:"), "{refusal}");
+        assert!(refusal.contains("a.py"), "{refusal}");
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(ts::head_sha(dir.path()), main);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "local\n"
+        );
+        assert!(!dir.path().join("feature.py").exists());
+        assert_eq!(index_bytes(dir.path()), index_before);
+        assert!(backup_refs(dir.path()).is_empty());
+
+        ts::stage(dir.path(), &["a.py"]);
+        let staged_index = index_bytes(dir.path());
+        let staged_refusal = err_text(switch_branch(
+            &path, "feature", true, false, None, false, true,
+        ));
+        assert!(
+            staged_refusal.starts_with("DirtyWorktree:"),
+            "{staged_refusal}"
+        );
+        assert!(staged_refusal.contains("a.py"), "{staged_refusal}");
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(ts::head_sha(dir.path()), main);
+        assert_eq!(index_bytes(dir.path()), staged_index);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "local\n"
+        );
+        assert!(!dir.path().join("feature.py").exists());
+        assert!(backup_refs(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn switch_keep_dirty_refuses_untracked_file_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, main, _feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(dir.path(), &[("feature.py", "mine\n")]);
+        let index_before = index_bytes(dir.path());
+        let preview = switch_branch(&path, "feature", true, false, None, true, true).unwrap();
+        assert_eq!(preview["blocked"], true);
+        assert_eq!(preview["overlap"], true);
+
+        let refusal = err_text(switch_branch(
+            &path, "feature", true, false, None, false, true,
+        ));
+        assert!(refusal.starts_with("DirtyWorktree:"), "{refusal}");
+        assert!(refusal.contains("feature.py"), "{refusal}");
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(ts::head_sha(dir.path()), main);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.py")).unwrap(),
+            "mine\n"
+        );
+        assert_eq!(index_bytes(dir.path()), index_before);
+        assert!(backup_refs(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn switch_refuses_unfinished_operations_in_main_and_linked_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::branch(dir.path(), "other", &base);
+        ts::branch(dir.path(), "feature", &base);
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("linked");
+        ts::git(
+            dir.path(),
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
+        );
+        let wt_path = wt.to_string_lossy().into_owned();
+        let main_git = absolute_git_dir(dir.path());
+        let linked_git = absolute_git_dir(&wt);
+
+        let markers = [
+            "MERGE_HEAD",
+            "rebase-merge",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ];
+        let expected = [
+            "MergeInProgress:",
+            "RebaseInProgress:",
+            "CherryPickInProgress:",
+            "RevertInProgress:",
+        ];
+        for (marker, prefix) in markers.iter().zip(expected.iter()) {
+            for (git_dir, repo_path, branch_expected) in [
+                (&main_git, path.clone(), "main"),
+                (&linked_git, wt_path.clone(), "feature"),
+            ] {
+                let marker_path = git_dir.join(marker);
+                if *marker == "rebase-merge" {
+                    std::fs::create_dir_all(&marker_path).unwrap();
+                } else {
+                    std::fs::write(&marker_path, format!("{base}\n")).unwrap();
+                }
+                let target = if branch_expected == "main" {
+                    "other"
+                } else {
+                    "main"
+                };
+                let refusal = err_text(switch_branch(
+                    &repo_path, target, false, false, None, false, true,
+                ));
+                assert!(
+                    refusal.starts_with(prefix),
+                    "{marker} in {repo_path}: {refusal}"
+                );
+                assert_eq!(ts::current_branch(Path::new(&repo_path)), branch_expected);
+                if *marker == "rebase-merge" {
+                    std::fs::remove_dir_all(&marker_path).unwrap();
+                } else {
+                    std::fs::remove_file(&marker_path).unwrap();
+                }
+            }
+        }
+
+        // Other writes that would disturb the state use the same check.
+        std::fs::write(main_git.join("MERGE_HEAD"), format!("{base}\n")).unwrap();
+        assert!(
+            err_text(commit(&path, "blocked", None, false, true)).starts_with("MergeInProgress:")
+        );
+        assert!(err_text(merge_branch(&path, "other", None, false, true))
+            .starts_with("MergeInProgress:"));
+        assert!(err_text(cherry_pick(&path, &base, false, true)).starts_with("MergeInProgress:"));
+        assert!(err_text(revert(&path, &base, false, true)).starts_with("MergeInProgress:"));
+        assert!(
+            err_text(rebase(&path, "other", false, false, true)).starts_with("MergeInProgress:")
+        );
+        assert!(err_text(reset_soft(&path, "HEAD", false, true)).starts_with("MergeInProgress:"));
+        assert!(err_text(reset_hard(&path, "HEAD", false, true)).starts_with("MergeInProgress:"));
+        assert!(err_text(stash_push(&path, None, false, true)).starts_with("MergeInProgress:"));
+        std::fs::remove_file(main_git.join("MERGE_HEAD")).unwrap();
+    }
+
+    #[test]
+    fn switch_refuses_branch_checked_out_in_another_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::branch(dir.path(), "feature", &base);
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("linked");
+        ts::git(
+            dir.path(),
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
+        );
+        let wt_text = wt.to_string_lossy().into_owned();
+
+        let refusal = err_text(switch_branch(
+            &path, "feature", false, false, None, false, true,
+        ));
+        assert!(refusal.starts_with("ProtectedRef:"), "{refusal}");
+        assert!(refusal.contains(&wt_text), "{refusal}");
+        let preview = err_text(switch_branch(
+            &path, "feature", false, false, None, true, true,
+        ));
+        assert!(preview.starts_with("ProtectedRef:"), "{preview}");
+
+        let wt_path = wt_text.clone();
+        let back = err_text(switch_branch(
+            &wt_path, "main", false, false, None, false, true,
+        ));
+        assert!(back.starts_with("ProtectedRef:"), "{back}");
+        assert!(back.contains(&path), "{back}");
+
+        let delete = err_text(delete_branch(&path, "feature", true, false, true));
+        assert!(delete.starts_with("ProtectedRef:"), "{delete}");
+        assert!(delete.contains(&wt_text), "{delete}");
+
+        // A registered worktree whose folder is gone still protects the branch.
+        std::fs::remove_dir_all(&wt).unwrap();
+        let gone = err_text(switch_branch(
+            &path, "feature", false, false, None, false, true,
+        ));
+        assert!(gone.starts_with("ProtectedRef:"), "{gone}");
+        assert!(gone.contains(&wt_text), "{gone}");
+
+        ts::git(dir.path(), &["worktree", "prune"]);
+        let switched = switch_branch(&path, "feature", false, false, None, false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        assert_eq!(ts::current_branch(dir.path()), "feature");
+    }
+
+    #[test]
+    fn branch_names_starting_with_dash_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        ts::committed_repo(dir.path());
+        let path = root(&dir);
+        let init_dir = tempfile::tempdir().unwrap();
+        let init_path = init_dir.path().join("repo").to_string_lossy().into_owned();
+        let cases: Vec<Result<Value, GitWriteError>> = vec![
+            create_branch(&path, "--force", None, false, false, true),
+            switch_branch(&path, "-x", false, false, None, false, true),
+            switch_branch(&path, "--force", false, true, None, false, true),
+            rename_branch(&path, "main", "-renamed", false, false, true),
+            rename_branch(&path, "-old", "main2", false, false, true),
+            delete_branch(&path, "--force", true, false, true),
+            init_repo(&init_path, Some("-trunk"), false, true),
+        ];
+        for result in cases {
+            let refusal = err_text(result);
+            assert!(refusal.starts_with("InvalidRequest:"), "{refusal}");
+        }
+        assert_eq!(ts::current_branch(dir.path()), "main");
+    }
+
+    #[test]
+    fn switch_create_uses_start_point_and_refusals_leave_no_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ts::committed_repo(dir.path());
+        let path = root(&dir);
+        ts::write_files(dir.path(), &[("main.py", "m = 1\n")]);
+        ts::stage(dir.path(), &["main.py"]);
+        let main = ts::commit_index(dir.path(), "HEAD", "main work", &[&base]);
+
+        let switched =
+            switch_branch(&path, "topic", false, true, Some(&base), false, true).unwrap();
+        assert_eq!(switched["switched"], true);
+        assert_eq!(switched["created"], true);
+        assert_eq!(ts::current_branch(dir.path()), "topic");
+        assert_eq!(ts::head_sha(dir.path()), base);
+        assert_eq!(ts::rev_parse(dir.path(), "refs/heads/topic"), base);
+        assert!(!dir.path().join("main.py").exists());
+        assert!(dir.path().join("a.py").exists());
+        let status = ts::git(dir.path(), &["status", "--porcelain"]);
+        assert!(status.is_empty(), "{status}");
+        assert!(backup_refs(dir.path()).is_empty());
+
+        let existing = err_text(switch_branch(
+            &path,
+            "topic",
+            false,
+            true,
+            Some(&main),
+            false,
+            true,
+        ));
+        assert!(existing.starts_with("InvalidRequest:"), "{existing}");
+        assert_eq!(ts::rev_parse(dir.path(), "refs/heads/topic"), base);
+        assert_eq!(ts::current_branch(dir.path()), "topic");
+
+        let head_before = ts::head_sha(dir.path());
+        let index_before = index_bytes(dir.path());
+        let bad_start = err_text(switch_branch(
+            &path,
+            "badstart",
+            false,
+            true,
+            Some("does-not-exist"),
+            false,
+            true,
+        ));
+        assert!(bad_start.starts_with("InvalidRequest:"), "{bad_start}");
+        assert!(gix::open(&path)
+            .unwrap()
+            .find_reference("refs/heads/badstart")
+            .is_err());
+        assert_eq!(ts::head_sha(dir.path()), head_before);
+        assert_eq!(ts::current_branch(dir.path()), "topic");
+        assert_eq!(index_bytes(dir.path()), index_before);
+    }
+
+    #[test]
+    fn switch_dry_run_reports_plan_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, main, _feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        set_mtime_seconds(&dir.path().join(".gitignore"), 1_000_000_000);
+        let stable_mtime = mtime(&dir.path().join(".gitignore"));
+        let index_before = index_bytes(dir.path());
+
+        let preview = switch_branch(&path, "feature", false, false, None, true, true).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["switched"], true);
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(ts::head_sha(dir.path()), main);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+            "x = 2\n"
+        );
+        assert!(!dir.path().join("feature.py").exists());
+        assert_eq!(index_bytes(dir.path()), index_before);
+        assert_eq!(mtime(&dir.path().join(".gitignore")), stable_mtime);
+        assert!(backup_refs(dir.path()).is_empty());
+
+        let create_preview =
+            switch_branch(&path, "planned", false, true, Some(&base), true, true).unwrap();
+        assert_eq!(create_preview["dry_run"], true);
+        assert_eq!(create_preview["created"], true);
+        assert!(gix::open(&path)
+            .unwrap()
+            .find_reference("refs/heads/planned")
+            .is_err());
+        assert_eq!(ts::current_branch(dir.path()), "main");
+        assert_eq!(index_bytes(dir.path()), index_before);
+
+        let exists = err_text(switch_branch(
+            &path, "feature", false, true, None, true, true,
+        ));
+        assert!(exists.starts_with("InvalidRequest:"), "{exists}");
+        assert_eq!(ts::current_branch(dir.path()), "main");
+    }
+
+    #[test]
+    fn switch_writes_no_backup_ref_and_other_writes_keep_newest_fifty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _main, feature) = ts::fork_repo(dir.path());
+        let path = root(&dir);
+        switch_branch(&path, "feature", false, false, None, false, true).unwrap();
+        assert!(backup_refs(dir.path()).is_empty());
+
+        let mut created = Vec::new();
+        for _ in 0..55 {
+            let result = reset_soft(&path, "HEAD", false, true).unwrap();
+            created.push(result["backup"].as_str().unwrap().to_string());
+        }
+        let kept = backup_refs(dir.path());
+        assert_eq!(kept.len(), 50);
+        let expected: BTreeSet<String> = created.iter().rev().take(50).cloned().collect();
+        assert_eq!(kept.into_iter().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(ts::rev_parse(dir.path(), &created[54]), feature);
+
+        // A locked old ref makes clean-up fail, but the write still succeeds.
+        let oldest = created[5].clone();
+        let lock = dir.path().join(".git").join(format!("{oldest}.lock"));
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&lock, b"locked\n").unwrap();
+        let result = reset_soft(&path, "HEAD", false, true).unwrap();
+        assert!(result["backup"].as_str().is_some());
+        std::fs::remove_file(&lock).unwrap();
     }
 }

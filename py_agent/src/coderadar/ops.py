@@ -1533,10 +1533,16 @@ def commit(message: str, repo: str | Path = ".",
 
 
 def switch(branch: str, repo: str | Path = ".",
-           dry_run: bool = False, keep_dirty: bool = False) -> dict:
-    """Switch to a local branch; ``keep_dirty`` preserves non-overlapping edits."""
+           dry_run: bool = False, keep_dirty: bool = False,
+           create: bool = False, start_point: str | None = None) -> dict:
+    """Switch to a local branch; ``keep_dirty`` preserves non-overlapping edits.
+
+    With ``create=True`` the branch is created at ``start_point`` (or HEAD) and
+    switched to in one step.
+    """
     return dict(_core_git("git_switch", str(repo), str(branch),
-                          bool(keep_dirty), bool(dry_run)))
+                          bool(keep_dirty), bool(dry_run), bool(create),
+                          str(start_point) if start_point is not None else None))
 
 
 def merge(target: str, repo: str | Path = ".", message: str | None = None,

@@ -534,9 +534,12 @@ class CodeGraph:
         repo: str | None = None,
         dry_run: bool = False,
         keep_dirty: bool = False,
+        create: bool = False,
+        start_point: str | None = None,
     ) -> Any:
         return _native.switch(
-            branch, repo or self._root(), keep_dirty, dry_run
+            branch, repo or self._root(), keep_dirty, dry_run, create,
+            start_point
         )
 
     def merge(

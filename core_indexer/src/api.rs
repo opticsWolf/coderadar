@@ -3373,12 +3373,16 @@ pub fn git_switch(
     repo: &str,
     branch: &str,
     keep_dirty: bool,
+    create: bool,
+    start_point: Option<&str>,
     dry_run: bool,
 ) -> Result<Value, String> {
     map_write(crate::fs::git_write::switch_branch(
         repo,
         branch,
         keep_dirty,
+        create,
+        start_point,
         dry_run,
         allow_write(),
     ))

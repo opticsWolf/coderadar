@@ -1344,6 +1344,7 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
             let format = external_format(tail)?;
             let dry_run = tail.iter().any(|value| value == "--dry-run");
             let force = tail.iter().any(|value| value == "--force");
+            let create = tail.iter().any(|value| value == "--create");
             let keep_dirty = tail.iter().any(|value| value == "--keep-dirty");
             let flatten = tail.iter().any(|value| value == "--flatten");
             let include_ignored = tail.iter().any(|value| value == "--include-ignored");
@@ -1787,14 +1788,21 @@ fn run_external(args: Vec<String>, project: &Path) -> Result<(), String> {
                     write_output(result)?;
                 }
                 ("switch", _) => {
-                    let branch = args
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| "usage: git switch BRANCH [--keep-dirty]".to_string())?;
+                    let branch = args.first().cloned().ok_or_else(|| {
+                        "usage: git switch BRANCH [--create] [--start-point REV] [--keep-dirty]"
+                            .to_string()
+                    })?;
                     let repo = flag_repo();
                     core_indexer::api::activate_config(&repo);
-                    let result =
-                        core_indexer::api::git_switch(&repo, &branch, keep_dirty, dry_run)?;
+                    let start_point = external_flag("--start-point");
+                    let result = core_indexer::api::git_switch(
+                        &repo,
+                        &branch,
+                        keep_dirty,
+                        create,
+                        start_point.as_deref(),
+                        dry_run,
+                    )?;
                     write_output(result)?;
                 }
                 ("merge", _) => {

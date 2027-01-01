@@ -428,13 +428,15 @@
   },
   {
    "name": "coderadar_git_switch",
-   "description": "Switch to a local branch; strict on dirty worktrees unless keep_dirty is true and edits do not overlap the branch diff. Requires [git].allow_write unless dry_run is true.",
+   "description": "Switch to a local branch, or create it with create and an optional start_point, touching only files that differ between the trees; strict on dirty worktrees unless keep_dirty is true and edits do not overlap the branch diff. Requires [git].allow_write unless dry_run is true.",
    "inputSchema": {
     "type": "object",
     "title": "coderadar_git_switchArguments",
     "properties": {
      "branch": {"type": "string", "title": "Branch"},
      "keep_dirty": {"type": "boolean", "default": false, "title": "Keep Dirty"},
+     "create": {"type": "boolean", "default": false, "title": "Create"},
+     "start_point": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Start Point"},
      "dry_run": {"type": "boolean", "default": false, "title": "Dry Run"},
      "project_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Project Path"}
     },

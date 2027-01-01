@@ -1647,17 +1647,26 @@ fn commit(
 
 /// `switch`.
 #[pyfunction]
-#[pyo3(name = "switch", signature = (branch, repo=String::from("."), keep_dirty=false, dry_run=false))]
+#[pyo3(name = "switch", signature = (branch, repo=String::from("."), keep_dirty=false, dry_run=false, create=false, start_point=None))]
 fn switch(
     py: Python<'_>,
     branch: String,
     repo: String,
     keep_dirty: bool,
     dry_run: bool,
+    create: bool,
+    start_point: Option<String>,
 ) -> PyResult<Py<PyAny>> {
     value_result(
         py,
-        core_indexer::api::git_switch(&repo, &branch, keep_dirty, dry_run),
+        core_indexer::api::git_switch(
+            &repo,
+            &branch,
+            keep_dirty,
+            create,
+            start_point.as_deref(),
+            dry_run,
+        ),
     )
 }
 
