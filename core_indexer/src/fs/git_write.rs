@@ -5522,7 +5522,16 @@ mod tests {
             dir.path(),
             &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
         );
-        let wt_text = wt.to_string_lossy().into_owned();
+        let wt_path = wt.to_string_lossy().into_owned();
+        // The unique end of each path: on Windows the temp folder itself may be
+        // written in its short form (`RUNNER~1`) here and in full in a message.
+        let tail =
+            |folder: &std::path::Path| folder.file_name().unwrap().to_string_lossy().into_owned();
+        let wt_text = std::path::Path::new(&tail(wt_parent.path()))
+            .join("linked")
+            .to_string_lossy()
+            .into_owned();
+        let main_text = tail(dir.path());
 
         let refusal = err_text(switch_branch(
             &path, "feature", false, false, None, false, true,
@@ -5534,12 +5543,11 @@ mod tests {
         ));
         assert!(preview.starts_with("ProtectedRef:"), "{preview}");
 
-        let wt_path = wt_text.clone();
         let back = err_text(switch_branch(
             &wt_path, "main", false, false, None, false, true,
         ));
         assert!(back.starts_with("ProtectedRef:"), "{back}");
-        assert!(back.contains(&path), "{back}");
+        assert!(back.contains(&main_text), "{back}");
 
         let delete = err_text(delete_branch(&path, "feature", true, false, true));
         assert!(delete.starts_with("ProtectedRef:"), "{delete}");
